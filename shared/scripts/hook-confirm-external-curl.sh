@@ -80,7 +80,7 @@ LONG_VALUE = {
     "--trace", "--trace-ascii", "--stderr", "--unix-socket", "--abstract-unix-socket",
     "--aws-sigv4", "--variable", "--expect100-timeout", "--keepalive-time", "--quote",
     "--happy-eyeballs-timeout-ms", "--time-cond", "--speed-limit", "--speed-time",
-    "--url-query", "--proxy-user", "--netrc-file",
+    "--url-query", "--proxy-user", "--netrc-file", "--proxy-cert", "--proxy-key", "--proxy-pass",
 }
 # 宛先をローカルの外へ向け直せるオプション（値を取る）
 REDIRECT = {"--proxy", "--preproxy", "--socks4", "--socks4a", "--socks5", "--socks5-hostname",
@@ -91,12 +91,14 @@ SEND_LONG = {"--data", "--data-ascii", "--data-binary", "--data-raw", "--data-ur
 SEND_SHORT = set("dFT")
 # 認証情報を付けるもの
 AUTH_LONG = {"--user", "--proxy-user", "--oauth2-bearer", "--aws-sigv4", "--cert", "--key",
+             "--proxy-cert", "--proxy-key", "--proxy-pass",
              "--netrc", "--netrc-file", "--netrc-optional", "--cookie"}
 AUTH_SHORT = set("uUEbn")
 LOCATION = {"--location", "--location-trusted"}
-SECRET_NAME = re.compile(r"key|token|secret|auth|password|session", re.I)
-SECRET_HEADER = {"authorization", "proxy-authorization", "cookie"}
-SECRET_QUERY = re.compile(r"key|token|secret|password|signature|sig", re.I)
+# 秘密の名前の語。名前を camelCase・_・- で語に分け、語のどれかが一致すれば秘密（部分一致にしない。keyword・design・
+# X-Author を止めないため）。ヘッダーとクエリで同じ表を使う
+SECRET_WORDS = {"key", "apikey", "token", "secret", "password", "passwd", "auth", "authorization", "session", "sig",
+                "signature", "cookie", "bearer", "jwt", "credential", "credentials"}
 # 後ろに別のコマンドを取るもの。読み飛ばして、その後ろの curl・シェルを探す
 WRAPPERS = {"sudo", "env", "command", "exec", "time", "nohup", "nice", "xargs",
             "timeout", "gtimeout", "caffeinate", "stdbuf", "unbuffer", "doas", "flock"}
@@ -137,15 +139,20 @@ def split_url(target):
     return host, userinfo, query
 
 
+def secret_name(name):
+    words = re.split(r"[_\-.\s]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name))
+    return any(w.lower() in SECRET_WORDS for w in words if w)
+
+
 def secret_query(query):
-    return any(SECRET_QUERY.search(p.split("=", 1)[0]) for p in query.split("&") if p)
+    return any(secret_name(p.split("=", 1)[0]) for p in query.split("&") if p)
 
 
 def secret_header(value):
     if value.startswith("@"):
         return True
     name = value.split(":", 1)[0].strip()
-    return "$" in name or name.lower() in SECRET_HEADER or bool(SECRET_NAME.search(name))
+    return "$" in name or secret_name(name)
 
 
 HEREDOC_MARK = re.compile(r"__HD\d+__")
@@ -168,6 +175,9 @@ def check_curl(args, curlrc):
             if takes and not eq:
                 value = args[i + 1] if i + 1 < len(args) else ""
                 i += 1
+            # --expand- 付きは展開の値で宛先・クエリ・本文・ヘッダーが決まり、hook からは読めない
+            if name.startswith("--expand-"):
+                raise Ask("curl の --expand- 付きのオプションは送る内容を読めません")
             if name == "--config":
                 raise Ask("curl の --config は送る内容を読めません")
             if name == "--url":
