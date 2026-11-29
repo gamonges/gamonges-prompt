@@ -130,6 +130,51 @@ class Ask(Exception):
     pass
 
 
+class ConfigAsk(Exception):
+    pass
+
+
+# git config: 全 repo に効く --global・--system の書き込みだけを ask にする（repo の設定・読み取りは通す）
+CONFIG_SCOPES = {"--global", "--system"}
+CONFIG_WRITE = {"--unset", "--unset-all", "--add", "--replace-all", "--edit", "--rename-section", "--remove-section"}
+CONFIG_READ = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "--list"}
+CONFIG_VALUE = {"--file", "--blob", "--type", "--default", "--comment", "--value"}
+CONFIG_SUB_WRITE = {"set", "unset", "edit", "rename-section", "remove-section"}
+CONFIG_SUB_READ = {"get", "list"}
+HAS_PUSH = "push" in re.sub(r"[\n\"'\\\\]", "", os.environ.get("CMD", ""))
+
+
+def check_config(args):
+    scope, write, read, pos, i = False, False, False, [], 0
+    while i < len(args):
+        a = args[i]
+        name = a.partition("=")[0]
+        if a in CONFIG_SCOPES:
+            scope = True
+        elif a.startswith("--"):
+            write = write or name in CONFIG_WRITE
+            read = read or name in CONFIG_READ
+            if name in CONFIG_VALUE and "=" not in a:
+                i += 1
+        elif a.startswith("-") and len(a) > 1:
+            write = write or "e" in a[1:]
+            read = read or "l" in a[1:]
+            if a.endswith("f"):
+                i += 1
+        else:
+            pos.append(a)
+        i += 1
+    if not scope:
+        return
+    # サブコマンドは位置で決める（config の直後の最初の位置引数だけ）。値の get・list を読み取りと取り違えない
+    sub = pos[0] if pos and pos[0] in CONFIG_SUB_WRITE | CONFIG_SUB_READ else None
+    if sub in CONFIG_SUB_READ:
+        return
+    if sub is None and not write and (read or len(pos) <= 1):
+        return
+    raise ConfigAsk("git config の --global / --system の書き込みです")
+
+
 def git(d, *args):
     # 失敗は例外にせず値で返す（hook は必ず exit 0 で終える）
     try:
@@ -452,7 +497,10 @@ def scan(cmd, cwd, codex, depth=0, moved=False):
             # ほかのラッパーの中は読めない。ラッパーに限るのは、gh pr create --body "… git push …" のような
             # 引数の中の文を push と取り違えないため
             if head in WRAPPERS:
-                if any(plain(w) == "push" or GIT_PUSH_TEXT.search(plain(w)) for w in rest):
+                words = [plain(w) for w in rest]
+                if "config" in words and any(w in CONFIG_SCOPES for w in words):
+                    raise ConfigAsk(f"{head} から起動する git config の --global / --system は、書き込みかを確かめられません")
+                if any(w == "push" or GIT_PUSH_TEXT.search(w) for w in words):
                     raise Ask(f"{head} から起動する git push は押す先を確かめられません")
                 continue
             # 未知のコマンドの後ろの、別々の語の git と push（foo git push origin main）
@@ -460,7 +508,7 @@ def scan(cmd, cwd, codex, depth=0, moved=False):
             if gi is not None and "push" in rest[gi + 1:]:
                 raise Ask(f"{head} の後ろの git push は押す先を確かめられません")
             continue
-        args, d, i, explicit_c = rest, cwd, 0, False
+        args, d, i, explicit_c, bad_opt = rest, cwd, 0, False, None
         while i < len(args) and args[i].startswith("-"):
             a = args[i]
             if a == "-C" and i + 1 < len(args):
@@ -471,10 +519,21 @@ def scan(cmd, cwd, codex, depth=0, moved=False):
             elif a in GLOBAL_FLAGS:
                 i += 1
             else:
-                raise Ask(f"git のオプション {a} が押す先を替えうるので、確かめられません")
-        if i < len(args) and re.search(r"[$`]", args[i]):
+                # 値を別の語に取るもの（-c k=v）は値を飛ばし、サブコマンドを見つける（git config の判定に要る）
+                bad_opt = bad_opt or a
+                i += 2 if a in ("-c", "--config-env") else 1
+        sub = args[i] if i < len(args) else ""
+        if sub == "config":
+            check_config(args[i + 1:])
+            continue
+        # push の判定は、コマンドに push の語があるときだけ（git config のためだけに起動したときは当てない）
+        if not HAS_PUSH:
+            continue
+        if bad_opt:
+            raise Ask(f"git のオプション {bad_opt} が押す先を替えうるので、確かめられません")
+        if re.search(r"[$`]", sub):
             raise Ask("git のサブコマンドが、展開されるまで決まりません")
-        if i >= len(args) or args[i] != "push":
+        if sub != "push":
             continue
         if git_env or exported:
             raise Ask("GIT_ で始まる環境変数が押す先を替えうるので、確かめられません")
@@ -491,6 +550,8 @@ try:
     scan(os.environ["CMD"], os.environ.get("CWD", ""), os.environ.get("IS_CODEX") == "1")
 except Ask as e:
     print(e)
+except ConfigAsk as e:
+    print(f"CONFIG\t{e}")
 except ValueError as e:
     print(f"git push を含むコマンドを解析できません（{e}）")
 else:
@@ -501,7 +562,8 @@ PY
 # python を起動するかだけを決めるので、緩くしても ask は増えない。除くのは tr で行う（bash 3.2 の ${var//…/} は
 # 約 64 KB のコマンドで数分かかり、hook が時間切れになる）。tr が失敗したら python に回す（素通しにしない）
 PUSH_PROBE=$(printf '%s' "$COMMAND" | tr -d '\n"\\'"'") || PUSH_PROBE=push
-if [[ $match -eq 0 && "$PUSH_PROBE" == *push* ]]; then
+# git config の --global・--system の書き込みも同じ python で判定する（heredoc の本文・引用の中の語を読まないため）
+if [[ $match -eq 0 && ( "$PUSH_PROBE" == *push* || "$PUSH_PROBE" == *config* ) ]]; then
   CWD=$(echo "$INPUT" | jq -r '.cwd // ""')
   IS_CODEX=0
   if echo "$INPUT" | jq -e 'has("turn_id")' >/dev/null 2>&1; then IS_CODEX=1; fi
@@ -509,7 +571,10 @@ if [[ $match -eq 0 && "$PUSH_PROBE" == *push* ]]; then
     || [[ -z "$verdict" ]]; then
     verdict="git push の判定に失敗しました"
   fi
-  if [[ "$verdict" != "pass" ]]; then
+  if [[ "$verdict" == CONFIG$'\t'* ]]; then
+    match=1
+    REASON="${verdict#CONFIG$'\t'}。全 repo に効くので、事前にユーザー確認が必要です（repo の設定と読み取りは確認なしで通します）。"
+  elif [[ "$verdict" != "pass" ]]; then
     match=1
     REASON="${verdict}。既定のブランチへの push は事前にユーザー確認が必要です（既定でないブランチへの push は確認なしで通します）。"
   fi

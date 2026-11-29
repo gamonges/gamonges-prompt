@@ -2268,6 +2268,32 @@ assert_equal "DG-P python3 が落ちたら ask" "ask" "$(decision_of "$out")"
 assert_equal "DG-P python3 が落ちても exit 0" "0" "$rc"
 dgp "閉じていない引用（解析の失敗）は ask" ask 'git push origin "feature' "$DGP_FEAT"
 
+# --- GC: permissions.ask を空にし、git config の --global・--system の書き込みだけを hook で ask にする ---
+# 全 repo に効く書き込みだけを確認する。読み取り・repo の設定・戻せる git 操作（checkout・rebase・reset・rm）は通す。
+# 旧形式は位置引数の数で読み書きを決める（キーだけは読み取り）。値の get・list を読み取りの印と取り違えない
+assert_equal "GC permissions.ask が空" "true" "$(jq '.permissions.ask == []' "$REPO_ROOT/claude/settings.json")"
+gc() { t_expect "GC $1" "$2" "$3" "$CONFIRM_HOOK"; }
+for cmd in 'git config --global user.email a@b' 'git config --system core.editor vim' 'git config --global --unset x' \
+    'git config --global --unset-all x' 'git config --global --add x y' 'git config --global --replace-all x y' \
+    'git config --global --edit' 'git config --global -e' 'git config --global --rename-section a b' \
+    'git config --global --remove-section a' 'git config set --global x y' 'git config unset --global x' \
+    'git -C /r config --global x y' 'echo hi && git config --global core.hooksPath /x' \
+    'git config --global core.editor list' 'git config --global alias.x get' "bash -c 'git config --global x y'" \
+    'git config --global --get x; git config --global y z' 'env A=1 git config --global x y'; do
+    gc "ask: $cmd" ask "$cmd"
+done
+for cmd in 'git checkout -- f' 'git checkout feat' 'git rebase origin/main' 'git reset --keep HEAD~1' 'git reset HEAD f' \
+    'git rm f' 'git config user.email a@b' 'git config --local x y' 'git config --global user.email' \
+    'git config --global --get user.email' 'git config --global --get-all x' 'git config --global --get-regexp x' \
+    'git config --global --list' 'git config --global -l' 'git config get --global user.email' 'git config list --global' \
+    'git config --global --show-origin --get x' 'git config core.quotepath off' 'git commit -m "git config --global を直す"' \
+    "$(printf "cat <<'EOF' > a.md\ngit config --global x y\nEOF")" 'git -c core.quotepath=off status' \
+    'git -c core.quotepath=off config --get x' 'git config --get x && git -c a=b status'; do
+    gc "pass: $cmd" pass "$cmd"
+done
+assert_ask_becomes_deny "GC-CX git config --global の書き込み" "$CONFIRM_HOOK" \
+    "$(claude_payload '{"tool_name":"Bash","tool_input":{"command":"git config --global x y"},"cwd":"/"}')" "git config"
+
 # --- LG: SKILL.md の lint の判定（Claude 側。Write / Edit / MultiEdit）---
 LG_DIR="$WORK/lg/skills/demo"
 mkdir -p "$LG_DIR"
