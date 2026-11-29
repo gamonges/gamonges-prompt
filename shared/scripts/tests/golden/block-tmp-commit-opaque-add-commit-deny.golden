@@ -1,0 +1,8 @@
+rc=0
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "permissionDecision": "deny",
+    "permissionDecisionReason": "git add の対象を読めない形（xargs）と git commit が同じ Bash 呼び出しにあります。PreToolUse は実行前に 1 回だけ判定するので、add した後の staged を確かめられません。add と commit を別々の Bash 呼び出しに分けてください（commit の時点で staged の tmp/ を確かめます）。"
+  }
+}

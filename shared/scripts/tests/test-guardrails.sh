@@ -680,14 +680,18 @@ t_expect "T-10 git -C <path> add tmp/… を deny する" deny 'git -C /repo add
 t_expect "T-11 複数行の 2 行目の git -C <path> add tmp/… を deny する" deny "$(printf 'echo hi\ngit -C /r add tmp/x')"
 t_expect "T-12 git -C . add src/… は素通しする（-C の引数 . を git add . と取り違えない）" pass 'git -C . add src/x.ts'
 for w in "bash -lc 'git add foo'" "/bin/bash -c 'git add foo'" "zsh -lc 'git add foo'" "sh -c 'git add foo'"; do
-    t_expect "T-13 git add を運ぶ wrapper（${w%% \'*}）は ask" ask "$w"
+    # 決定 5: commit を含まない wrapper の add は通し、同じ呼び出しに commit があれば deny（add 後の staged を見られない）
+    t_expect "T-13 git add を運ぶ wrapper（${w%% \'*}）は commit が無ければ素通し" pass "$w"
+    t_expect "T-13 git add を運ぶ wrapper（${w%% \'*}）と commit の同居は deny" deny "$w && git commit -m x"
 done
 # -c は他のオプション文字と束ねられる。c の後ろの文字を許さないと、-ce で素通しに戻る（ガードが開く方向の回帰）
 for w in "bash -ce 'git add -A'" "bash -cex 'git add .'" "sh -ce 'git add -A'"; do
-    t_expect "T-14 -c を束ねた wrapper（${w%% \'*}）は ask" ask "$w"
+    t_expect "T-14 -c を束ねた wrapper（${w%% \'*}）は commit が無ければ素通し" pass "$w"
+    t_expect "T-14 -c を束ねた wrapper（${w%% \'*}）と commit の同居は deny" deny "$w; git commit -m x"
 done
-t_expect "T-15 wrapper の中の git -C <path> add は ask" ask "bash -lc 'git -C /r add tmp/x'"
-t_expect "T-15 bash --login -c は ask" ask "bash --login -c 'git add foo'"
+t_expect "T-15 wrapper の中の git -C <path> add は commit が無ければ素通し" pass "bash -lc 'git -C /r add tmp/x'"
+t_expect "T-15 bash --login -c は commit が無ければ素通し" pass "bash --login -c 'git add foo'"
+t_expect "T-15 bash --login -c の add と commit の同居は deny" deny "bash --login -c 'git add foo' && git commit -m x"
 # 外側の境界: ssh -c（暗号の指定）・flash -c を wrapper と取り違えない
 t_expect "T-16 ssh -c は wrapper ではない（素通し）" pass 'ssh -c aes128-ctr host git add .'
 t_expect "T-16 flash -c は wrapper ではない（素通し）" pass "flash -c 'git add foo'"
@@ -1384,7 +1388,9 @@ LINT_EDIT_OK="$(claude_payload "$(jq -nc --arg p "$GD_LINT_DIR/readable/SKILL.md
 # 出力箇所ごとに 1 件（理由文まで固定する）。素通しの入力も含め、過剰検知（日常的に出る確認）も捕まえる
 assert_golden "GD-1 confirm-destructive: git reset --hard は ask" confirm-destructive-git-reset-hard "$CONFIRM_HOOK" "$GD_DESTRUCTIVE"
 assert_golden "GD-2 confirm-destructive: 破壊的でない git は素通し" confirm-destructive-git-pass "$CONFIRM_HOOK" "$GD_PASS"
-assert_golden "GD-3 tmp-commit: git add を運ぶ wrapper は ask" block-tmp-commit-wrapper-ask "$TMP_HOOK" "$GD_WRAPPER"
+assert_golden "GD-3 tmp-commit: git add を運ぶ wrapper は commit が無ければ素通し" block-tmp-commit-wrapper-pass "$TMP_HOOK" "$GD_WRAPPER"
+GD_OPAQUE_COMMIT="$(claude_payload '{"tool_name":"Bash","tool_input":{"command":"git diff --name-only | xargs git add && git commit -m x"},"cwd":"/"}')"
+assert_golden "GD-3b tmp-commit: 読めない add と commit の同居は deny" block-tmp-commit-opaque-add-commit-deny "$TMP_HOOK" "$GD_OPAQUE_COMMIT"
 assert_golden "GD-4 tmp-commit: git add -A は deny" block-tmp-commit-add-all-deny "$TMP_HOOK" "$GD_ADD_ALL"
 assert_golden "GD-5 local-contract-link: staged な link: は ask" block-local-contract-link-package-json-ask "$HOOK" "$GD_COMMIT"
 assert_golden "GD-6 lint: frontmatter 無しの Write は ask" lint-skill-frontmatter-write-no-frontmatter "$LINT_HOOK" "$LINT_NO_FM"
@@ -1406,7 +1412,10 @@ assert_golden "GD-16 confirm-destructive: 既定のブランチへの push は a
 
 # --- CX: turn_id あり（Codex）では ask を deny にする。出力箇所ごとに 1 件 ---
 assert_ask_becomes_deny "CX-1 confirm-destructive" "$CONFIRM_HOOK" "$GD_DESTRUCTIVE" "破壊的 git 操作を検出しました"
-assert_ask_becomes_deny "CX-2 tmp-commit の wrapper" "$TMP_HOOK" "$GD_WRAPPER" "git add を含む wrapper コマンド"
+out="$(printf '%s' "$(jq -c '. + {turn_id: "t-test"}' <<<"$GD_OPAQUE_COMMIT")" | bash "$TMP_HOOK" 2>/dev/null)"
+assert_equal "CX-2 tmp-commit の同居の deny は Codex でも deny" "deny" "$(decision_of "$out")"
+assert_equal "CX-2 tmp-commit の同居の deny の理由に [要確認] を付けない" "no" \
+    "$([[ "$(reason_of "$out")" == *"[要確認]"* ]] && echo yes || echo no)"
 assert_ask_becomes_deny "CX-3 local-contract-link" "$HOOK" "$GD_COMMIT" "link: / file:"
 assert_ask_becomes_deny "CX-4 lint: frontmatter 無し" "$LINT_HOOK" "$LINT_NO_FM" "YAML frontmatter"
 assert_ask_becomes_deny "CX-5 lint: トリガー語なし" "$LINT_HOOK" "$LINT_NO_TRIGGER" "トリガー語"
@@ -2363,6 +2372,75 @@ for row in "${EXD_ROWS[@]}"; do
     [[ "$where" == B ]] && want=pass
     [[ "$want" == ask && "$mode" == codex ]] && want=deny
     dgpr "EXD push（実行先 $where${mode:+、$mode}）: $tpl" "$want" "$(exd_cmd "$tpl" 'push --all')" "$EXD_A" "$mode"
+done
+
+# --- TC: tmp/ の commit を、commit の時点の staged（パス指定ならそのパス）で止める（hook-block-tmp-commit.sh）---
+# wrapper の add の ask を置き換えた。実行先は push と同じ規則で解決し、確定できない commit は見ない（止めない）。
+# 中身を読めない add と commit の同居は deny（同じ呼び出しで add した後の staged は、実行前の hook から見えない）
+tc_run() {  # $1=command, $2=cwd, $3=codex なら turn_id → deny / pass / ask
+    local inp out
+    inp="$(jq -nc --arg c "$1" --arg w "$2" '{tool_name:"Bash",tool_input:{command:$c},cwd:$w}')"
+    if [[ "${3:-}" == codex ]]; then inp="$(jq -c '. + {turn_id:"t-test"}' <<<"$inp")"; fi
+    out="$(printf '%s' "$inp" | bash "$TMP_HOOK" 2>/dev/null)"
+    if [[ -z "$out" ]]; then echo pass; else decision_of "$out"; fi
+}
+tc() {  # $1=ラベル, $2=期待, $3=command, $4=cwd, $5=codex（省略可）
+    assert_equal "TC $1" "$2" "$(tc_run "$3" "$4" "${5:-}")"
+}
+tc_stage() {  # $1=repo, $2=パス。tmp/ は .gitignore の対象でありうるので -f で stage する
+    git -C "$1" add -f -- "$2"
+}
+tc_repo() {  # $1=名前 → staged の無い repo（tmp/x.md・src/a.ts・v2/tmp/y.md は作業ツリーにだけある）
+    local d="$WORK/tc/$1"
+    git_init "$d"
+    mkdir -p "$d/tmp" "$d/src" "$d/v2/tmp"
+    printf 'x\n' >"$d/tmp/x.md"; printf 'a\n' >"$d/src/a.ts"; printf 'y\n' >"$d/v2/tmp/y.md"
+    tc_stage "$d" src/a.ts && git -C "$d" commit -q -m init
+    printf 'b\n' >>"$d/src/a.ts"
+    echo "$d"
+}
+TC_TMP="$(tc_repo staged-tmp)"; tc_stage "$TC_TMP" tmp/x.md
+TC_CLEAN="$(tc_repo clean)"; tc_stage "$TC_CLEAN" src/a.ts
+TC_SUB="$(tc_repo staged-sub)"; tc_stage "$TC_SUB" v2/tmp/y.md
+TC_JA="$(tc_repo staged-ja)"; printf 'j\n' >"$TC_JA/tmp/日本語.md"; tc_stage "$TC_JA" "tmp/日本語.md"
+TC_NL="$(tc_repo staged-nl)"; printf 'n\n' >"$TC_NL/tmp/a"$'\n'"b.md"; tc_stage "$TC_NL" "tmp/a"$'\n'"b.md"
+TC_EMPTY="$(tc_repo empty)"
+# 前提: fixture が狙いどおり（staged の tmp/ がある・無い）でないと、下の pass・deny は何も検査しない
+assert_equal "TC 前提: TC_TMP の staged に tmp/x.md" "tmp/x.md" "$(git -C "$TC_TMP" diff --cached --name-only | grep '^tmp/')"
+assert_equal "TC 前提: TC_CLEAN の staged は src/a.ts だけ" "src/a.ts" "$(git -C "$TC_CLEAN" diff --cached --name-only)"
+assert_equal "TC 前提: TC_NL の staged は引用されて tmp/ で始まらない（-z で読む理由）" "no" \
+    "$(git -C "$TC_NL" diff --cached --name-only | grep -q '^tmp/' && echo yes || echo no)"
+tc "deny: staged に tmp/ がある repo の commit" deny 'git commit -m x' "$TC_TMP"
+tc "deny: -C で指した repo（cwd はきれい）" deny "git -C $TC_TMP commit -m x" "$TC_CLEAN"
+tc "deny: 1 回の代入の -C" deny "W=$TC_TMP; git -C \$W commit -m x" "$TC_CLEAN"
+tc "deny: cd の後の commit" deny "cd $TC_TMP && git commit -m x" "$TC_CLEAN"
+tc "deny: サブディレクトリ v2 から commit（staged に v2/tmp/y.md）" deny 'git commit -m x' "$TC_SUB/v2"
+tc "deny: 日本語のファイル名の tmp/" deny 'git commit -m x' "$TC_JA"
+tc "deny: 改行を含むファイル名の tmp/" deny 'git commit -m x' "$TC_NL"
+tc "deny: パス指定の tmp/" deny 'git commit -m x -- tmp/x.md' "$TC_CLEAN"
+tc "deny: Codex でも -C の絶対パスなら deny" deny "git -C $TC_TMP commit -m x" "$TC_CLEAN" codex
+tc "deny: 同居（index が空からの xargs の add と commit）" deny 'git diff --name-only | xargs git add && git commit -m x' "$TC_EMPTY"
+tc "deny: 同居（変数の引数の add と commit）" deny 'git add $FILES && git commit -m x' "$TC_EMPTY"
+tc "deny: 同居（bash -c の add と commit）" deny "bash -c 'git add src' && git commit -m x" "$TC_EMPTY"
+tc "deny: 同居（eval の add と commit）" deny "eval 'git add src'; git commit -m x" "$TC_EMPTY"
+tc "pass: staged が src/a.ts だけ" pass 'git commit -m x' "$TC_CLEAN"
+tc "pass: commit を含まない xargs の add" pass 'xargs git add < list' "$TC_TMP"
+tc "pass: 展開できない -C（cwd の staged に tmp/ があっても止めない）" pass 'git -C $X commit -m x' "$TC_TMP"
+tc "pass: メッセージに tmp/ を含むだけ" pass 'git commit -m "tmp/ を外す"' "$TC_CLEAN"
+tc "pass: 非 git ディレクトリ" pass 'git commit -m x' "$t_dir"
+tc "pass: パス指定に tmp/ を含まない（staged の tmp/ は commit されない）" pass 'git commit -m x -- src/a.ts' "$TC_TMP"
+tc "pass: 別の repo の commit（cwd の staged の tmp/ は見ない）" pass "git -C $TC_CLEAN commit -m x" "$TC_TMP"
+tc "pass: 直接の引数の add と commit（読める add）" pass 'git add src/a.ts && git commit -m x' "$TC_CLEAN"
+tc "pass: Codex で -C が無い（実行先が見えないので止めない）" pass 'git commit -m x' "$TC_TMP" codex
+TC_MSG="$(i=0; while [[ $i -lt 300 ]]; do printf 'これは長い日本語のコミットメッセージの行です。'; i=$((i + 1)); done)"
+tc "pass: 8 KB 超の日本語の commit メッセージ（heredoc）" pass "$(printf "git commit -F - <<'EOF'\n%s\nEOF" "$TC_MSG")" "$TC_CLEAN"
+# EXD の表を commit に当てる。B（とその sub）の staged に tmp/ を置き、A はきれい
+for d in "$EXD_B" "$EXD_B/sub"; do mkdir -p "$d/tmp"; printf 'x\n' >"$d/tmp/x.md"; tc_stage "$d" tmp/x.md; done
+for row in "${EXD_ROWS[@]}"; do
+    IFS='#' read -r tpl where mode <<<"$row"
+    want=pass
+    [[ "$where" == B || "$where" == both ]] && want=deny
+    tc "EXD commit（実行先 $where${mode:+、$mode}）: $tpl" "$want" "$(exd_cmd "$tpl" 'commit -m x')" "$EXD_A" "$mode"
 done
 
 # --- GC: permissions.ask を空にし、git config の --global・--system の書き込みだけを hook で ask にする ---
