@@ -12,7 +12,7 @@
 # 4. shared/scripts/ と ~/.claude/scripts/ の同期状態 (実体コピー方式のため。warn 止まり)
 # 5. skill listing の description 総文字数 (budget 監視。warn 止まり)
 # 6. settings.json に登録された hook の実体が存在すること
-# 7. (1) 同期状態を見る実装の対称性（逆走査・glob 対）と、複製した判定の一致（ask を返す hook 5 本の
+# 7. (1) 同期状態を見る実装の対称性（逆走査・glob 対）と、複製した判定の一致（ask を返す hook 3 本の
 #       decide_ask_or_deny は本体を多数決で比べ、setup.sh と複製した「自分のリンク」・マーカーの並びの判定は
 #       本体を比べる。「自前 hook」の判定は基準の文字列が両方にあるかを見る）
 #    (2) ガードレール系 hook（tmp-commit・contract-link・破壊的 git・訂正検知の 4 本）が grep -q へ直接パイプしていないこと
@@ -455,7 +455,9 @@ fn_def_count() {  # $1=関数名, $2=ファイル → 定義の数
 # 各 hook に複製している。複製の欠落・本体の食い違い・関数を通さない ask の直書きは、その hook だけを Codex で
 # 素通しにする。本体は多数決で比べる（先頭の 1 本を基準にすると、先頭が壊れたときに健全な残りを名指しする）
 da_votes=""
-for hook_name in hook-confirm-destructive-git.sh hook-block-local-contract-link.sh hook-block-tmp-commit.sh hook-lint-skill-frontmatter.sh hook-confirm-external-curl.sh; do
+# tmp-commit と contract-link は 2026-11-30 の決定で ask をやめた（deny だけ）ので一覧に入れない。ask の直書きが
+# 戻れば、下の直書きの検査（全 hook を見る）が名指しする
+for hook_name in hook-confirm-destructive-git.sh hook-lint-skill-frontmatter.sh hook-confirm-external-curl.sh; do
     hook_path="${REPO_SHARED}/scripts/${hook_name}"
     if [ ! -f "$hook_path" ]; then
         warn "${hook_name} がありません（ask を返す hook の一覧が古い）"
@@ -475,7 +477,8 @@ done
 da_n=$(printf '%s' "$da_votes" | grep -c . || true)
 if [ "$da_n" -ge 3 ]; then
     da_top=$(printf '%s' "$da_votes" | awk '{ print $1 }' | sort | uniq -c | sort -rn | sed -n 1p)
-    if [ "$(echo "$da_top" | awk '{ print $1 }')" -ge 3 ]; then
+    # 最多票が有効票の過半数なら、その本体を正として少数を名指しする（3 本中 2 本の一致も名指しできるように）
+    if [ "$(( $(echo "$da_top" | awk '{ print $1 }') * 2 ))" -gt "$da_n" ]; then
         da_major=$(echo "$da_top" | awk '{ print $2 }')
         while read -r da_sum da_hook; do
             [ -n "$da_sum" ] || continue
@@ -483,14 +486,14 @@ if [ "$da_n" -ge 3 ]; then
             warn "${da_hook} の decide_ask_or_deny() の本体が多数派と違う（複製の片側だけを直した。Codex での判定がこの hook だけ変わる）"
         done <<<"$da_votes"
     else
-        warn "decide_ask_or_deny() の複製が一致しません（多数派が無い。全 5 本を見比べてください）"
+        warn "decide_ask_or_deny() の複製が一致しません（多数派が無い。全 3 本を見比べてください）"
     fi
 elif [ "$da_n" -eq 2 ]; then
     if [ "$(printf '%s' "$da_votes" | awk '{ print $1 }' | sort -u | grep -c . || true)" -ne 1 ]; then
         warn "decide_ask_or_deny() の複製が一致しません（残る 2 本の本体が違う）"
     fi
 fi
-# 直書きの ask は、一覧にある hook に限らず全 hook を見る（5 本目が足されても検知できるように）。
+# 直書きの ask は、一覧にある hook に限らず全 hook を見る（一覧に無い hook が ask を足しても検知できるように）。
 # 二重引用符の中のエスケープ（\"ask\"）も拾う。コメント行は除く（この仕組みを説明するコメントに "ask" の表記が入るため）
 for hook_path in "$REPO_SHARED"/scripts/hook-*.sh; do
     [ -f "$hook_path" ] || continue
@@ -524,7 +527,7 @@ for self_file in "$REPO_ROOT/setup.sh" "${BASH_SOURCE[0]}"; do
 done
 
 if [ "$warn_count" -eq "$sym_warn_before" ]; then
-    pass "対称性: 逆走査・glob 対・ask を返す 5 本の decide_ask_or_deny・自分のリンク・マーカーの並び・自前 hook の判定は揃っています（本体が一致）"
+    pass "対称性: 逆走査・glob 対・ask を返す 3 本の decide_ask_or_deny・自分のリンク・マーカーの並び・自前 hook の判定は揃っています（本体が一致）"
 fi
 
 

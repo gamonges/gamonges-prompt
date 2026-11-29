@@ -1311,7 +1311,8 @@ assert_orphan "W-16 ~/.claude.json も環境変数も無ければ ~/.context/.en
     "$(run_orphan "$w/home16" "" --snapshot "$W_SNAPSHOT")" 0 orphans '.milvusSource == "dotenv"'
 
 # =====================================================================
-# GD / CX: ask を返す hook 5 本の Claude 側の出力（ゴールデン）と、Codex 側の ask → deny 変換
+# GD / CX: ガードレール hook の Claude 側の出力（ゴールデン）と、Codex 側の ask → deny 変換（ask を返すのは 3 本。
+# tmp-commit と contract-link は deny だけなので、Codex でも deny のまま [要確認] を付けないことを見る）
 # =====================================================================
 # Codex は permissionDecision: "ask"（確認プロンプト）に未対応で、未対応の値は hook の失敗として
 # 扱われ操作が続行する（ガードが黙って開く）。Codex の PreToolUse 入力は turn_id を持つ
