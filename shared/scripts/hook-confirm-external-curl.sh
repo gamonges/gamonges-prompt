@@ -98,7 +98,7 @@ SECRET_NAME = re.compile(r"key|token|secret|auth|password|session", re.I)
 SECRET_HEADER = {"authorization", "proxy-authorization", "cookie"}
 SECRET_QUERY = re.compile(r"key|token|secret|password|signature|sig", re.I)
 # 後ろに別のコマンドを取るもの。読み飛ばして、その後ろの curl・シェルを探す
-WRAPPERS = {"sudo", "env", "command", "exec", "time", "nohup", "nice", "xargs", "watch",
+WRAPPERS = {"sudo", "env", "command", "exec", "time", "nohup", "nice", "xargs",
             "timeout", "gtimeout", "caffeinate", "stdbuf", "unbuffer", "doas", "flock"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
 # 中の文字列をコマンドとして実行するもの（引用の中を読み直すのはこれだけ）
@@ -409,6 +409,10 @@ def scan(cmd, curlrc, depth=0):
         elif head == "eval":
             scan(" ".join(rest), curlrc, depth + 1)
         elif head in REMOTE:
+            # watch -n 1 curl …・ssh host curl … のように、別々の語で書いた curl もある
+            if "curl" in names[k + 1:]:
+                idx = names.index("curl", k + 1)
+                check_curl(seg[idx + 1:], curlrc)
             for w in rest:
                 if re.search(r"(^|[^\w-])curl([^\w-]|$)", w):
                     scan(w, curlrc, depth + 1)

