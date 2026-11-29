@@ -2371,6 +2371,20 @@ dgpr "ask: リストのファイルが無い（別の名前）" ask 'git push --
 dgpr "ask: origin が github.com でない" ask 'git push --all' "$PR_LAB"
 dgpr "ask: Codex で -C が無い" deny 'git push --all' "$PR_PROT" codex
 : >"$WORK/empty-list"
+# 全 remote・全 push URL・全 Unsure の push を見る（先頭だけを見る回帰で pass に化けない）
+PR_MULTI="$(pr_repo pr-multi feature git@github.com:acme/prot.git)"
+# pushurl が無い remote に --add --push すると push URL が 1 つになるので、先に保護の URL を pushurl に入れる
+git -C "$PR_MULTI" remote set-url --push origin git@github.com:acme/prot.git
+git -C "$PR_MULTI" remote set-url --add --push origin git@github.com:acme/open.git
+assert_equal "DG-PR 前提: PR_MULTI の push URL は 2 つ" "2" "$(git -C "$PR_MULTI" remote get-url --push --all origin | wc -l | tr -d ' ')"
+dgpr "ask: origin の 2 つ目の push URL が保護でない" ask 'git push --all' "$PR_MULTI"
+PR_TWO="$(pr_repo pr-two feature git@github.com:acme/prot.git)"
+git -C "$PR_TWO" remote add other git@github.com:acme/open.git
+dgpr "ask: リモートを明示しない --all で、2 つ目の remote が保護でない" ask 'git push --all' "$PR_TWO"
+dgpr "pass: 保護の remote を明示すれば、他の remote は見ない" pass 'git push --all origin' "$PR_TWO"
+dgpr "ask: Unsure の push 2 本のうち 2 本目の実行先が保護でない" ask "git push --all && git -C $PR_OPEN push --all" "$PR_PROT"
+mkdir -p "$WORK/pr-norepo"
+dgpr "ask: 実行先が git の repo でない（照合の git が失敗する）" ask "cd $WORK/pr-norepo && git push -q origin HEAD" "$PR_PROT"
 dgpr "ask: リストが空（作った後）" ask 'git push --all' "$PR_PROT" "" "$WORK/empty-list"
 
 # --- EXD: git の実行先の解決（push と commit で同じ表を当てる。commit は TC 節で同じ配列を回す）---
@@ -2468,6 +2482,14 @@ tc "pass: 別の repo の commit（cwd の staged の tmp/ は見ない）" pass
 tc "pass: 直接の引数の add と commit（読める add）" pass 'git add src/a.ts && git commit -m x' "$TC_CLEAN"
 tc "pass: Codex で -C が無い（実行先が見えないので止めない）" pass 'git commit -m x' "$TC_TMP" codex
 TC_MSG="$(i=0; while [[ $i -lt 300 ]]; do printf 'これは長い日本語のコミットメッセージの行です。'; i=$((i + 1)); done)"
+# 判定に失敗したら deny に倒す（tmp/ の commit 禁止は規則なので、読めないときは書き直してもらう）
+TC_FAKE="$WORK/tc-fake-python"
+mkdir -p "$TC_FAKE"
+printf '#!/bin/sh\nexit 1\n' >"$TC_FAKE/python3"
+chmod +x "$TC_FAKE/python3"
+out="$(jq -nc --arg w "$TC_CLEAN" '{tool_input:{command:"git commit -m x"},cwd:$w}' | env -u CLAUDE_CODE_HOOK_TRACE PATH="$TC_FAKE:$PATH" bash "$TMP_HOOK" 2>/dev/null)"
+assert_equal "TC python3 が落ちたら、staged がきれいでも deny" "deny" "$(decision_of "$out")"
+tc "deny: 解析できない（閉じていない引用）git commit" deny 'git commit -m "x' "$TC_CLEAN"
 tc "pass: 8 KB 超の日本語の commit メッセージ（heredoc）" pass "$(printf "git commit -F - <<'EOF'\n%s\nEOF" "$TC_MSG")" "$TC_CLEAN"
 # EXD の表を commit に当てる。B（とその sub）の staged に tmp/ を置き、A はきれい
 for d in "$EXD_B" "$EXD_B/sub"; do mkdir -p "$d/tmp"; printf 'x\n' >"$d/tmp/x.md"; tc_stage "$d" tmp/x.md; done
