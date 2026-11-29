@@ -176,9 +176,9 @@ git -C "$f1" commit -qm init
 echo '{"dependencies":{"@x/contract":"link:../../../contract"}}' > "$f1/apps/web/package.json"
 git -C "$f1" add apps/web/package.json
 assert_hook_contains \
-    "F-1 monorepo のサブディレクトリ (apps/web) を cwd にした commit で ask になる" \
+    "F-1 monorepo のサブディレクトリ (apps/web) を cwd にした commit で deny になる" \
     "$(run_hook 'git commit -m x' "$f1/apps/web")" \
-    '"permissionDecision": "ask"'
+    '"permissionDecision": "deny"'
 
 # --- F-2: git commit -am を検知する ---
 # 判定材料が diff --cached だけだと、staged していない link: を -a で取り込む形が素通しする。
@@ -194,9 +194,9 @@ git -C "$f2" commit -qm init
 # staged にしない。-a が拾う経路を検査する
 echo '{"dependencies":{"@x/contract":"link:../../../contract"}}' > "$f2/apps/web/package.json"
 assert_hook_contains \
-    "F-2 unstaged な link: を git commit -am で取り込む形で ask になる" \
+    "F-2 unstaged な link: を git commit -am で取り込む形で deny になる" \
     "$(run_hook 'git commit -am x' "$f2")" \
-    '"permissionDecision": "ask"'
+    '"permissionDecision": "deny"'
 
 # --- F-3: draft: 判定がエントリ末尾の注記に反応しない ---
 # collectDrivingEntries が継続行を連結するため、判定を連結済み文字列に当てると
@@ -320,7 +320,7 @@ git -C "$g1b" add pnpm-lock.yaml
 assert_hook_contains \
     "G-1b 引用符付きの specifier: link: を検出する" \
     "$(run_hook 'git commit -m x' "$g1b")" \
-    '"permissionDecision": "ask"'
+    '"permissionDecision": "deny"'
 
 # --- G-2: ドメイン語の draft: で actual: 欠落の error が消えない ---
 # draft: をエントリ 1 行目のどこでも拾うと、「ステータスが draft: のまま」のような本文が
@@ -366,20 +366,51 @@ git -C "$g3" add apps/web/package.json
 assert_hook_contains \
     "G-3 git commit の後ろの cd で基点が上書きされない" \
     "$(run_hook 'git commit -m x && cd /tmp' "$g3")" \
-    '"permissionDecision": "ask"'
+    '"permissionDecision": "deny"'
 
 # 改行区切りのコマンド。grep は行単位、bash [[ =~ ]] は文字列全体で ^ を解釈するため、
 # 照合を bash 側へ寄せると複数行コマンドで hook が丸ごとスキップされる。この形を恒久的に固定する
 assert_hook_contains \
     "G-3b 改行区切りのコマンドでもガードが働く" \
     "$(run_hook "$(printf 'git commit -m x\ncd /tmp')" "$g3")" \
-    '"permissionDecision": "ask"'
+    '"permissionDecision": "deny"'
 
 # コマンド置換の中の git commit。境界クラスに ( が無いと検知できない
 assert_hook_contains \
     "G-4 コマンド置換の中の git commit を検知する" \
     "$(run_hook 'echo $(git commit -m x)' "$g3")" \
-    '"permissionDecision": "ask"'
+    '"permissionDecision": "deny"'
+
+# --- CL: 決定 5。検出は deny（確認ではない）。commit 先を静的に特定できなければ検査しない（ask も出さない）。
+# 第一ガードは link-contract.sh の skip-worktree。抜け道は同じ単純コマンドの先頭の ALLOW_LOCAL_LINK=1 だけ
+cl_clean="$WORK/cl-clean"
+git_init "$cl_clean"
+touch "$cl_clean/pnpm-lock.yaml"
+git -C "$cl_clean" add pnpm-lock.yaml
+git -C "$cl_clean" commit -qm init
+mkdir -p "$g3/src"
+echo 'a' > "$g3/src/a.ts"
+git -C "$g3" add src/a.ts
+assert_hook_empty "CL-1 commit 先を特定できない（変数の -C）なら、cwd の repo に link: があっても止めない（旧は ask）" \
+    "$(run_hook 'git -C $W commit -m x' "$g3")"
+assert_hook_empty "CL-2 別の repo への commit は、cwd の repo の link: で止めない" \
+    "$(run_hook "git -C $cl_clean commit -m x" "$g3")"
+assert_hook_empty "CL-3 ALLOW_LOCAL_LINK=1 を付けた commit は通す" \
+    "$(run_hook 'ALLOW_LOCAL_LINK=1 git commit -m x' "$g3")"
+assert_hook_contains "CL-4 別のセグメントの ALLOW_LOCAL_LINK=1 は抜け道にならない" \
+    "$(run_hook 'ALLOW_LOCAL_LINK=1 true; git commit -m x' "$g3")" '"permissionDecision": "deny"'
+assert_hook_contains "CL-4b 改行で区切った前の行の ALLOW_LOCAL_LINK=1 も抜け道にならない" \
+    "$(run_hook "$(printf 'ALLOW_LOCAL_LINK=1 true\ngit commit -m x')" "$g3")" '"permissionDecision": "deny"'
+assert_hook_empty "CL-5 パス指定の commit は、指定していない staged の package.json で止めない" \
+    "$(run_hook 'git commit -m x -- src/a.ts' "$g3")"
+assert_hook_contains "CL-6 パス指定に package.json を含む commit は止める" \
+    "$(run_hook 'git commit -m "x" -- apps/web/package.json' "$g3")" '"permissionDecision": "deny"'
+out="$(jq -nc --arg w "$g3" '{tool_input:{command:"git commit -m x"},cwd:$w,turn_id:"t"}' | bash "$HOOK" 2>/dev/null)"
+# decision_of・reason_of は後ろで定義するので、ここでは jq で直接読む
+assert_contains "CL-7 検出の deny は Codex でも deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "deny"
+assert_not_contains "CL-7 検出の deny の理由に [要確認] を付けない" "$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out")" "[要確認]"
+assert_contains "CL-8 理由に抜け道を書く（ユーザーに確認したうえで付ける）" \
+    "$(run_hook 'git commit -m x' "$g3" | jq -r '.hookSpecificOutput.permissionDecisionReason' 2>/dev/null)" "ALLOW_LOCAL_LINK=1"
 
 # --- G-5: OR で結合されたテナント述語を warn で拾う ---
 # hasTenantFilter は列名と比較演算子の存在しか見ないため、選言に入った organization_id を
@@ -521,22 +552,22 @@ git -C "$c23" add apps/web/package.json
 # 「含めないと echo $(git commit) が素通しする」というコメントが名指しした形そのものが
 # 素通ししていた（引数なしだと commit の直後が ) になるため）
 assert_hook_contains "C-2a コマンド置換 echo \$(git commit) を検知する（引数なし）" \
-    "$(run_hook 'echo $(git commit)' "$c23")" '"permissionDecision": "ask"'
+    "$(run_hook 'echo $(git commit)' "$c23")" '"permissionDecision": "deny"'
 assert_hook_contains "C-2b サブシェル ( cd repo && git commit ) を検知する" \
-    "$(run_hook "(cd $c23 && git commit)" "$c23")" '"permissionDecision": "ask"'
+    "$(run_hook "(cd $c23 && git commit)" "$c23")" '"permissionDecision": "deny"'
 assert_hook_contains "C-2c セミコロン直後で終わる git commit; を検知する" \
-    "$(run_hook 'git commit;' "$c23")" '"permissionDecision": "ask"'
+    "$(run_hook 'git commit;' "$c23")" '"permissionDecision": "deny"'
 assert_hook_contains "C-2d git commit; echo ok を検知する" \
-    "$(run_hook 'git commit; echo ok' "$c23")" '"permissionDecision": "ask"'
+    "$(run_hook 'git commit; echo ok' "$c23")" '"permissionDecision": "deny"'
 
 # C-3: git の直前にトークンがある形。先頭境界が (^|[;&|(`]) だと素通しする。
 # 1 つ目はこのテストファイル自身が fixture 生成に使っている形
 assert_hook_contains "C-3a 環境変数を前置した git commit を検知する" \
-    "$(run_hook 'GIT_AUTHOR_DATE=2020-01-01 git commit -m y' "$c23")" '"permissionDecision": "ask"'
+    "$(run_hook 'GIT_AUTHOR_DATE=2020-01-01 git commit -m y' "$c23")" '"permissionDecision": "deny"'
 assert_hook_contains "C-3b if-then の中の git commit を検知する" \
-    "$(run_hook 'if true; then git commit -m x; fi' "$c23")" '"permissionDecision": "ask"'
+    "$(run_hook 'if true; then git commit -m x; fi' "$c23")" '"permissionDecision": "deny"'
 assert_hook_contains "C-3c sudo git commit を検知する" \
-    "$(run_hook 'sudo git commit -m x' "$c23")" '"permissionDecision": "ask"'
+    "$(run_hook 'sudo git commit -m x' "$c23")" '"permissionDecision": "deny"'
 
 # 先頭境界を緩めると偽陽性が増えるため、拾ってはいけない形も固定する
 assert_hook_empty "C-3d git add foo commit は検知しない（偽陽性の回帰）" \
@@ -556,7 +587,7 @@ git -C "$m2" commit -qm init
 echo '{"dependencies":{"@x/contract":"link:../../../contract"}}' > "$m2/apps/web/package.json"
 git -C "$m2" add apps/web/package.json
 assert_hook_contains "M-2 -C のパスがバックスラッシュエスケープ空白でも検知する" \
-    "$(run_hook "git -C ${m2// /\\ } commit -m x" "$WORK")" '"permissionDecision": "ask"'
+    "$(run_hook "git -C ${m2// /\\ } commit -m x" "$WORK")" '"permissionDecision": "deny"'
 
 # M-1: && で連結された 2 本目の git commit。先頭一致だけを使うと、1 本目が非 pnpm
 # リポジトリのときに足切りで exit 0 し、2 本目が守るべきリポジトリでも素通しする
@@ -564,7 +595,7 @@ m1_other="$WORK/m1-other"
 git_init "$m1_other"
 assert_hook_contains "M-1 && で連結された 2 本目の git commit も検査する" \
     "$(run_hook "git -C $m1_other commit -m a && git -C $c23 commit -m b" "$WORK")" \
-    '"permissionDecision": "ask"'
+    '"permissionDecision": "deny"'
 
 # M-3: コミットメッセージ本文の -a に誤爆して scope が diff HEAD に化ける（過剰検知）。
 # link: は unstaged のままにするので、ask が出たら誤爆の証拠
@@ -579,7 +610,7 @@ echo '{"dependencies":{"@x/contract":"link:../../../contract"}}' > "$m3/apps/web
 assert_hook_empty "M-3 メッセージ本文の -a では scope が diff HEAD に化けない（過剰検知の回帰）" \
     "$(run_hook 'git commit -m "fix -a flag handling"' "$m3")"
 assert_hook_contains "M-3b 実際の -am は従来どおり検知する" \
-    "$(run_hook 'git commit -am x' "$m3")" '"permissionDecision": "ask"'
+    "$(run_hook 'git commit -am x' "$m3")" '"permissionDecision": "deny"'
 
 # M-5: lockfile 検査の対象範囲は pnpm 8+ の形式（specifier: 単数）に限る。
 # v6-v7 の specifiers:（複数形）マップは意図的に対象外にしており、その判断が
@@ -731,7 +762,7 @@ git -C "$f5" add zz apps/web/package.json
 assert_hook_contains \
     "F-5 変更ファイル 3,000 件（--name-only 約 88 KB）でも link: を検知する" \
     "$(run_hook 'git commit -m x' "$f5")" \
-    '"permissionDecision": "ask"'
+    '"permissionDecision": "deny"'
 
 # =====================================================================
 # link-contract.sh / unlink-contract.sh の挙動テスト（H-1〜H-7）
@@ -964,7 +995,7 @@ printf 'packages:\n  - "apps/*"\noverrides:\n  "@x/contract": link:../../backend
     > "$h6/pnpm-workspace.yaml"
 git -C "$h6" add pnpm-workspace.yaml
 assert_hook_contains "H-6 pnpm-workspace.yaml の overrides: link: を hook が検知する" \
-    "$(run_hook 'git commit -m x' "$h6")" '"permissionDecision": "ask"'
+    "$(run_hook 'git commit -m x' "$h6")" '"permissionDecision": "deny"'
 
 # --- H-7: 第一ガードを張る対象が無いとき、その事実を出力する ---
 # 非 workspace 形状では pnpm が tracked file を 1 つも変えないため skip-worktree を張れない。
@@ -1392,7 +1423,7 @@ assert_golden "GD-3 tmp-commit: git add を運ぶ wrapper は commit が無け�
 GD_OPAQUE_COMMIT="$(claude_payload '{"tool_name":"Bash","tool_input":{"command":"git diff --name-only | xargs git add && git commit -m x"},"cwd":"/"}')"
 assert_golden "GD-3b tmp-commit: 読めない add と commit の同居は deny" block-tmp-commit-opaque-add-commit-deny "$TMP_HOOK" "$GD_OPAQUE_COMMIT"
 assert_golden "GD-4 tmp-commit: git add -A は deny" block-tmp-commit-add-all-deny "$TMP_HOOK" "$GD_ADD_ALL"
-assert_golden "GD-5 local-contract-link: staged な link: は ask" block-local-contract-link-package-json-ask "$HOOK" "$GD_COMMIT"
+assert_golden "GD-5 local-contract-link: staged な link: は deny" block-local-contract-link-package-json-deny "$HOOK" "$GD_COMMIT"
 assert_golden "GD-6 lint: frontmatter 無しの Write は ask" lint-skill-frontmatter-write-no-frontmatter "$LINT_HOOK" "$LINT_NO_FM"
 assert_golden "GD-7 lint: 必須フィールド欠落の Write は deny" lint-skill-frontmatter-write-missing-description "$LINT_HOOK" "$LINT_NO_DESC"
 assert_golden "GD-8 lint: トリガー語の無い Write は ask" lint-skill-frontmatter-write-no-trigger "$LINT_HOOK" "$LINT_NO_TRIGGER"
@@ -1416,7 +1447,10 @@ out="$(printf '%s' "$(jq -c '. + {turn_id: "t-test"}' <<<"$GD_OPAQUE_COMMIT")" |
 assert_equal "CX-2 tmp-commit の同居の deny は Codex でも deny" "deny" "$(decision_of "$out")"
 assert_equal "CX-2 tmp-commit の同居の deny の理由に [要確認] を付けない" "no" \
     "$([[ "$(reason_of "$out")" == *"[要確認]"* ]] && echo yes || echo no)"
-assert_ask_becomes_deny "CX-3 local-contract-link" "$HOOK" "$GD_COMMIT" "link: / file:"
+out="$(printf '%s' "$(jq -c '. + {turn_id: "t-test"}' <<<"$GD_COMMIT")" | bash "$HOOK" 2>/dev/null)"
+assert_equal "CX-3 local-contract-link の検出は Codex でも deny" "deny" "$(decision_of "$out")"
+assert_equal "CX-3 local-contract-link の deny の理由に [要確認] を付けない" "no" \
+    "$([[ "$(reason_of "$out")" == *"[要確認]"* ]] && echo yes || echo no)"
 assert_ask_becomes_deny "CX-4 lint: frontmatter 無し" "$LINT_HOOK" "$LINT_NO_FM" "YAML frontmatter"
 assert_ask_becomes_deny "CX-5 lint: トリガー語なし" "$LINT_HOOK" "$LINT_NO_TRIGGER" "トリガー語"
 assert_ask_becomes_deny "CX-6 lint: Edit の前処理失敗" "$LINT_HOOK" "$LINT_EDIT_FAIL" "前処理に失敗しました"

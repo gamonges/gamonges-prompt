@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PreToolUse hook: 依存宣言が link: / file: のままの package.json を commit しようとしたら ask
+# PreToolUse hook: 依存宣言が link: / file: のままの package.json を commit しようとしたら deny
 # 公式: https://code.claude.com/docs/en/hooks
 # matcher: "Bash" 限定で settings.json から登録
 #
@@ -15,8 +15,9 @@
 #   - pnpm workspace は workspace: プロトコルを使うので、コミットされた package.json の
 #     link: / file: はほぼ常に事故。汎用にすると適用範囲も広がる
 #
-# 判定は deny ではなく ask。file: を正規に使うリポジトリでの誤爆に備える
-# （bypassPermissions 下では deny にマッチした操作は確認プロンプトなしでブロックされる）。
+# 検出は deny（確認ではない。Claude・Codex とも同じ）。file: を正規に使う commit は、ユーザーに確認したうえで
+# 同じ単純コマンドの先頭に ALLOW_LOCAL_LINK=1 を付けて通す（hook-block-full-test.sh の ALLOW_FULL_TEST=1 と同じ形）。
+# commit 先を静的に特定できないときは検査しない（ask も出さない）。30 日の実データで ask 58 件・検出 0 件だった
 
 set -euo pipefail
 
@@ -37,31 +38,15 @@ trace() {
   fi
 }
 
-# Codex は permissionDecision: "ask"（確認プロンプト）に未対応で、未対応の値は hook の失敗として
-# 扱われ、操作が続行する（= ガードが黙って開く）。Codex の PreToolUse 入力は turn_id を持つ
-# （Claude Code の入力には無い）ので、それで見分けて ask を deny に変え、確認をユーザーに戻す。
-# 共通ファイルを source しない: source が失敗すると exit コードが 2 以外になり、ガードが黙って開く。
-# 同じ関数を ask を返す hook に複製し、verify-skills.sh の対称性 check が存在を確かめる
-decide_ask_or_deny() {  # $1=理由, $2=Codex で止めたときの次の行動（省略可）
-  local decision="ask" reason="$1"
-  if echo "$INPUT" | jq -e 'has("turn_id")' >/dev/null 2>&1; then
-    decision="deny"
-    reason="[要確認] ${reason} — Codex は確認プロンプトに未対応のため止めました。${2:-ユーザーに確認し、ユーザー自身に実行してもらってください。}"
-  fi
-  # trace に実際の判定を記録するため（Codex では deny）
-  LAST_DECISION="$decision"
-  jq -n --arg decision "$decision" --arg reason "$reason" '{
+# 検出したら deny を出す（理由の末尾に抜け道を足す）
+block() {  # $1=理由
+  jq -n --arg reason "$1 正規の file: 依存なら、ユーザーに確認したうえで git commit の先頭に ALLOW_LOCAL_LINK=1 を付けてください。" '{
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
-      permissionDecision: $decision,
+      permissionDecision: "deny",
       permissionDecisionReason: $reason
     }
   }'
-}
-
-# 呼び出し元（4 か所）は ask と書いたまま。Codex では deny に変わる
-ask() {
-  decide_ask_or_deny "$1"
 }
 
 # パターン照合はすべてここを通す。grep -q / head -1 のように読み手が早期終了すると、
@@ -174,12 +159,12 @@ GIT_C_RE="git[[:space:]]+-C[[:space:]]+$PATH_ARG"
 # 境界クラスに改行を足す回避も、改行入りパターンを grep が複数パターンとして解釈するので採れない
 
 # 1 つの `git commit` 一致について手順 2-9 を実行する。
-# 戻り値: 0 = ask を出していない（次の一致へ進んでよい） / 1 = ask を出した（打ち切る）。
+# 戻り値: 0 = deny を出していない（次の一致へ進んでよい） / 1 = deny を出した（打ち切る）。
 # 一致ごとに独立した基点を持つため、状態はすべて local にする
 check_commit() {  # $1=git commit の一致文字列
   local matched="$1"
   local prefix base base_resolved GIT_C_MATCHES CD_MATCHES extracted resolved toplevel
-  local COMMIT_ARGS scope_label changed pkg_diff lock_diff
+  local COMMIT_ARGS scope_label changed pkg_diff lock_diff commit_dir
   local -a DIFF_SCOPE
 
   # 2-3. 基点を決める。既定は .cwd で、コマンドから静的に抽出できれば上書きする。
@@ -228,6 +213,7 @@ check_commit() {  # $1=git commit の一致文字列
   # pnpm-lock.yaml を探すと「pnpm 非使用」と誤判定してガードが全面素通しする。
   # 解決できない場合（git 管理外）は素通しでよい。ここを ask にすると非 git ディレクトリでの
   # commit 全般が ask になり、手順 4 が避けている ask 疲れを招く
+  commit_dir="$base"
   if [[ -n "$base" ]] && toplevel=$(git -C "$base" rev-parse --show-toplevel 2>/dev/null); then
     base="$toplevel"
   fi
@@ -243,12 +229,21 @@ check_commit() {  # $1=git commit の一致文字列
     return 0
   fi
 
-  # 5. 基点を確定できていなければ ask（fail-closed）。
-  #    ここまで来た時点で pnpm を使うリポジトリなので、ask に価値がある
+  # 5. 基点を確定できていなければ検査しない（cwd の repo で代わりに判定すると、別の repo への正常な commit を
+  #    deny しうる。deny は承認で進めない）。第一ガードは link-contract.sh の skip-worktree
   if [[ "$base_resolved" -eq 0 ]]; then
-    ask "git commit の対象リポジトリを静的に特定できませんでした（変数展開を含むパス / 複数の cd / 実在しないパス など）。pnpm を使うリポジトリなので、依存宣言が link: / file: のままの package.json を巻き込んでいないか確認のうえ承認してください。"
-    trace "matched=true decision=${LAST_DECISION:-ask} reason=base-unresolved"
-    return 1
+    trace "matched=false reason=base-unresolved-skip"
+    return 0
+  fi
+
+  # 抜け道: 一致した git commit と同じ単純コマンドの先頭の代入に ALLOW_LOCAL_LINK=1 がある
+  # 一致は先頭の境界の 1 文字（; や改行）から始まりうるので、それも含めて区切る
+  local simple="${prefix}${matched:0:1}"
+  simple="${simple##*[;&|(]}"
+  simple="${simple##*$'\n'}"
+  if [[ " $simple " == *" ALLOW_LOCAL_LINK=1 "* ]]; then
+    trace "matched=false reason=allow-local-link"
+    return 0
   fi
 
   # 6. commit の対象範囲を決める。
@@ -269,9 +264,29 @@ check_commit() {  # $1=git commit の一致文字列
     DIFF_SCOPE=(diff --cached)
     scope_label=diff-cached
   fi
+  # パスを指定した commit（git commit … -- <paths>）は、指定したパスの作業ツリーの内容だけを commit する。
+  # index の他の staged を理由に止めない。読めない形（$・バッククォート・glob・引用）なら全体のまま（安全側）
+  local -a PATHSPEC=()
+  local commit_rest="${COMMAND#*"$matched"}"
+  commit_rest="${commit_rest%%[;&|]*}"
+  commit_rest="${commit_rest%%$'\n'*}"
+  if [[ " $commit_rest " == *" -- "* ]]; then
+    local spec_text="${commit_rest#* -- }"
+    if [[ "$spec_text" != *[\$\`*?\[\"\']* && -n "${spec_text// /}" ]]; then
+      read -r -a PATHSPEC <<<"$spec_text"
+      DIFF_SCOPE=(diff HEAD)
+      scope_label=pathspec
+    fi
+  fi
 
   # 7. 対象に package.json / pnpm-lock.yaml が含まれるか
-  if ! changed=$(git -C "$base" "${DIFF_SCOPE[@]}" --name-only 2>/dev/null); then
+  if [[ ${#PATHSPEC[@]} -gt 0 ]]; then
+    # パスは commit したディレクトリからの相対。出力の名前は repo のルートからの相対
+    changed=$(git -C "$commit_dir" "${DIFF_SCOPE[@]}" --name-only -- "${PATHSPEC[@]}" 2>/dev/null) || {
+      trace "matched=false reason=git-failed base=$base scope=$scope_label"
+      return 0
+    }
+  elif ! changed=$(git -C "$base" "${DIFF_SCOPE[@]}" --name-only 2>/dev/null); then
     trace "matched=false reason=git-failed base=$base scope=$scope_label"
     return 0
   fi
@@ -292,17 +307,17 @@ check_commit() {  # $1=git commit の一致文字列
   #    link: を値に取り、行単位の grep ではセクションを判別できないため、拾おうとすると
   #    上と同じ過剰検知になる。v6-v7 でも pnpm link は package.json を書き換えるので、
   #    直上の package.json 検査で捕まる
-  pkg_diff=$(git -C "$base" "${DIFF_SCOPE[@]}" -- '*package.json' 2>/dev/null || true)
+  pkg_diff=$(scope_diff '*package.json' 'package\.json' || true)
   if matches "$pkg_diff" '^\+[^+].*"[^"]+"[[:space:]]*:[[:space:]]*"(link:|file:)'; then
-    ask "commit 対象の package.json に link: / file: のローカル依存宣言が含まれています。ローカル結合のまま commit すると CI の --frozen-lockfile が壊れます。unlink-contract.sh で復元してから commit するか、正規の file: 依存であることを確認のうえ承認してください。"
-    trace "matched=true decision=${LAST_DECISION:-ask} reason=local-link-package-json base=$base scope=$scope_label"
+    block "commit 対象の package.json に link: / file: のローカル依存宣言が含まれています。ローカル結合のまま commit すると CI の --frozen-lockfile が壊れます。unlink-contract.sh で復元してから commit してください。"
+    trace "matched=true decision=deny reason=local-link-package-json base=$base scope=$scope_label"
     return 1
   fi
 
-  lock_diff=$(git -C "$base" "${DIFF_SCOPE[@]}" -- '*pnpm-lock.yaml' 2>/dev/null || true)
+  lock_diff=$(scope_diff '*pnpm-lock.yaml' 'pnpm-lock\.yaml' || true)
   if matches "$lock_diff" '^\+[^+].*specifier:[[:space:]]*['"'"'"]?(link:|file:)'; then
-    ask "commit 対象の pnpm-lock.yaml に link: / file: のローカル解決が含まれています。ローカル結合のまま commit すると CI の --frozen-lockfile が壊れます。unlink-contract.sh で復元してから commit するか、正規の file: 依存であることを確認のうえ承認してください。"
-    trace "matched=true decision=${LAST_DECISION:-ask} reason=local-link-lockfile base=$base scope=$scope_label"
+    block "commit 対象の pnpm-lock.yaml に link: / file: のローカル解決が含まれています。ローカル結合のまま commit すると CI の --frozen-lockfile が壊れます。unlink-contract.sh で復元してから commit してください。"
+    trace "matched=true decision=deny reason=local-link-lockfile base=$base scope=$scope_label"
     return 1
   fi
 
@@ -310,15 +325,31 @@ check_commit() {  # $1=git commit の一致文字列
   #    ここへ書くため、package.json / lockfile だけを見ると素通しする。
   #    非 workspace 形状ではこのファイルが新規作成されて index に無く、第一ガード
   #    （skip-worktree）を張れないため、その構成では本検査が唯一の防御になる
-  ws_diff=$(git -C "$base" "${DIFF_SCOPE[@]}" -- '*pnpm-workspace.yaml' 2>/dev/null || true)
+  ws_diff=$(scope_diff '*pnpm-workspace.yaml' 'pnpm-workspace\.yaml' || true)
   if matches "$ws_diff" '^\+[^+].*['"'"'"]?[^[:space:]'"'"'"]+['"'"'"]?:[[:space:]]*['"'"'"]?(link:|file:)'; then
-    ask "commit 対象の pnpm-workspace.yaml に link: / file: のローカル結合（overrides）が含まれています。ローカル結合のまま commit すると CI の --frozen-lockfile が壊れます。unlink-contract.sh で復元してから commit するか、正規の file: 依存であることを確認のうえ承認してください。"
-    trace "matched=true decision=${LAST_DECISION:-ask} reason=local-link-workspace base=$base scope=$scope_label"
+    block "commit 対象の pnpm-workspace.yaml に link: / file: のローカル結合（overrides）が含まれています。ローカル結合のまま commit すると CI の --frozen-lockfile が壊れます。unlink-contract.sh で復元してから commit してください。"
+    trace "matched=true decision=deny reason=local-link-workspace base=$base scope=$scope_label"
     return 1
   fi
 
   trace "matched=false reason=no-local-link base=$base"
     return 0
+}
+
+# 種類ごとの差分。パス指定の commit では、指定したパスの中で変わったファイルのうち、その種類のものだけを見る
+# （git の pathspec は和なので、'*package.json' と指定したパスを並べると絞れない）
+scope_diff() {  # $1=pathspec の glob, $2=ファイル名の正規表現。呼び出し元の base・DIFF_SCOPE・PATHSPEC・changed を使う
+  if [[ ${#PATHSPEC[@]} -eq 0 ]]; then
+    git -C "$base" "${DIFF_SCOPE[@]}" -- "$1" 2>/dev/null
+    return
+  fi
+  local -a files=()
+  local f
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && files+=("$f")
+  done < <(printf '%s\n' "$changed" | grep -E "(^|/)$2\$" || true)
+  [[ ${#files[@]} -gt 0 ]] || return 0
+  git -C "$base" "${DIFF_SCOPE[@]}" -- "${files[@]}" 2>/dev/null
 }
 
 # `git commit` の全一致を検査する。先頭一致だけを使うと、1 本目が非 pnpm リポジトリのときに
@@ -332,7 +363,7 @@ check_commit() {  # $1=git commit の一致文字列
 # grep -q に適用し損ねていたことが、5 箇所の fail-open を残した直接の原因だった
 while IFS= read -r one_match; do
   [[ -z "$one_match" ]] && continue
-  # ask を出したら打ち切る。同じ commit 群に複数の該当があっても、確認は 1 回で足りる
+  # deny を出したら打ち切る。同じ commit 群に複数の該当があっても、止めるのは 1 回で足りる
   check_commit "$one_match" || exit 0
 done < <(printf '%s\n' "$COMMAND" | grep -oE "$GIT_COMMIT_RE" || true)
 
