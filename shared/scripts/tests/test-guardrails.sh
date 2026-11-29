@@ -2512,7 +2512,8 @@ for cmd in 'git config --global user.email a@b' 'git config --system core.editor
     'git config --global --remove-section a' 'git config set --global x y' 'git config unset --global x' \
     'git -C /r config --global x y' 'echo hi && git config --global core.hooksPath /x' \
     'git config --global core.editor list' 'git config --global alias.x get' "bash -c 'git config --global x y'" \
-    'git config --global --get x; git config --global y z' 'env A=1 git config --global x y'; do
+    'git config --global --get x; git config --global y z' 'env A=1 git config --global x y' \
+    'git config --global x "unterminated'; do
     gc "ask: $cmd" ask "$cmd"
 done
 for cmd in 'git checkout -- f' 'git checkout feat' 'git rebase origin/main' 'git reset --keep HEAD~1' 'git reset HEAD f' \
@@ -2521,7 +2522,8 @@ for cmd in 'git checkout -- f' 'git checkout feat' 'git rebase origin/main' 'git
     'git config --global --list' 'git config --global -l' 'git config get --global user.email' 'git config list --global' \
     'git config --global --show-origin --get x' 'git config core.quotepath off' 'git commit -m "git config --global を直す"' \
     "$(printf "cat <<'EOF' > a.md\ngit config --global x y\nEOF")" 'git -c core.quotepath=off status' \
-    'git -c core.quotepath=off config --get x' 'git config --get x && git -c a=b status'; do
+    'git -c core.quotepath=off config --get x' 'git config --get x && git -c a=b status' \
+    'cat ~/.config/a "unterminated' 'git config --get x "unterminated'; do
     gc "pass: $cmd" pass "$cmd"
 done
 assert_ask_becomes_deny "GC-CX git config --global の書き込み" "$CONFIRM_HOOK" \

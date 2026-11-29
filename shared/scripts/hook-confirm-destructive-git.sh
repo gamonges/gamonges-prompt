@@ -712,7 +712,7 @@ except ConfigAsk as e:
 except Ask as e:
     print(e)
 except ValueError as e:
-    print(f"git push を含むコマンドを解析できません（{e}）")
+    print(f"git push を含むコマンドを解析できません（{e}）" if HAS_PUSH else f"CONFIG\tgit config を含むコマンドを解析できません（{e}）")
 else:
     print("pass")
 PY
@@ -722,7 +722,8 @@ PY
 # 約 64 KB のコマンドで数分かかり、hook が時間切れになる）。tr が失敗したら python に回す（素通しにしない）
 PUSH_PROBE=$(printf '%s' "$COMMAND" | tr -d '\n"\\'"'") || PUSH_PROBE=push
 # git config の --global・--system の書き込みも同じ python で判定する（heredoc の本文・引用の中の語を読まないため）
-if [[ $match -eq 0 && ( "$PUSH_PROBE" == *push* || "$PUSH_PROBE" == *config* ) ]]; then
+# config の側は --global・--system も含むときだけ起動する（config の語は日常のコマンドに多く、解析の失敗で ask にしない）
+if [[ $match -eq 0 && ( "$PUSH_PROBE" == *push* || ( "$PUSH_PROBE" == *config* && ( "$PUSH_PROBE" == *--global* || "$PUSH_PROBE" == *--system* ) ) ) ]]; then
   CWD=$(echo "$INPUT" | jq -r '.cwd // ""')
   IS_CODEX=0
   if echo "$INPUT" | jq -e 'has("turn_id")' >/dev/null 2>&1; then IS_CODEX=1; fi
