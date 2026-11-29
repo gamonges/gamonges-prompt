@@ -342,6 +342,32 @@ class Unsure(Ask):
 DEFAULTS, UNSURE = [], []
 
 
+# cd を確定とみなさない制御の語（中の cd は実行されないことがある）
+CONTROL = {"if", "then", "elif", "else", "while", "until", "for", "case", "do", "{"}
+
+
+def segments_seps(cmd):
+    # segments() と同じ分け方で、各セグメントの直前の区切り（先頭は None。改行は ;）も返す
+    cmd = cmd.replace("\\\n", "").replace("\n", " ; ")
+    cmd = re.sub(r"(?:(?<=[\s;&|()])|^)\d+(?=[<>])", "", cmd)
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    segs, cur, skip, sep = [], [], False, None
+    for t in lex:
+        if skip:
+            skip = False
+        elif re.fullmatch(r"[<>&]*[<>][<>&]*", t):
+            skip = True
+        elif t in SEPARATORS or set(t) <= set(";&|()"):
+            segs.append((sep, cur))
+            cur, sep = [], t
+        else:
+            cur.append(t)
+    segs.append((sep, cur))
+    return segs
+
+
 def parse_push(args, found):
     # 戻り値: (リモート or None, refspec の並び)。Unsure は found に足して読み続ける
     pos, i = [], 0
@@ -404,6 +430,9 @@ def check_push(d, remote, refspecs, can_resolve, cwd, found):
         if not can_resolve:
             found.append(Unsure("押す先を求める git の参照が、この入力からは確かめられません（-C で repo を指すと判定できます）"))
             return
+        # remote.<r>.push は push.default より先に効く（中身が + の強制でありうる）ので、明示したリモートは先に見る
+        if remote and push_config(d, remote, found):
+            return
         # @{push} は今のブランチの押す先しか返さない。matching は同名の全ブランチ（main を含む）を押す
         rc, mode = git(d, "config", "--get", "push.default")
         if rc == 0 and mode == "matching":
@@ -411,8 +440,6 @@ def check_push(d, remote, refspecs, can_resolve, cwd, found):
             return
         if rc not in (0, 1):
             found.append(Unsure("push.default の設定を読めません"))
-            return
-        if remote and push_config(d, remote, found):
             return
         rc, out = git(d, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}")
         if rc != 0 or "/" not in out:
@@ -561,9 +588,13 @@ def scan(cmd, cwd, codex, depth=0, moved=False, here=None):
     # サブシェル・パイプ・バックグラウンドがあると、cd が後ろに効くかが分からない。範囲は読まず、移動の前後の両方を候補にする
     # 2>&1・&> のリダイレクトの & は数えない
     keep = bool(re.search(r"[()]|(?<![|&>])[|&](?![|&>])", stripped))
-    segs = segments(stripped)
+    pairs = segments_seps(stripped)
+    segs = [seg for _, seg in pairs]
+    # cd を確定とみなすのは、列の先頭か ; の後の cd で、制御の語と || が無いときだけ（&&・|| の後や制御の中の cd は
+    # 実行されないことがあり、そのとき後ろの git は元の場所で走る）
+    control = any(sep == "||" for sep, _ in pairs) or any(t in CONTROL for seg in segs for t in seg)
     exported = any(exports_git_env(seg) for seg in segs)
-    for seg in segs:
+    for sep, seg in pairs:
         k, git_env = 0, False
         while k < len(seg):
             name = assignment(seg[k])
@@ -578,7 +609,8 @@ def scan(cmd, cwd, codex, depth=0, moved=False, here=None):
         head, rest = os.path.basename(seg[k]), seg[k + 1:]
         if head in ("cd", "pushd", "popd"):
             moved = True
-            here = None if head == "popd" else move(here, rest[0] if rest else None, keep)
+            sure = sep in (None, ";") and not control and not keep
+            here = None if head == "popd" else move(here, rest[0] if rest else None, not sure)
             continue
         if head != "git":
             # シェル系のラッパーは中身を同じ判定で読む（bash -c 'git pu\sh origin main' は内側で git push になる）
@@ -600,12 +632,13 @@ def scan(cmd, cwd, codex, depth=0, moved=False, here=None):
             if gi is not None and "push" in rest[gi + 1:]:
                 raise Ask(f"{head} の後ろの git push は押す先を確かめられません")
             continue
-        args, d, i, explicit_c, bad_opt, where = rest, cwd, 0, False, None, here
+        args, d, i, explicit_c, bad_opt, where, c_rel = rest, cwd, 0, False, None, here, False
         while i < len(args) and args[i].startswith("-"):
             a = args[i]
             if a == "-C" and i + 1 < len(args):
                 p = args[i + 1]
                 d = p if os.path.isabs(p) else (os.path.join(d, p) if d else "")
+                c_rel = c_rel or not os.path.isabs(p)
                 where = move(where, p, False)
                 explicit_c = True
                 i += 2
@@ -633,15 +666,16 @@ def scan(cmd, cwd, codex, depth=0, moved=False, here=None):
         push_args = args[i + 1:]
         if any(re.search(r"[$`*?\[\]{}]", w) for w in push_args):
             raise Ask("git push の引数に、展開されるまで値の決まらない文字があります")
-        # 前のセグメントの cd と Codex の workdir は判定のディレクトリを替えるが、hook からは見えない
-        can_resolve = bool(d) and (explicit_c or not (moved or codex))
+        # 前のセグメントの cd と Codex の workdir は判定のディレクトリを替えるが、hook からは見えない。
+        # -C が相対で前に cd（か Codex）があるときは判定のディレクトリを決めない（cwd から -C を重ねると前の cd を見落とす）
+        can_resolve = bool(d) and ((explicit_c and not (c_rel and (moved or codex))) or not (moved or codex))
         found = []
         remote, refspecs = parse_push(push_args, found)
         check_push(d, remote, refspecs, can_resolve, cwd, found)
         DEFAULTS.extend(str(f) for f in found if isinstance(f, Default))
         unsure = [str(f) for f in found if isinstance(f, Unsure)]
         if unsure:
-            UNSURE.append((unsure[0], where, remote))
+            UNSURE.append((unsure[0], where, remote, refspecs))
 
 
 GITHUB = re.compile(r"^(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.I)
@@ -681,12 +715,24 @@ def protected_pass():
     allowed = protected()
     if not allowed:
         return False
-    for _, where, remote in UNSURE:
+    for _, where, remote, refspecs in UNSURE:
         if not where:
             return False
         for c in where:
             rc, top = git(c, "rev-parse", "--show-toplevel")
             if rc != 0 or not top:
+                return False
+            # remote.<r>.push は押す先を refspec の外で決める（+ の強制でありうる）。設定があるか読めなければ通さない
+            rc, _ = git(top, "config", "--get-regexp", r"^remote\..*\.push$")
+            if rc != 1:
+                return False
+            # 候補の repo を判定のディレクトリにして当て直す。Hard・Default が出たら通さない（Unsure のままなら通してよい）
+            found = []
+            try:
+                check_push(c, remote, refspecs, True, c, found)
+            except Ask:
+                return False
+            if any(isinstance(f, Default) for f in found):
                 return False
             urls = push_urls(top, remote)
             if not urls:

@@ -2388,6 +2388,37 @@ mkdir -p "$WORK/pr-norepo"
 dgpr "ask: 実行先が git の repo でない（照合の git が失敗する）" ask "cd $WORK/pr-norepo && git push -q origin HEAD" "$PR_PROT"
 dgpr "ask: リストが空（作った後）" ask 'git push --all' "$PR_PROT" "" "$WORK/empty-list"
 
+# --- FX-1: cd の後の相対の -C は判定のディレクトリを決めない。cd を確定とみなすのは列の先頭か ; の後だけ ---
+# cwd から -C だけを重ねると前の cd を見落とし、別の repo の HEAD（feature）で判定して既定のブランチへの push を通した
+FX_A="$(pr_repo fx-a feature git@github.com:acme/open.git)"
+FX_B="$(pr_repo fx-b main git@github.com:acme/open.git)"
+pr_repo fx-b/sub main git@github.com:acme/open.git >/dev/null
+dgpr "FX-1 ask: cd の後の -C .（実行先の B は main）" ask "cd $FX_B && git -C . push origin HEAD" "$FX_A"
+dgpr "FX-1 ask: 相対の cd の後の -C ." ask "cd ../fx-b && git -C . push origin HEAD" "$FX_A"
+dgpr "FX-1 ask: cd の後の -C sub" ask "cd $FX_B && git -C sub push origin HEAD" "$FX_A"
+dgpr "FX-1 pass: cd の無い -C .（cwd の A は feature）" pass 'git -C . push origin HEAD' "$FX_A"
+dgpr "FX-1 pass: -C の絶対パスは cd の後でも解決する（A は feature）" pass "cd $FX_B && git -C $FX_A push origin HEAD" "$FX_A"
+# 実行されないことがある cd（&& ・|| の後・制御の中）は確定とみなさず、移動の前後の両方を候補にする
+dgpr "FX-1 ask: && の後の cd（実行されなければ cwd の OPEN で push する）" ask "false && cd $PR_PROT; git push --all" "$PR_OPEN"
+dgpr "FX-1 ask: || の後の cd" ask "true || cd $PR_PROT; git push --all" "$PR_OPEN"
+dgpr "FX-1 ask: if の中の cd" ask "if true; then cd $PR_PROT; fi; git push --all" "$PR_OPEN"
+dgpr "FX-1 pass: ; の後の cd は確定" pass "echo a; cd $PR_PROT && git push --all" "$PR_OPEN"
+
+# --- FX-2: 保護リストで通す前に、候補の repo ごとに push を当て直す。remote.*.push の設定があれば通さない ---
+FX_PF="$(pr_repo fx-pf feature git@github.com:acme/prot.git)"
+FX_PM="$(pr_repo fx-pm main git@github.com:acme/prot.git)"
+dgpr "FX-2 ask: 候補の 1 つ（PM）で HEAD が main（どちらも保護）" ask "(cd $FX_PM); git push origin HEAD" "$FX_PF"
+dgpr "FX-2 pass: 候補がどちらも feature なら通す（上の ask と対）" pass "(cd $FX_PF); git push origin HEAD" "$PR_PROT"
+FX_MATCH="$(pr_repo fx-match feature git@github.com:acme/prot.git)"
+git -C "$FX_MATCH" config push.default matching
+git -C "$FX_MATCH" config remote.origin.push '+refs/heads/*:refs/heads/*'
+dgpr "FX-2 ask: matching と強制の remote.origin.push がある保護の repo の git push" ask 'git push' "$FX_MATCH"
+FX_RPUSH="$(pr_repo fx-rpush feature git@github.com:acme/prot.git)"
+git -C "$FX_RPUSH" config remote.origin.push 'refs/heads/feature:refs/heads/feature'
+dgpr "FX-2 ask: remote.origin.push がある保護の repo の --all" ask 'git push --all' "$FX_RPUSH"
+fx_reason="$(jq -nc --arg w "$FX_MATCH" '{tool_input:{command:"git push origin"},cwd:$w}' | CLAUDE_GUARDRAIL_PROTECTED_REPOS_FILE="$PR_LIST" bash "$CONFIRM_HOOK" 2>/dev/null | jq -r '.hookSpecificOutput.permissionDecisionReason // ""')"
+assert_contains "FX-2 明示したリモートは push.default より先に remote.origin.push を見る（理由で確かめる）" "$fx_reason" "remote.origin.push の設定が押す先を決めます"
+
 # --- EXD: git の実行先の解決（push と commit で同じ表を当てる。commit は TC 節で同じ配列を回す）---
 # A は保護でない repo、B は保護の repo。どちらにも sub（同じ名前・別の repo）を置き、取り違えると結果が変わるようにする。
 # 行は「テンプレート#実行先#codex」（テンプレートが | を含むので # で区切る）。期待: A=A の repo で走る / B=B の repo で走る / unknown=確定できない / both=A と B のどちらもありうる（サブシェル・パイプは
