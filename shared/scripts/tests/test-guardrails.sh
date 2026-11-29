@@ -2382,6 +2382,7 @@ PR_TWO="$(pr_repo pr-two feature git@github.com:acme/prot.git)"
 git -C "$PR_TWO" remote add other git@github.com:acme/open.git
 dgpr "ask: リモートを明示しない --all で、2 つ目の remote が保護でない" ask 'git push --all' "$PR_TWO"
 dgpr "pass: 保護の remote を明示すれば、他の remote は見ない" pass 'git push --all origin' "$PR_TWO"
+dgpr "pass: Unsure の push 2 本がどちらも保護の repo（下の ask と対）" pass "git push --all && git -C $PR_PROT push --all" "$PR_PROT"
 dgpr "ask: Unsure の push 2 本のうち 2 本目の実行先が保護でない" ask "git push --all && git -C $PR_OPEN push --all" "$PR_PROT"
 mkdir -p "$WORK/pr-norepo"
 dgpr "ask: 実行先が git の repo でない（照合の git が失敗する）" ask "cd $WORK/pr-norepo && git push -q origin HEAD" "$PR_PROT"
