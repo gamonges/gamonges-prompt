@@ -3,6 +3,6 @@ rc=0
   "hookSpecificOutput": {
     "hookEventName": "PreToolUse",
     "permissionDecision": "ask",
-    "permissionDecisionReason": "curl の宛先 https://example.com が localhost 以外です。外部への curl は事前にユーザー確認が必要です（localhost・127.0.0.0/8・::1 宛ては確認なしで通します）。"
+    "permissionDecisionReason": "curl が外部（https://example.com）へ本文・ファイルを送ります。外部への送信・認証つきの curl は事前にユーザー確認が必要です（本文なしの GET とローカル宛ては確認なしで通します）。"
   }
 }

