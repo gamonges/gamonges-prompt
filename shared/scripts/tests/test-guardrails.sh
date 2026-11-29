@@ -2274,6 +2274,97 @@ assert_equal "DG-P python3 が落ちたら ask" "ask" "$(decision_of "$out")"
 assert_equal "DG-P python3 が落ちても exit 0" "0" "$rc"
 dgp "閉じていない引用（解析の失敗）は ask" ask 'git push origin "feature' "$DGP_FEAT"
 
+# --- DG-PR: 保護リスト（GitHub のブランチ保護が既定のブランチへの直接 push を拒否する repo）では、
+# 押す先を確定できない push（Unsure）を通す。強制・既定のブランチと確定した push（Hard・Default）は通さない。
+# 同じ push・同じコマンドで Unsure の後ろにある Hard・Default も見る（走査を Unsure で止めない）。
+# 照合するのは push の実行先（cd・-C・1 回だけの代入を実行順に解決した repo）で、確定できなければ通さない
+PR_LIST="$WORK/protected.txt"
+printf '# 保護リスト\nAcme/Prot\n\n' >"$PR_LIST"
+pr_repo() {  # $1=名前, $2=今のブランチ, $3=origin の push URL → fixture のパス
+    local d
+    d="$(dgp_repo "$1" "$2")"
+    dgp_upstream "$d" "$2" "$2"
+    git -C "$d" remote set-url origin "$3"
+    echo "$d"
+}
+PR_PROT="$(pr_repo pr-prot feature git@github.com:acme/prot.git)"
+PR_OPEN="$(pr_repo pr-open feature git@github.com:acme/open.git)"
+PR_LAB="$(pr_repo pr-lab feature https://gitlab.com/acme/prot.git)"
+PR_DET="$(pr_repo pr-det feature https://github.com/acme/prot.git)"
+git -C "$PR_DET" checkout -q --detach
+dgpr_run() {  # $1=command, $2=cwd, $3=codex なら turn_id, $4=保護リストのパス（既定は PR_LIST）→ ask / deny / pass
+    local inp out
+    inp="$(jq -nc --arg c "$1" --arg w "$2" '{tool_name:"Bash",tool_input:{command:$c},cwd:$w}')"
+    if [[ "${3:-}" == codex ]]; then inp="$(jq -c '. + {turn_id:"t-test"}' <<<"$inp")"; fi
+    out="$(printf '%s' "$inp" | CLAUDE_GUARDRAIL_PROTECTED_REPOS_FILE="${4:-$PR_LIST}" bash "$CONFIRM_HOOK" 2>/dev/null)"
+    if [[ -z "$out" ]]; then echo pass; else decision_of "$out"; fi
+}
+dgpr() {  # $1=ラベル, $2=期待, $3=command, $4=cwd, $5=codex（省略可）, $6=保護リスト（省略可）
+    assert_equal "DG-PR $1" "$2" "$(dgpr_run "$3" "$4" "${5:-}" "${6:-}")"
+}
+# 前提: 同じ入力がリスト無しでは ask（リストが無いときは今と同じ動作）。これが pass だと、下の pass はリストを見ていない
+dgpr "前提: リスト無しなら --all は ask" ask 'git push --all' "$PR_PROT" "" "$WORK/no-such-protected-list"
+dgpr "pass: 保護の repo で --all" pass 'git push --all' "$PR_PROT"
+dgpr "pass: 1 回の代入の -C（cwd は保護でない）" pass "W=$PR_PROT; git -C \$W push" "$PR_OPEN"
+dgpr "pass: cd の後の origin HEAD（cwd は保護でない）" pass "cd $PR_PROT && git push -q origin HEAD" "$PR_OPEN"
+dgpr "pass: detached の -C の origin HEAD" pass "git -C $PR_DET push origin HEAD" "$PR_OPEN"
+dgpr "pass: Codex でも -C の絶対パスなら通す" pass "git -C $PR_PROT push --all" "$PR_OPEN" codex
+# ask（保護でも）: Hard・Default。Unsure の後ろにあっても見る
+for cmd in 'git push origin main' 'git push --force' 'git push origin +feat' 'git push --all --prune' \
+    "git push origin 'x~1' main" 'git push --mirror' 'git -c x=y push' 'GIT_DIR=/x git push' 'git push origin "$b"' \
+    'timeout 5 git push' "cd $PR_PROT && git push origin HEAD && git push origin +feat" \
+    "cd $PR_PROT && git push origin HEAD +feat" "cd $PR_PROT && git push origin HEAD main"; do
+    dgpr "ask（保護でも）: $cmd" ask "$cmd" "$PR_PROT"
+done
+# ask（保護でない・実行先を確定できない・照合できない）
+dgpr "ask: 保護でない repo の --all" ask 'git push --all' "$PR_OPEN"
+# 後の代入を保護の repo にする（後勝ちで展開すると pass に化ける形）
+dgpr "ask: 2 回代入した変数" ask "W=$PR_OPEN; W=$PR_PROT; git -C \$W push" "$PR_PROT"
+dgpr "ask: 代入の無い変数" ask 'git -C $X push --all' "$PR_PROT"
+dgpr "ask: for で回す変数は 1 回の代入でも展開しない" ask "W=$PR_PROT; for W in $PR_OPEN; do git -C \$W push --all; done" "$PR_PROT"
+dgpr "ask: cd -" ask 'cd - && git push --all' "$PR_PROT"
+dgpr "ask: リストのファイルが無い（別の名前）" ask 'git push --all' "$PR_PROT" "" "$WORK/empty-list"
+dgpr "ask: origin が github.com でない" ask 'git push --all' "$PR_LAB"
+dgpr "ask: Codex で -C が無い" deny 'git push --all' "$PR_PROT" codex
+: >"$WORK/empty-list"
+dgpr "ask: リストが空（作った後）" ask 'git push --all' "$PR_PROT" "" "$WORK/empty-list"
+
+# --- EXD: git の実行先の解決（push と commit で同じ表を当てる。commit は TC 節で同じ配列を回す）---
+# A は保護でない repo、B は保護の repo。どちらにも sub（同じ名前・別の repo）を置き、取り違えると結果が変わるようにする。
+# 行は「テンプレート#実行先#codex」（テンプレートが | を含むので # で区切る）。期待: A=A の repo で走る / B=B の repo で走る / unknown=確定できない / both=A と B のどちらもありうる（サブシェル・パイプは
+# 範囲を読まずに安全側に倒す。(cd B && git X) も both）
+EXD_A="$(pr_repo exd-a feature git@github.com:acme/open.git)"
+EXD_B="$(pr_repo exd-b feature git@github.com:acme/prot.git)"
+pr_repo exd-a/sub feature git@github.com:acme/open.git >/dev/null
+pr_repo exd-b/sub feature git@github.com:acme/prot.git >/dev/null
+EXD_ROWS=(
+    'git @X@#A#'
+    'git -C @B@ @X@#B#'
+    'cd @B@ && git @X@#B#'
+    'cd @B@ && git -C sub @X@#B#'
+    'W=@B@; git -C $W @X@#B#'
+    'W=@A@; W=@B@; git -C $W @X@#unknown#'
+    'git -C $Z @X@#unknown#'
+    'cd - && git @X@#unknown#'
+    '(cd @B@ && git @X@)#both#'
+    '(cd @B@); git @X@#both#'
+    'cd @B@ | git @X@#both#'
+    'git @X@#unknown#codex'
+    'git -C @B@ @X@#B#codex'
+)
+exd_cmd() {  # $1=行のテンプレート, $2=@X@ の置換 → コマンド
+    local t="${1//@A@/$EXD_A}"
+    t="${t//@B@/$EXD_B}"
+    printf '%s' "${t//@X@/$2}"
+}
+for row in "${EXD_ROWS[@]}"; do
+    IFS='#' read -r tpl where mode <<<"$row"
+    want=ask
+    [[ "$where" == B ]] && want=pass
+    [[ "$want" == ask && "$mode" == codex ]] && want=deny
+    dgpr "EXD push（実行先 $where${mode:+、$mode}）: $tpl" "$want" "$(exd_cmd "$tpl" 'push --all')" "$EXD_A" "$mode"
+done
+
 # --- GC: permissions.ask を空にし、git config の --global・--system の書き込みだけを hook で ask にする ---
 # 全 repo に効く書き込みだけを確認する。読み取り・repo の設定・戻せる git 操作（checkout・rebase・reset・rm）は通す。
 # 旧形式は位置引数の数で読み書きを決める（キーだけは読み取り）。値の get・list を読み取りの印と取り違えない
