@@ -31,7 +31,7 @@ Perform comprehensive code review using specialized AI agents working in paralle
 
 ## Subagent Output Template
 
-Each subagent writes its review to `./tmp/review/{agent-name}-review.md`.
+各観点の実行役は結果を最終メッセージで返し、**メインが** `./tmp/review/{agent-name}-review.md` に書く（`{agent-name}` は観点名。受け取り方は Phase 3 の「3. Launch all selected subagents in parallel」の末尾）。
 
 PR が確定した後（ブランチから探す経路でも、引数で PR を渡す経路でも）、`./tmp/review/` の既存ファイルを確認せず消してから書く（前回の `_ci-failures.md` や、今回走らないレビュアーの `*-review.md` を、Phase 4 が今回の結果として読むため）。レビューはその時点の差分に対して毎回作り直す契約で、`tmp/` の成果物を黙って上書きしない規約（`AGENTS.md`）の対象外。消す手順は Phase 1 の bash ブロックにある。
 
@@ -77,6 +77,8 @@ status: stable
 - **coverage 優先**: finding 段では確信度・重要度に関わらず気づいた問題を全て報告する。各 finding に確信度（High/Medium/Low）とカテゴリ（severity 相当）を必ず付す。フィルタや並べ替えは集約段（Phase 4）で行うため、ここで Low confidence を理由に握りつぶさない
 
 ## Review Agents
+
+下の 6 つは**観点**の名前で、agent の定義ではない。実行役は読み取り専用の `pr-lens-reviewer`（`subagent_type`）で、観点ごとに 1 本起動する（書き込みを持たない実行役に点検させ、ファイルへの書き込みと集約はメインが持つため）。この指定は観点表の観点だけに当て、Phase 5 の edge 再検証の subagent には当てない。
 
 | Agent | Role |
 |-------|------|
@@ -371,6 +373,8 @@ Phase 3 で各サブエージェントには以下のみを渡す:
 
 **Unknown project** (`project_type = unknown`): 従来通り、変更ファイルの種類に基づいて全エージェントから選択する。
 
+差分が `tsconfig*.json`・eslint の設定ファイル（`eslint.config.*`・`.eslintrc*`）を変え、上の表で選んだ観点が 0 本のときは、`project_type = backend` なら backend-reviewer、それ以外なら code-quality-reviewer を 1 本起動する（設定ファイルだけの PR で、型の推奨との差を見る観点が 1 本も起動しないのを防ぐため）。
+
 Small scale の場合、最も関連性の高い2エージェントのみ起動する。この本数と上の Max agents は Claude のレビュアーだけを数える。Codex は規模によらず別に 1 本起動する（3 の末尾）。
 
 #### Backend / Database checklist (backend project only)
@@ -378,6 +382,8 @@ Small scale の場合、最も関連性の高い2エージェントのみ起動�
 backend-reviewer / database-reviewer 起動時に渡すチェックリスト（必須 + 推奨 + Prisma 固有）は **`./reference/backend-checklist.md`** を参照。inline 指示として渡せる形式で記載されている。
 
 #### 3. Launch all selected subagents in parallel
+
+起動は `subagent_type: pr-lens-reviewer`。依頼文に観点名と、観点表（Review Agents）の Role の 1 行を入れる。依頼文に入れる項目が無いときは「なし」と書く（実行役は書かれていない項目を欠けとして返すため）。
 
 各サブエージェントには **スナップショット参照のみ** を渡す（Phase 2.5 で生成済み）:
 
@@ -391,13 +397,27 @@ backend-reviewer / database-reviewer 起動時に渡すチェックリスト（�
 - Relevant `.cursor/rules/` content（agent ごとに異なるため inline は維持）
 - **CI exclusion rule**: 「CI で検出される問題（型エラー、lint 違反、テスト失敗）は指摘対象外」
 - (backend project) Backend/Database checklist from above
+- (差分に .ts/.tsx の変更、または `tsconfig*.json`・eslint の設定ファイル（`eslint.config.*`・`.eslintrc*`）の変更があるとき。project_type と観点に関わらない) 型の基盤スキル `typescript-types` の SKILL.md の絶対パスと、その「review での当て方」に従って型を見る旨。当たらなければ「なし」
+  - 絶対パスは、実行中の review skill のディレクトリ（skill の起動時に示される base directory）を基点に `../typescript-types/SKILL.md` を解決したもの（`~/.claude/skills/` を書き込まない。経路や配置先に依存させないため）
+  - パスには空白が入りうる（`…/Library/Application Support/…` 等）ので、「パスは Read で読む。Bash に渡すときは引用する」を添える
 - (frontend-reviewer を起動したとき。project_type に関わらない) 「条件付きで表示する文・要素を足した差分では、同じ分岐に常に出る既存の文・要素と並べて、同時に出て矛盾しないか、同じ分岐で出ないはずの文・要素が出ていないかを見る」（足した 1 文だけを見ると、既存の文との矛盾を見落とす）
 
 > **NOTE**: full diff、commit log、PR overview を prompt に inline すると agent 数 × 数百トークンの重複コストになるため、必ずスナップショット参照に統一する。
 
 Codex のレビュアーも同じターンで起動する: `~/.claude/scripts/codex-run.sh review --base <base_branch の値> --out <out>`（`<out>` は `./reference/codex-reviewer.md` の「起動」の手順 1 で `new` が出したパス。Phase 1 で取った `$base_branch` の値を書き込む。バックグラウンドの Bash は Phase 1 のシェル変数を持ち越さない。Claude のレビュアーと同じ `base...HEAD` を見る）。起動前のパスの作成（`new`）とバックグラウンドでの起動は `./reference/codex-reviewer.md` の「起動」に従う。
 
-Confirm every selected subagent has started. Re-launch any that failed. Codex は再起動の対象にしない（失敗は `--out` の `status` で返るので、Phase 4 で未実施として記録する）。
+Codex は再起動の対象にしない（失敗は `--out` の `status` で返るので、Phase 4 で未実施として記録する）。
+
+**観点の結果の受け取り方**（観点ごとに。結果が「完了」か「未実施（理由）」のどちらかに必ず決まるようにする。失敗した観点を完了と取り違えないため）:
+
+- **再起動の上限**: 再起動は、下のどの理由でも**観点ごとに合計 1 回まで**。再起動の後の返りにも同じ正規化と判定を上から当て、そこで再び再起動に当たれば、再起動せずその理由で未実施にする（理由の組み合わせで再起動が連鎖しないため）
+- **起動の失敗**: 1 回だけ再起動し、2 回目も失敗したら `未実施（起動の失敗）`。ただしエラーが「agent の種類が見つからない」（`pr-lens-reviewer` が未登録）なら再起動せず `未実施（実行役が未登録）` にする（install の前か、install の後にセッションを開き直していない。再起動しても同じく失敗する）
+- **正規化**（判定の前に 1 回）: 最初の `---` だけの行より前の行（前置き・開きのフェンス）を捨てる。**捨てた行の中に開きのフェンス（```` ``` ```` で始まる行）があったときだけ**、末尾の閉じのフェンス（```` ``` ```` だけの行。後ろの空行は無視）を 1 行捨てる（包まれていない返りが修正案のコード例で終わるとき、その閉じを捨てないため）。`---` だけの行が無ければ正規化せず、そのまま下の判定に進む（`欠けた入力:` 等の 1 行の返りはこちら）
+- **判定**（正規化した後の本文で、上から順に当てる）:
+  1. 先頭が `---` で始まり、frontmatter に `type: Review Report`、本文に `## レビュー結果` の見出しがある → **完了**。正規化した後の本文を `./tmp/review/{観点名}-review.md` に**そのまま**書く（要約・並べ替えをしない）。書いた後、書いたファイルの `^[0-9]+\. \*\*` の行数が受け取った本文の同じ行数と一致することを確かめ、違えば書き直す（長い本文の写しの途中で省略が起きうるため）
+  2. `欠けた入力:` で始まる 1 行 → 依頼文の欠けを補って 1 回だけ再起動。再起動の後も `欠けた入力:` なら `未実施（入力の欠け: <再起動の後の項目>）`
+  3. `資料を読めない:` で始まる 1 行 → 再起動せず `未実施（資料を読めない: <パス>）`（install 漏れの合図。再起動しても読めない）
+  4. 1〜3 のどれでもない（空・途中で切れた・書式違い）→ 1 回だけ再起動。再起動の後も 1〜3 のどれでもなければ `未実施（書式の不正）`
 
 ### Phase 4: Aggregate & Report
 
@@ -411,10 +431,12 @@ Confirm every selected subagent has started. Re-launch any that failed. Codex �
 
 #### 2. Generate unified report
 
+**選んだ観点がすべて未実施なら、`unified.md` を書かない。** Console output で「レビュー未完了（全観点が未実施）」と、観点ごとの未実施の理由の一覧を返して終える（Codex の指摘だけの unified.md を作らない。`/series-run` の review 工程は unified.md の更新時刻と成功報告で完了を判定するため。Phase 1 で `tmp/review/` を消すので、書かなければ unified.md は存在しない）。一部だけ未実施なら unified.md を書き、ヘッダの `**観点の状態**:` の行で未実施の観点と理由を示す（部分の結果にも価値があり、区別はその行で付くため）。
+
 `mkdir -p ./tmp/review` してから、**`./reference/unified-report-template.md`** に記載されたテンプレートに従って `./tmp/review/unified.md` を生成する。
 
 テンプレートには以下のセクションが含まれる（順序固定）:
-- ヘッダ（PR 番号 / ブランチ / レビュー対象の HEAD の SHA（Phase 1 の `$head_sha`。40 桁のまま） / レビュー日 / 差分規模 / プロジェクトタイプ）
+- ヘッダ（PR 番号 / ブランチ / レビュー対象の HEAD の SHA（Phase 1 の `$head_sha`。40 桁のまま） / レビュー日 / 差分規模 / プロジェクトタイプ / Codex レビュー / 観点の状態）
 - ❌ CI Failures（Phase 1.6 で `_ci-failures.md` が生成された場合のみ）
 - CI 前提確認 / 変更サマリ / 👀 人間レビュー観点
 - ❌ Critical Issues / ⚠️ Minor Issues / ℹ️ Info / ✅ Good Points
@@ -430,6 +452,7 @@ Provide the following to the user:
 2. **👀 人間レビュー観点** — 最重要項目を最大5件（ファイルパス + 確認理由）
 3. **指摘サマリ** — Critical / Minor / Info 件数、優先対応項目
    - `**Codex レビュー**:` の状態行（`./reference/codex-reviewer.md` の「記録の文言」。unified.md のヘッダと同じ文言）
+   - `**観点の状態**:` の行（unified.md のヘッダと同じ文言）
 4. **出力ファイル** — `./tmp/review/unified.md` and `./tmp/review/*-review.md`
 
 > 成果物の HTML 化の提案とそのタイミングは AGENTS.md の Skills 共通規約に従う（本 skill では `unified.md` の生成完了が「完了報告」にあたる）。
