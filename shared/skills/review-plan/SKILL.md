@@ -7,7 +7,7 @@ description: 実装計画 plan.md をスタッフエンジニア視点でレビ�
 
 **重要**: ソースコードは一切変更しない。`./tmp/plan-review.md` のみ出力する。
 
-既存の `./tmp/plan-review.md` は、確認せずに毎回作り直す。`plan-lgtm` がこのファイルの mtime の更新で本 skill の完了を判定する契約で、`tmp/` の成果物を黙って上書きしない規約（`AGENTS.md`）の対象外。
+既存の `./tmp/plan-review.md` は、確認せずに毎回作り直す。`plan-lgtm` は本 skill の完了と判定を `tmp/report.md` の review-plan の節（実行 ID とレビュー開始時の計画の hash を持つ。`../brief/reference/report.md` の「計画の判定」）で確かめる。plan-review.md は人が読むレポートで、`tmp/` の成果物を黙って上書きしない規約（`AGENTS.md`）の対象外。
 
 ## 補助ドキュメントへの参照
 
@@ -30,7 +30,9 @@ description: 実装計画 plan.md をスタッフエンジニア視点でレビ�
 
 `$ARGUMENTS` で実装計画ファイルのパスを指定できる。省略時は `./tmp/plan.md` を使用する。
 
-`$ARGUMENTS` に `--no-codex` があれば取り除き、この回は Codex を起動しない（`/plan-lgtm` が 2 回目以降に付ける）。取り除いた残りを計画ファイルのパスとして読む（残りが空なら `./tmp/plan.md`）。フラグが無ければ Codex を起動する（単独の `/review-plan` は毎回 1 本）。
+最初に、証拠の CLI の存在を確かめる（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める。以下の `run-id`・`hash`・`append` はすべてこの CLI）。
+
+`$ARGUMENTS` に `--no-codex` があれば取り除き、この回は Codex を起動しない（`/plan-lgtm` が 2 回目以降に付ける）。`--run <実行 ID>` があれば取り除いて ID を控える（`/plan-lgtm` が反復ごとに付ける。無ければ `python3 ~/.claude/scripts/evidence-report.py run-id` で自分で作る）。取り除いた残りを計画ファイルのパスとして読む（残りが空なら `./tmp/plan.md`）。フラグが無ければ Codex を起動する（単独の `/review-plan` は毎回 1 本）。
 
 ## ワークフロー上の位置付け
 
@@ -95,7 +97,7 @@ description: 実装計画 plan.md をスタッフエンジニア視点でレビ�
 
 ### フェーズ 1: 実装計画の読み込み
 
-- [ ] 実装計画ファイル（「パラメーター」節で決めたパス。`--no-codex` は含めない）を読み込む
+- [ ] 実装計画ファイル（「パラメーター」節で決めたパス。`--no-codex`・`--run` は含めない）を読み込む。読む直前に、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py hash --plan <計画ファイル>` で計画の hash を控える（フェーズ 4 の後の節に渡す。レビュー中に計画が書き換わったら、その判定を記録しないため）
 - [ ] `./tmp/context.md` が存在する場合は、元の要件・コンテキストも読み込む
 - [ ] 計画に `## grill から先送りした項目の照合` があればその出典の grill.md を、無ければ `./tmp/grill.md` が在ればそれを読む（3.3 の「grill から先送りした項目の照合」に使う。照合欄が無い計画にも当てるため）。読んだ grill.md の frontmatter の `title` を控え、照合欄があれば出典の行に書かれた title と比べる（3.3 の題材の判定に使う）
 - [ ] 計画の全体構造を把握する:
@@ -218,11 +220,13 @@ Codex はフェーズ 1 の後に 1 回だけ起動し、観点の往復のた�
 
 ### フェーズ 4: レビューレポート生成
 
-書き出す前に Codex の結果を取り込む。`--no-codex` の回は何も待たず、`tmp/plan-review-codex*.json` も読まずに「省略（--no-codex）」と記録する。起動した回は、前景の Bash で `~/.claude/scripts/codex-run.sh wait --out <out> --timeout-sec 570`（起動に使った `<out>`） を呼び（Bash ツールの `timeout` は `600000`）、`../review/reference/codex-reviewer.md` の「待ちが切れたとき」「結果の扱い」「写し方」に従って指摘を並べる。写した指摘にも上の総合判定の基準をそのまま当てる。待ちが切れても `plan-review.md` は書く。`plan-review.md` は取り込みが済んでから 1 回だけ書く（mtime の契約）。
+書き出す前に Codex の結果を取り込む。`--no-codex` の回は何も待たず、`tmp/plan-review-codex*.json` も読まずに「省略（--no-codex）」と記録する。起動した回は、前景の Bash で `~/.claude/scripts/codex-run.sh wait --out <out> --timeout-sec 570`（起動に使った `<out>`） を呼び（Bash ツールの `timeout` は `600000`）、`../review/reference/codex-reviewer.md` の「待ちが切れたとき」「結果の扱い」「写し方」に従って指摘を並べる。写した指摘にも上の総合判定の基準をそのまま当てる。待ちが切れても `plan-review.md` は書く。`plan-review.md` は取り込みが済んでから 1 回だけ書く（人が読むレポートの途中の状態を見せないため）。
 
 `./tmp/plan-review.md` にレポートテンプレート（`./reference/report-template.md`）へ沿って出力する。該当なしの区分はセクションごと省略する。
 
 **出力契約（変更禁止）**: 先頭ブロックに `**総合判定**: {LGTM|要修正|要再設計}` の行を**この表記のまま**含める。`plan-lgtm` がこの行を文字列一致で判定するため、表記を変えるとループが停止する。テンプレートは条件付き参照なので、この 1 行の契約だけは本文に置く（T6 の例外）。
+
+**証拠の節**: plan-review.md を書いた直後に、`../brief/reference/report.md` に従い `python3 ~/.claude/scripts/evidence-report.py append --skill review-plan --artifact tmp/plan-review.md --plan <計画ファイル> --plan-hash <フェーズ 1 で控えた hash> --run <実行 ID> --verdict <総合判定> --no-cmd --claim … --unverified …` で `tmp/report.md` に節を足す。`--verdict` は plan-review.md の `**総合判定**:` と同じ値にする。主張は Critical・Warning の要旨（無ければ主な確認事項）、未確認は確かめられなかった前提から書く。rc=4（レビュー中に計画が変わった）なら、判定は記録されていないと報告して終える。ほかの終了コードの扱いは正典の表に従う
 
 ### フェーズ 5: 完了報告
 

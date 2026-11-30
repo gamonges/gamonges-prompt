@@ -31,7 +31,7 @@ disable-model-invocation: true
 ## 実行条件
 
 - 横断計画の H1（先頭の frontmatter の後の最初の `# ` 行）が `# 実装計画` で始まり、`## PR の段` の表がある。無ければ止めて、`/revise`（既存の計画に段を足す）か `/design` を案内する
-- LGTM を plan-lgtm と同じ 3 点で確かめる: `./tmp/plan-review.md` に `**総合判定**: LGTM` がある・その `**対象**:` が今回の計画・plan-review.md が計画より新しい。満たさなければ理由を見せ、続けるかキャンセルかを尋ねる（止めはしない。別の形でレビューした場合があるため）
+- LGTM を plan-lgtm の節で確かめる: `python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan <横断計画>` の出力が `LGTM`（plan-lgtm が抜けるときに `tmp/report.md` に書く節で、対象の計画の hash が今の横断計画と一致するもの。書式は `../brief/reference/report.md`）。呼ぶ前に存在を確かめ（`test -f ~/.claude/scripts/evidence-report.py`）、無ければ「`./setup.sh install` が要る」と報告して止める。rc=0 で LGTM 以外（要修正・要再設計）と rc=1（LGTM の記録なし）なら理由を見せ、続けるかキャンセルかを尋ねる（止めはしない。別の形でレビューした場合があるため）。rc=3 は正典の「題材の鍵」の手順、rc=2・4・5 は止めて報告する（rc の扱いは正典（`../brief/reference/report.md`）の終了コードの表に従う）
 
 `$SYNC` は `python3 ~/.claude/skills/series-sync/scripts/series_sync.py`（`$SYNC` は本文の略記。実行するときは毎回展開して書く。シェル変数に入れて `$SYNC check …` とすると、zsh では引数に分かれずに失敗する）、`$S` は作る series.md のパス。
 

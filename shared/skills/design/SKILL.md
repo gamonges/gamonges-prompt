@@ -124,6 +124,10 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 > 結合バランスの観点で不安が残る設計判断がある場合は、本コマンド完了後に `/coupling-gate` を実行して plan.md の結合バランスを検証できる。
 > 複数の PR に分ける計画（`## PR の段` あり）は、LGTM の後に `/series-init` でシリーズの契約と各 worktree への引き継ぎを作る。worker の起動と集約までまとめて行うなら `/series-run`。
 
+### フェーズ 5.5: 証拠の節
+
+`tmp/plan.md` を書いたら、`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill design --artifact tmp/plan.md …` で `tmp/report.md` に節を足す。コマンドは調査で回したもの（無ければ `--no-cmd`）、主張は計画の前提・断言の根拠の主なもの、未確認は確信度が medium・low の項目から書く。終了コードの扱いは正典の表に従う
+
 ### フェーズ 6: 完了報告
 
 以下の内容をユーザーに報告する:

@@ -65,7 +65,7 @@ worker の skill が「ユーザー」に求めていたことを、4 つの役�
 |-----------|---------------|------|
 | 無い | 無い | 初動。1 から |
 | 無い | ある | series.md を正とする。series-run.md は消さずに残し、「前の実行の状態ファイルが残っている。初動から始めてよいか」をユーザーに確かめてから 1 に入る。2 で series-run.md を作り直すときは、古いものを `series-run.archived-<日時>.md` に移す |
-| ある | 無い | 引き継ぎ。作業単位ごとに、series.md の PR・worktree の `tmp/plan.md`・`tmp/plan-review.md`・`tmp/checks.md`・`tmp/review/unified.md`・コミットと upstream から工程の現在地を推定し（`tmp/plan.md` があり、`tmp/plan-review.md` が段の型の plan-lgtm の 3 点（総合判定・対象・更新時刻）を満たさなければ `design: 済み`（次は plan-lgtm）、満たせば `plan-lgtm: 済み`。PR があって review の成果が無ければ checks の前後。`tmp/checks.md` の `head` が PR の HEAD と同じなら checks は済んでいる）、**表にして 1 回でユーザーに確かめてから** 2 に入る（推定を黙って正にしない）。series.md の worktree 列が空の段は、対象外にした段か handoff 待ちの段かを series.md からは区別できないので、同じ表で聞く |
+| ある | 無い | 引き継ぎ。作業単位ごとに、series.md の PR・worktree の `tmp/plan.md`・`tmp/plan-review.md`・`tmp/checks.md`・`tmp/review/unified.md`・コミットと upstream から工程の現在地を推定し（`tmp/plan.md` があり、`python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan <wt>/tmp/plan.md --file <wt>/tmp/report.md` が LGTM を返さなければ `design: 済み`（次は plan-lgtm）、返せば `plan-lgtm: 済み`。引き継ぎには試行の起動時刻が無いので `--after` は付けない。呼ぶ前に CLI の存在を確かめ（`test -f ~/.claude/scripts/evidence-report.py`）、無ければ推定せずに「`./setup.sh install` が要る」と伝える（rc の扱いは正典の終了コードの表。rc=3 は推定の表で「別のブランチの報告ファイル」と示す）。報告ファイルの無い worktree（plan-lgtm の判定を報告の節で行う前に始めたもの）は返さない側になり、plan-lgtm を回し直す（取り違えて先へ進むより安全）。PR があって review の成果が無ければ checks の前後。`tmp/checks.md` の `head` が PR の HEAD と同じなら checks は済んでいる）、**表にして 1 回でユーザーに確かめてから** 2 に入る（推定を黙って正にしない）。series.md の worktree 列が空の段は、対象外にした段か handoff 待ちの段かを series.md からは区別できないので、同じ表で聞く |
 | ある | ある | 再開。series-run.md の frontmatter の `series:` が今の series.md の絶対パスと一致することを確かめる。違えば、ユーザーに確かめる。選択肢は「同じシリーズで、worktree を移しただけ（`series:` を今のパスに直し、`## 作業単位` の各 worktree も実際のパスを確かめて直してから再開する。push の照合の相手になるため）」と「別のシリーズ（この状態ファイルは別のシリーズのもの。`series-run.archived-<日時>.md` に移し、今の series.md で引き継ぎの入口に入る）」。選ばなかった状態ファイルは消さずに残す。series-run.md を読み、adapter の「再開」を行う（`## 工程の記録` に「（送信前）」の答えが残っていれば、その送り直しを含む。段の型の「再設計で design に戻す」の 1）。frontmatter に `format: 2` が無ければ、続けて下の「分割前の状態ファイルからの再開」の (A) を当てる。続けて、今の terminal で受信箱の `register`（上書き）と `render` を行う（`./reference/inbox.md`。別の terminal で再開したとき、答える terminal を新しくするため）。`checks: 確認中` の作業単位は、checks の行の入口の時刻から段の型の「checks の工程」の判定をやり直す。未処理の出来事を 4 で処理し、`## ユーザーへの依頼` の `未提示`・`未回答` の③と `済み` でない④、`ユーザーの操作待ち（/create-pr）` の作業単位の案内（段の型の「pr の工程」の 2）を 4 の「③をユーザーに聞く」で出し直してから（前のセッションで出した問いは、処理済みなので待ち受けには戻ってこない）、3 で着手できる作業単位を起動し、4 の待ち受けに入る |
 
 引き継ぎ・再開の入口では、series.md の `## 段` の表から作業単位ごとの段の数を数え、2 つ以上なら `対象外` にして、段の型の「前提: 作業単位の段は 1 つ」の案内を出す。初動では series.md がまだ無いので、1 の確認で分け、2 の 3 で判定する。
@@ -77,7 +77,7 @@ frontmatter に `format: 2` が無い状態ファイルは、design と plan-lgt
 **(A) 再開の時点の移行**: 次の順に当て、最後に frontmatter に `format: 2` を書く。その後、表の「再開」のセルの続きに戻る。
 
 1. **旧 spec の印**: `## 工程の記録` の design の行のうち、成否が空で、試行の欄に「分割後の spec」を含まず、その試行の worker がまだ終わっていない（`## adapter` に、完了報告を受け入れていない・止めていない試行として残る）ものの要約に「分割前の spec」と書く（既に書いてあれば書かない）。`design: 作業中` と、旧 worker が問いを出したままの `design: 判断待ち` がこれに当たる
-2. **`design: 済み`**: design の行の要約に plan-review.md の 3 点（段の型の plan-lgtm の行）があれば、`## 工程の記録` に plan-lgtm の行を足し（試行の欄は「（分割前の design の worker）」。その行が既にあれば足さない）、3 点を写して `plan-lgtm: 済み` に読み替える。無ければ状態は変えない（次は plan-lgtm）
+2. **`design: 済み`**: design の行の要約に判定の 3 点（段の型の「工程の境目での `tmp/` の退避」。旧方式の plan-review.md の 3 点を含む）があれば、`## 工程の記録` に plan-lgtm の行を足し（試行の欄は「（分割前の design の worker）」。その行が既にあれば足さない）、3 点を写して `plan-lgtm: 済み` に読み替える。無ければ状態は変えない（次は plan-lgtm）
 3. **運用の約束の補い**: plan-lgtm の model・effort と、effort の無い工程の effort を、state-format の既定値を推奨にして 1 つの③（`Q-<n>`）で聞く（運用の約束の plan-lgtm が既に「未定（`Q-<n>` 待ち）」なら、その `Q-<n>` を使い、新しく立てない。この形式の状態ファイルには、どの工程にも effort が無い。effort を明示する理由は段の型の「worker のモデルと advisor」）。答えが出るまで、運用の約束の plan-lgtm は「未定（`Q-<n>` 待ち）」と書き、plan-lgtm の worker を起動しない（空のまま起動すると、effort が工程の指定から外れる）。待つ間は、次に plan-lgtm を起動する作業単位だけを `plan-lgtm: 判断待ち` にする（2 で `plan-lgtm: 済み` にした作業単位は変えない）。`Q-<n>` は `未提示` で書くので、答えの前に切れても通常の再開で出し直される
 
 **(B) 「分割前の spec」の印がある行の worker の出来事**: `format: 2` を書いた後も、その worker の完了報告と問いは、4 で処理するときに通常の扱いの代わりに次を当てる。
@@ -91,7 +91,7 @@ frontmatter に `format: 2` が無い状態ファイルは、design と plan-lgt
 
 ### 1. 初動
 
-`../series-init/SKILL.md` を読み、その手順 1〜8 を行う（series-init は `disable-model-invocation: true` で、`Skill` ツールでは呼べないため。`../create-pr/SKILL.md:L245` と同じ形）。series-init の手順 2 の 5 の確認（「段の解決と worktree の提案」）を出すとき、次に当たるものがあれば同じ確認に含める（series-init の確認が終わった後では、分け直すのに series-init をやり直すことになるため）:
+`../series-init/SKILL.md` を読み、その手順 1〜8 を行う（series-init は `disable-model-invocation: true` で、`Skill` ツールでは呼べないため。`../create-pr/SKILL.md:L266` と同じ形）。series-init の手順 2 の 5 の確認（「段の解決と worktree の提案」）を出すとき、次に当たるものがあれば同じ確認に含める（series-init の確認が終わった後では、分け直すのに series-init をやり直すことになるため）:
 
 - 同じ worktree にまとめる段: 「series-run は段が 2 つ以上の worktree を回さない（対象外になる）。段ごとに worktree を分けるか」
 - 横断計画の worktree（状態ファイルを置く worktree）を段に割り当てる提案: 「横断計画の worktree は段に使えない（`/design` が横断計画の `tmp/plan.md` を上書きしうる）。段の worktree を別に作るか」。別に作ると答えたら、その段を worktree の無い段として扱い、下の当て直しと同じく series-init の手順 2 の 3・4 を当て直す。分けないと答えたら、その段を 2 の 3 で `対象外`（横断計画の worktree を別に作らないと決めた）にし、series-init の手順 7 でその段の context.md を書かない（横断計画の worktree の `tmp/context.md` を書き換えないため）

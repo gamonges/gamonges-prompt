@@ -468,7 +468,7 @@ run_snapshot_tests() {
     mkdir -p "$S/tmp/review"
     printf -- '---\ntype: Plan Review\ntitle: 計画レビュー\ndescription: 判定\nstatus: stable\n---\n# 実装計画レビュー\n\n**総合判定**: LGTM\n' \
         >"$S/tmp/plan-review.md"
-    # plan-lgtm は plan-review.md の mtime で完了を判定するので、元の mtime を動かさないことを見る
+    # snapshot は写しを作るだけで、元のファイルは中身も mtime も動かさないことを見る（series-run の design・review などの工程は成果物の更新時刻で完了を判定する）
     touch -t 202601010000 "$S/tmp/plan-review.md"
     cp -p "$S/tmp/plan-review.md" "$WORK/pr.orig"
 
@@ -647,6 +647,7 @@ shared/skills/brief/reference/modes/bug.md|tmp/context.md
 shared/skills/brief/reference/modes/concept.md|tmp/context.md
 shared/skills/brief/reference/modes/implement.md|tmp/context.md
 shared/skills/brief/reference/modes/refactor.md|tmp/context.md
+shared/skills/brief/reference/report.md|tmp/report.md
 shared/skills/code-comments/SKILL.md|tmp/comment-review.md
 shared/skills/coupling-audit/SKILL.md|tmp/coupling-audit.md
 shared/skills/coupling-gate/SKILL.md|tmp/coupling-gate.md
