@@ -750,17 +750,17 @@ try:
     # Codex は Bash の workdir が見えないので、実行先は -C・cd の絶対パスで決まったときだけ確定とみなす
     scan(CMD, CWD, CODEX, here=None if (CODEX or not CWD) else frozenset({os.path.normpath(CWD)}))
     if DEFAULTS:
-        raise Ask(DEFAULTS[0])
-    if UNSURE and not protected_pass():
-        raise Ask(UNSURE[0][0])
+        print(f"DEFAULT\t{DEFAULTS[0]}")
+    elif UNSURE and not protected_pass():
+        print(f"UNSURE\t{UNSURE[0][0]}")
+    else:
+        print("pass")
 except ConfigAsk as e:
     print(f"CONFIG\t{e}")
 except Ask as e:
-    print(e)
+    print(f"HARD\t{e}")
 except ValueError as e:
-    print(f"git push を含むコマンドを解析できません（{e}）" if HAS_PUSH else f"CONFIG\tgit config を含むコマンドを解析できません（{e}）")
-else:
-    print("pass")
+    print(f"HARD\tgit push を含むコマンドを解析できません（{e}）" if HAS_PUSH else f"CONFIG\tgit config を含むコマンドを解析できません（{e}）")
 PY
 # 前段は緩く取り、判定は python に任せる。前段を正規表現で絞ると、引用・エスケープ・行の継続・-C. の形が
 # python に届かず素通しになる。引用符・バックスラッシュ・改行を除いてから探す（pu\sh・p"u"sh・pu\⏎sh を拾う）。
@@ -783,9 +783,15 @@ if [[ $match -eq 0 && ( "$PUSH_PROBE" == *push* || ( "$PUSH_PROBE" == *config* &
   if [[ "$verdict" == CONFIG$'\t'* ]]; then
     match=1
     REASON="${verdict#CONFIG$'\t'}。全 repo に効くので、事前にユーザー確認が必要です（repo の設定と読み取りは確認なしで通します）。"
+  elif [[ "$verdict" == DEFAULT$'\t'* ]]; then
+    match=1
+    REASON="${verdict#DEFAULT$'\t'}。既定のブランチへの push は事前にユーザー確認が必要です（既定でないブランチへの push は確認なしで通します）。"
+  elif [[ "$verdict" == UNSURE$'\t'* ]]; then
+    match=1
+    REASON="${verdict#UNSURE$'\t'}。押す先を確定できないので事前にユーザー確認が必要です（push の実行先と全 push URL を確かめられ、ほかに確認の条件が無ければ、~/.claude/protected-push-repos.txt に登録した repo では通ります）。"
   elif [[ "$verdict" != "pass" ]]; then
     match=1
-    REASON="${verdict}。既定のブランチへの push は事前にユーザー確認が必要です（既定でないブランチへの push は確認なしで通します）。"
+    REASON="${verdict#HARD$'\t'}。強制・全 ref を動かす push と、押す先を替えうる設定・書き方は事前にユーザー確認が必要です。"
   fi
 fi
 

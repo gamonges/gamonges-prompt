@@ -2445,6 +2445,13 @@ dgpr "FX-2 ask: remote.origin.push がある保護の repo の --all" ask 'git p
 fx_reason="$(jq -nc --arg w "$FX_MATCH" '{tool_input:{command:"git push origin"},cwd:$w}' | CLAUDE_GUARDRAIL_PROTECTED_REPOS_FILE="$PR_LIST" bash "$CONFIRM_HOOK" 2>/dev/null | jq -r '.hookSpecificOutput.permissionDecisionReason // ""')"
 assert_contains "FX-2 明示したリモートは push.default より先に remote.origin.push を見る（理由で確かめる）" "$fx_reason" "remote.origin.push の設定が押す先を決めます"
 
+# --- FX-9: push の理由文の末尾を種類で出し分ける（Default の文言は GD-16 のゴールデンで固定したまま）---
+fx_r() { jq -nc --arg c "$1" --arg w "$2" '{tool_input:{command:$c},cwd:$w}' | bash "$CONFIRM_HOOK" 2>/dev/null | jq -r '.hookSpecificOutput.permissionDecisionReason // ""'; }
+assert_contains "FX-9 Unsure の理由に保護リストの案内" "$(fx_r 'git push --all' "$PR_OPEN")" "protected-push-repos.txt"
+assert_not_contains "FX-9 Hard（--mirror）の理由に既定のブランチの文言を付けない" "$(fx_r 'git push --mirror' "$PR_OPEN")" "既定のブランチへの push は"
+assert_contains "FX-9 Hard（--mirror）の理由は強制・全 ref の確認" "$(fx_r 'git push --mirror' "$PR_OPEN")" "強制・全 ref"
+assert_contains "FX-9 Default の理由は今の文言" "$(fx_r 'git push origin main' "$PR_OPEN")" "既定のブランチへの push は事前にユーザー確認が必要です"
+
 # --- EXD: git の実行先の解決（push と commit で同じ表を当てる。commit は TC 節で同じ配列を回す）---
 # A は保護でない repo、B は保護の repo。どちらにも sub（同じ名前・別の repo）を置き、取り違えると結果が変わるようにする。
 # 行は「テンプレート#実行先#codex」（テンプレートが | を含むので # で区切る）。期待: A=A の repo で走る / B=B の repo で走る / unknown=確定できない / both=A と B のどちらもありうる（サブシェル・パイプは
