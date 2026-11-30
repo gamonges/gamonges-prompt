@@ -19,7 +19,7 @@ backend project の場合、以下のチェックリストを backend-reviewer /
 **Prisma / DB 制約**:
 - 新規コードで OrThrow 系関数不使用（findFirstOrThrow, findUniqueOrThrow 等）
 - DTO Optional 項目が null（undefined ではなく）
-- any 型不使用
+- 型の観点（`any`・`as`・分岐の漏れ等）は `typescript-types` に従う（Phase 3 の 3 で依頼文に入る）
 
 **件数に比例する読み込み**（クエリの本数ではなく、誰が・何回・何件を読むかで見る）:
 - 1 件ごとに呼ばれる入口（API・ジョブ・イベントハンドラ）が、親を子の一覧ごと読んでいないか。クエリが 1 本でも、1 回で読む件数が子の数に比例すれば全体は N²
@@ -44,7 +44,7 @@ backend project の場合、以下のチェックリストを backend-reviewer /
 **Prisma / DB 制約（追加）**:
 - 新規 View テーブル追加なし、View リレーションなし
 - 新規テーブルの日付カラムに @db.Date
-- exhaustive check で全エラーケースを処理
+- 全エラーケースを処理しているか（分岐の漏れの型での検査は `typescript-types` に従う）
 
 **Temporal データ整合性**（該当する場合のみ）:
 - whereBi/whereUni フィルタの適用

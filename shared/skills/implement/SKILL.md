@@ -27,6 +27,7 @@ skill 詳細は同ディレクトリの `reference/*.md` に分離してある�
 | `./reference/ui-verification.md` | UI 変更を伴うステップを始める時 / playwright-cli で screenshot 検証する時 |
 | `./reference/test-audit-flow.md` | 本番コードかテストを変える計画の時（Phase 2 で読む。作用点ごとの発火条件は同ファイルの冒頭で判定する）/ 既存テストが落ちた・変更が要る時 |
 | `../test-audit/SKILL.md` | 上記で判定基準を当てる時 |
+| `../typescript-types/SKILL.md` | .ts/.tsx を書く直前（Phase 3 のステップ・メインが直接行う編集・Phase 6 のレビュー後の修正を問わない。計画の変更対象に無かった .ts/.tsx を初めて書くときも含む） / セルフレビュー（3.3・Phase 6）で、レビューする差分に .ts/.tsx の変更があるとき（レビューの前。書く編集を全部委譲したときも、型の観点を基準で当てるため） |
 | `../brief/reference/modes.md` | 実装計画に `モード:` 行がある時（位置の規定は同ファイルの解決規則） |
 | `../brief/reference/modes/<mode>.md` の `## implement の観点` | 上記で既知のモードに解決した時 |
 

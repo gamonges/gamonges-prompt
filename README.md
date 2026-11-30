@@ -244,7 +244,7 @@ AI が付けた記号（案 B・P-2・X-7 など）の意味を忘れ、長い�
 | `/review-plan` | plan.md のスタッフエンジニアレビュー |
 | `/revise` | フィードバックに基づき計画ファイルを修正 |
 | `/implement` | 計画に基づき TDD で実装（テストの価値は基盤 skill `test-audit` と判定役 `test-auditor` で監査する） |
-| `/review` | PR レビュー（並列サブエージェント） |
+| `/review` | PR レビュー（並列サブエージェント。観点ごとに読み取り専用の実行役 `pr-lens-reviewer` を起動し、TS の変更では基盤 skill `typescript-types` を渡す） |
 | `/fix` | 修正項目から fix-plan.md を生成 |
 | `/create-pr` | 既定ブランチ向けドラフト PR を作成（ベースは `gh repo view` から取得） |
 | `/series-init` / `/series-sync` | 複数の PR に分けた対応の全体像。横断計画からシリーズの契約と引き継ぎを作り、各 PR の本文の全体像を同期する |
@@ -293,7 +293,7 @@ AI が付けた記号（案 B・P-2・X-7 など）の意味を忘れ、長い�
 - `ui-designer.md` - UI デザイン
 
 ### Language Specialists
-- `typescript-pro.md` - TypeScript エキスパート
+- `typescript-pro.md` - TypeScript の型設計と実装（`typescript-types` を preload）
 
 ### Infrastructure
 - `cloud-architect.md` - クラウドアーキテクト
@@ -315,6 +315,7 @@ AI が付けた記号（案 B・P-2・X-7 など）の意味を忘れ、長い�
 - `penetration-tester.md` - ペネトレーションテスト
 - `performance-engineer.md` - パフォーマンスエンジニアリング
 - `powershell-security-hardening.md` - PowerShell セキュリティ強化
+- `pr-lens-reviewer.md` - `/review` の観点の読み取り専用の実行役（観点ごとに 1 本起動。結果は最終メッセージで返し、書き込みは `/review` が行う）
 - `security-auditor.md` - セキュリティ監査
 - `test-auditor.md` - テストの価値の読み取り専用判定役（`/implement` の主担当表・変更監査。`test-audit` を preload）
 - `test-automator.md` - テスト自動化
