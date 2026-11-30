@@ -456,8 +456,8 @@ def scan(cmd, depth=0, here=None):
             opaque, commits = opaque or o, commits + c
     keep = bool(re.search(r"[()]|(?<![|&>])[|&](?![|&>])", stripped))
     pairs = segments_seps(stripped)
-    # cd を確定とみなすのは、列の先頭か ; の後の cd で、制御の語と || が無いときだけ（destructive-git と同じ規則）
-    control = any(sep == "||" for sep, _ in pairs) or any(t in CONTROL for _, seg in pairs for t in seg)
+    # cd を確定とみなすのは、列の先頭か ; の後の cd で、制御の語が無いときだけ（destructive-git と同じ規則）
+    control = any(t in CONTROL for _, seg in pairs for t in seg)
     for sep, seg in pairs:
         k = 0
         while k < len(seg) and (assignment(seg[k]) or seg[k] in SHELL_KEYWORDS

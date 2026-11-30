@@ -590,9 +590,9 @@ def scan(cmd, cwd, codex, depth=0, moved=False, here=None):
     keep = bool(re.search(r"[()]|(?<![|&>])[|&](?![|&>])", stripped))
     pairs = segments_seps(stripped)
     segs = [seg for _, seg in pairs]
-    # cd を確定とみなすのは、列の先頭か ; の後の cd で、制御の語と || が無いときだけ（&&・|| の後や制御の中の cd は
+    # cd を確定とみなすのは、列の先頭か ; の後の cd で、制御の語が無いときだけ（&&・|| の後や制御の中の cd は
     # 実行されないことがあり、そのとき後ろの git は元の場所で走る）
-    control = any(sep == "||" for sep, _ in pairs) or any(t in CONTROL for seg in segs for t in seg)
+    control = any(t in CONTROL for seg in segs for t in seg)
     exported = any(exports_git_env(seg) for seg in segs)
     for sep, seg in pairs:
         k, git_env = 0, False

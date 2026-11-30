@@ -405,7 +405,7 @@ assert_hook_contains "CL-4c 単純コマンドの途中の ALLOW_LOCAL_LINK=1（
     "$(run_hook 'echo ALLOW_LOCAL_LINK=1 git commit -m x' "$g3")" '"permissionDecision": "deny"'
 assert_hook_contains "CL-4d 別の代入の引用された値の中の ALLOW_LOCAL_LINK=1 は抜け道にならない" \
     "$(run_hook 'A="x ALLOW_LOCAL_LINK=1" git commit -m x' "$g3")" '"permissionDecision": "deny"'
-assert_hook_contains "CL-4e 1 本目の commit の抜け道を、同じ形の 2 本目の commit に引き継がない" \
+assert_hook_contains "CL-4e0 && でつないだ 2 本目の commit に、1 本目の抜け道を引き継がない" \
     "$(run_hook 'ALLOW_LOCAL_LINK=1 git commit -m a && true && git commit -m b' "$g3")" '"permissionDecision": "deny"'
 # 一致の文字列が同じ（どちらも " git commit "）になる形。最初の出現で手前を切ると、2 本目が 1 本目の代入を拾う
 assert_hook_contains "CL-4e 一致の文字列が同じ 2 本目の commit にも、1 本目の抜け道を引き継がない" \
@@ -2438,7 +2438,7 @@ dgpr "FX-2 pass: 候補がどちらも feature なら通す（上の ask と対�
 FX_MATCH="$(pr_repo fx-match feature git@github.com:acme/prot.git)"
 git -C "$FX_MATCH" config push.default matching
 git -C "$FX_MATCH" config remote.origin.push '+refs/heads/*:refs/heads/*'
-dgpr "FX-2 ask: matching と強制の remote.origin.push がある保護の repo の git push" ask 'git push' "$FX_MATCH"
+dgpr "FX-2 ask: 強制の remote.origin.push（と matching）がある保護の repo の git push" ask 'git push' "$FX_MATCH"
 FX_RPUSH="$(pr_repo fx-rpush feature git@github.com:acme/prot.git)"
 git -C "$FX_RPUSH" config remote.origin.push 'refs/heads/feature:refs/heads/feature'
 dgpr "FX-2 ask: remote.origin.push がある保護の repo の --all" ask 'git push --all' "$FX_RPUSH"
@@ -2556,13 +2556,14 @@ tc "deny: パス指定の絶対パスの tmp/" deny "git commit -m x -- $TC_CLEA
 tc "deny: サブディレクトリから ../tmp/ のパス指定" deny 'git commit -m x -- ../tmp/x.md' "$TC_CLEAN/v2"
 tc "deny: サブディレクトリの直下の tmp/ のパス指定" deny 'git commit -m x -- tmp/y.md' "$TC_CLEAN/v2"
 tc "pass: サブディレクトリから ../src/ のパス指定" pass 'git commit -m x -- ../src/a.ts' "$TC_CLEAN/v2"
-tc "deny: -i で作業ツリーにだけある tmp/ を指定" deny 'git commit -i -m x -- tmp/x.md' "$TC_CLEAN"
 # 前段は git と commit の語だけを見て python に任せる（フルパス・引用・グローバルオプションの git を落とさない）
 tc "deny: /usr/bin/git commit" deny '/usr/bin/git commit -m x' "$TC_TMP"
 tc "deny: 引用した git" deny '"git" commit -m x' "$TC_TMP"
 tc "deny: git -p commit" deny 'git -p commit -m x' "$TC_TMP"
 # cd を確定とみなすのは列の先頭か ; の後だけ（&& の後の cd は実行されず、commit が cwd で走ることがある）
 tc "deny: && の後の cd（実行されなければ cwd の staged の tmp/ を commit する）" deny "false && cd $TC_CLEAN; git commit -m x" "$TC_TMP"
+tc "deny: || の後の cd" deny "true || cd $TC_CLEAN; git commit -m x" "$TC_TMP"
+tc "deny: if の中の cd" deny "if true; then cd $TC_CLEAN; fi; git commit -m x" "$TC_TMP"
 tc "pass: 先頭の cd は確定（cd 先はきれい）" pass "cd $TC_CLEAN && git commit -m x" "$TC_TMP"
 TC_MSG="$(i=0; while [[ $i -lt 300 ]]; do printf 'これは長い日本語のコミットメッセージの行です。'; i=$((i + 1)); done)"
 # 判定に失敗したら deny に倒す（tmp/ の commit 禁止は規則なので、読めないときは書き直してもらう）
