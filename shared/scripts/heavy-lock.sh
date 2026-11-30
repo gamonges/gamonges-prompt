@@ -191,7 +191,9 @@ run_holding_lock() {
     cmdline="$*"
     cmdline="${cmdline//$'\n'/ }"
     printf '%s pid=- lock=%s cwd=%s cmd=%s\n' "$(date '+%H:%M:%S')" "$$" "$PWD" "$cmdline" >"$lock_dir/slot-$slot.owner"
-    exec 3<&0
+    # 子は別グループ（端末の前景ではない）なので、端末を読むと SIGTTIN で止まり、枠を持ったまま動かなくなる。
+    # 標準入力が端末なら子には渡さない（対話のコマンドは包まない前提）
+    if [ -t 0 ]; then exec 3</dev/null; else exec 3<&0; fi
     set -m
     env HEAVY_LOCK_HELD=1 ${child_env[@]+"${child_env[@]}"} "$@" <&3 3<&- 9>&- &
     child=$!

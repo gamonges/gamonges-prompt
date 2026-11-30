@@ -32,7 +32,7 @@ fi
 # 重い処理のロック（heavy-lock.sh）の前置きと、その直後の代入をラッパーとして外す（セグメントの先頭にあるときだけ）。
 # 外さないと、ロックで包んだ全件 lint がセグメントの先頭の pnpm に当たらず素通しになる
 COMMAND=$(printf '%s' "$COMMAND" | sed -E \
-  -e 's#(^|[;&|({][[:space:]]*)([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*((bash|sh)[[:space:]]+)?[^[:space:];&|=]*heavy-lock\.sh[[:space:]]+([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*#\1#g')
+  -e 's#(^|[;&|({][[:space:]]*)(([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*|env|nice|-n|timeout|-[sk]|--[a-z-]+=?[^[:space:]]*|[0-9]+[smhd]?)[[:space:]]+)*((bash|sh)[[:space:]]+)?[^[:space:];&|=]*heavy-lock\.sh[[:space:]]+([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*#\1#g')
 
 # (1) lint 系コマンドかどうか判定
 #   - pnpm/npm/yarn (run) lint[:subcommand]

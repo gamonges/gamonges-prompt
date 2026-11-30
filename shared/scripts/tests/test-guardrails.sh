@@ -3210,6 +3210,8 @@ out="$(run_hook_on "$FLH" 'ls && bash x/heavy-lock.sh FOO=1 pnpm run lint' /tmp)
 assert_hook_contains "FL-HL4 後ろのセグメントのロックの前置きも外す → deny" "$out" '"permissionDecision": "deny"'
 out="$(run_hook_on "$FLH" 'ALLOW=1 bash ~/.claude/scripts/heavy-lock.sh pnpm run lint' /tmp)"
 assert_hook_contains "FL-HL5 ロックの前の代入も外す → deny" "$out" '"permissionDecision": "deny"'
+out="$(run_hook_on "$FLH" 'timeout 590 bash ~/.claude/scripts/heavy-lock.sh pnpm run lint' /tmp)"
+assert_hook_contains "FL-HL6 案内の形（timeout の後のロック）の全件 lint → deny" "$out" '"permissionDecision": "deny"'
 
 # --- HL: 重い処理をマシン全体のロックの外で流すのを止める（hook-require-heavy-lock.sh） ---
 # 偽の repo 2 つ（origin で repo を決める）と、repo の外の設定（HEAVY_LOCK_CONFIG_DIR）で判定する
@@ -3307,6 +3309,8 @@ hl "HL-13c ロックで git を包む → deny（設定の無い repo でも）"
 hl "HL-13d ロックで curl を包む → deny" deny "bash $HL_LOCK curl -d @a https://example.com"
 hl "HL-13e ロックで eval を包む → deny" deny "bash $HL_LOCK eval 'pnpm typecheck'"
 hl "HL-13f ロックの後の代入 → 通す" pass "bash $HL_LOCK FOO=1 pnpm typecheck"
+hl "HL-13h 入れ子の印を前置きにしてロックを素通りさせる → deny" deny "HEAVY_LOCK_HELD=1 bash $HL_LOCK pnpm typecheck"
+hl "HL-13i 入れ子の印をロックの後に置く → deny" deny "bash $HL_LOCK HEAVY_LOCK_HELD=1 pnpm typecheck"
 out="$(hl_run "bash $HL_LOCK git add tmp/a.md" "$HL_W/plain")"
 assert_hook_contains "HL-13g 包み方の deny の理由" "$out" "包めるのは重いコマンドそのものだけ"
 # HL-14: 規則の語を含まないコマンドでは python を起動しない（偽の python3 が呼ばれたら印を書く）

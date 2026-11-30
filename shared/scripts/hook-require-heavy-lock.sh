@@ -510,6 +510,9 @@ def check(seg, places):
     if wrapped is not None:
         m, _ = strip_front(wrapped)
         inner = wrapped[m:]
+        # 入れ子の印を前置きに付けると、ロックは枠を取らずに走る（素通りになる）
+        if any(x.startswith("HEAVY_LOCK_HELD=") for x in prefix + wrapped[:m]):
+            raise Deny({"kind": "wrap", "segment": shlex.join(w)})
         if inner:
             h = os.path.basename(inner[0])
             if (h in SHELLS and shell_script(inner[1:]) is not None) or h in WRAPPED_DENY:
