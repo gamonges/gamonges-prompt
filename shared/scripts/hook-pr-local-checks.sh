@@ -36,9 +36,10 @@
 #     "session_kind":"orca-worker|other","started_at":ISO8601,"lock_acquired_at":ISO8601|null,"ended_at":ISO8601,
 #     "lock_wait_s":12,"total_s":191,"timeout_s":1200,"dirty":false,"lock_rc":0,
 #     "typecheck":{"status":"passed|failed|skipped-prereq|not-configured|not-run","duration_s":48,"errors":3,"errors_in_diff":2},
-#     "smoke":{"status":…,"duration_s":131},"outcome":"passed|failed|timeout|skipped-prereq|skipped-moved|lock-error|no-pr|gh-error|config-error",
+#     "smoke":{"status":…,"duration_s":131},"outcome":"passed|failed|timeout|skipped-prereq|skipped-moved|lock-error|inner-error|no-pr|gh-error|config-error",
 #     "phase":"lock-wait|typecheck-precheck|typecheck|smoke-precheck|smoke|unknown|null",
 #     "skip_reason":"生成物・依存が古い: …|<kind>-precheck が失敗しました（…）|null"}
+#   lock_wait_s: ロックを取りに行ってから取れるまで。取れなかった回は諦めるまで（時間切れは止め始めるまで）。ロックまで行かなかった回は null
 #   null になるもの: phase は outcome が timeout 以外のとき・pr は PR を引けなかったとき・lock_acquired_at はロックを取れなかったとき・
 #     duration_s は検査が走らなかったとき・errors_in_diff は型エラーが 0 件のときか差分を取れなかったとき。unknown は timeout で段を特定できなかったとき
 #   各回の出力は <LOG_DIR>/pr-local-checks/<run_id>/ に置き、完了した回を新しい方から 30 回分だけ残す
@@ -47,6 +48,12 @@
 # 手動の再実行: hook-pr-local-checks.sh --run [<dir>]（結果は stdout。passed は exit 0、それ以外は exit 1）
 
 set -uo pipefail
+
+# jq が無い環境では何もしない（全 Bash で走るので、入力を読めないまま exit 2 で毎回セッションを起こさない）
+if [ "${1:-}" != "--inner" ] && ! command -v jq >/dev/null 2>&1; then
+    [ "${1:-}" = "--run" ] && { echo "[pr-local-checks] jq がありません"; exit 1; }
+    exit 0
+fi
 
 SELF="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 CONFIG_DIR="${PR_LOCAL_CHECKS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-prompt/pr-local-checks}"
@@ -62,6 +69,8 @@ LOCK_GRACE="${PR_LOCAL_CHECKS_LOCK_GRACE:-5}"
 GH_TIMEOUT="${PR_LOCAL_CHECKS_GH_TIMEOUT:-30}"
 
 is_uint() { case "$1" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+conf_path() { printf '%s/%s__%s.conf' "$CONFIG_DIR" "${1%%/*}" "${1#*/}"; }  # $1=owner/repo
 iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 
 # with_deadline <秒> <cmd…>: 秒数を超えたらグループごと止めて 124 を返す（短い外部コマンド用。macOS に timeout は無い）
@@ -90,8 +99,15 @@ with_deadline() {
 
 group_alive() { [ -n "$1" ] && kill -0 -- "-$1" 2>/dev/null; }
 
+# kill_tree <pid> <signal>: 子孫を先に、本体を最後に送る（pkill -P は直接の子しか止めない）
+kill_tree() {
+    local c
+    for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c" "$2"; done
+    kill "-$2" "$1" 2>/dev/null
+}
+
 # with_deadline_same_group <秒> <cmd…>: 内側で使う版。別のグループにしない（ロックが子孫の終了まで枠を持てるように、
-# 内側のグループの外へ出さない）。締切では子を先に止めてから本体を止める
+# 内側のグループの外へ出さない）。締切では子孫を先に止めてから本体を止める
 with_deadline_same_group() {
     local secs="$1" pid waited=0 rc
     shift
@@ -99,11 +115,9 @@ with_deadline_same_group() {
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
         if [ "$waited" -ge "$secs" ]; then
-            pkill -TERM -P "$pid" 2>/dev/null
-            kill -TERM "$pid" 2>/dev/null
+            kill_tree "$pid" TERM
             sleep 1
-            pkill -KILL -P "$pid" 2>/dev/null
-            kill -KILL "$pid" 2>/dev/null
+            kill_tree "$pid" KILL
             wait "$pid" 2>/dev/null
             return 124
         fi
@@ -146,8 +160,10 @@ stale_reason() {  # $1=worktree のルート $2=「元<TAB>生成物」の行の
 inner_main() {
     local rd="$1" kind cmd pre rc t0 t1 head pr_head
     cd "$(cat "$rd/workdir")" || exit 70
-    date +%s >"$rd/lock_acquired"
+    # inner.pgid を lock_acquired より先に書く。lock_acquired だけが見えた時点で時間切れになると、
+    # 外側は内側を止められずにロックごと止め、検査が残ったまま枠が外れる
     ps -o pgid= -p $$ | tr -d ' ' >"$rd/inner.pgid"
+    date +%s >"$rd/lock_acquired"
     # 検査は内側と同じプロセスグループで走らせる。ロックは内側のグループが消えるまで枠を持つので、
     # 検査の子孫もその範囲に入る（別のグループにすると、子孫が生きているうちに枠が外れて次の回と重なる）。
     # 時間切れのとき、外側はこのグループごと TERM → KILL する
@@ -167,8 +183,9 @@ inner_main() {
     stale="$(stale_reason "$(cat "$rd/top")" "$rd/cfg.freshness")"
     if [ -n "$stale" ]; then
         printf '%s' "$stale" >"$rd/skip_reason"
-        echo skipped-prereq >"$rd/typecheck.status"
-        echo skipped-prereq >"$rd/smoke.status"
+        for kind in typecheck smoke; do
+            if [ -s "$rd/cfg.$kind" ]; then echo skipped-prereq >"$rd/$kind.status"; else echo not-configured >"$rd/$kind.status"; fi
+        done
         echo ran >"$rd/inner_outcome"
         exit 0
     fi
@@ -236,8 +253,8 @@ bad_relpath() {  # $1=パス。絶対パスか .. を含めば 0
 add_freshness() {  # $1=値
     local src art
     case "$1" in *"->"*) ;; *) CONF_ERR="FRESHNESS は <元> -> <生成物> の形で書きます（${1}）"; return ;; esac
-    src="$(printf '%s' "${1%%->*}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-    art="$(printf '%s' "${1#*->}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    src="$(trim "${1%%->*}")"
+    art="$(trim "${1#*->}")"
     if [ -z "$src" ] || [ -z "$art" ] || bad_relpath "$src" || bad_relpath "$art"; then
         CONF_ERR="FRESHNESS のパスは worktree のルートからの相対パスで、.. と絶対パスは使えません（${1}）"
         return
@@ -259,7 +276,7 @@ read_conf() {  # $1=ファイル
         value="${line#*=}"
         # 行の後ろの「 #」以降はコメント。前後の空白を落とす
         value="${value%% \#*}"
-        value="$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        value="$(trim "$value")"
         case "$key" in
             WORKDIR) C_WORKDIR="$value" ;;
             LOCK) C_LOCK="$value" ;;
@@ -271,6 +288,9 @@ read_conf() {  # $1=ファイル
             FRESHNESS) add_freshness "$value" ;;
         esac
     done <"$1"
+    # ./v2/ と v2 を同じにする（差分のファイル名と突き合わせる前置きがずれないように）
+    while :; do case "$C_WORKDIR" in ./*) C_WORKDIR="${C_WORKDIR#./}" ;; *) break ;; esac; done
+    while :; do case "$C_WORKDIR" in */) C_WORKDIR="${C_WORKDIR%/}" ;; *) break ;; esac; done
     [ -z "$C_WORKDIR" ] && C_WORKDIR="."
     if [ -z "$CONF_ERR" ]; then
         case "/$C_WORKDIR/" in
@@ -288,6 +308,8 @@ read_conf() {  # $1=ファイル
 }
 
 append_jsonl() {  # $1=1 行の JSON。複数プロジェクトの hook が同時に書くので短いロックで直列化する
+    # 行を作る jq が失敗すると空になる。空の行を書いて成功にすると、記録の欠けが黙る
+    [ -n "$1" ] || return 1
     mkdir -p "$LOG_DIR" 2>/dev/null || return 1
     lockf -k -t 10 "$JSONL.lock" /bin/sh -c 'printf "%s\n" "$1" >>"$2"' _ "$1" "$JSONL" 2>/dev/null
 }
@@ -346,18 +368,36 @@ stop_locked() {  # $1=ロックの pid（= グループ） $2=run_dir
     fi
 }
 
+# 外側が TERM・HUP・INT で止められたとき（Claude Code の timeout・セッションの終了）。ロックと内側は別のグループで
+# 監視なしに走り続けるので、止めてから終わる。end の行は書かない（start だけ = 途中で殺された回）
+on_signal() {
+    trap - TERM HUP INT
+    if [ -n "${LOCK_PID:-}" ] && [ -n "${RUN_DIR:-}" ]; then
+        stop_locked "$LOCK_PID" "$RUN_DIR"
+    elif [ -n "${LOCK_SUB:-}" ]; then
+        kill_tree "$LOCK_SUB" TERM
+    fi
+    exit 143
+}
+
 # run_checks: 1 回分を流して記録し、結果の文を MSG に、outcome を OUTCOME に入れる
 run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
     local trigger="$1" top="$2" slug="$3" conf run_id rd started lock_pid rc timed_out=0 now waited
     local pr="" pr_head="" branch head workdir_abs lock_acq lock_rc=0 view session_kind
     local tc_status sm_status tc_dur sm_dur errs="" err_count=0 in_diff="null" diff_note="" dirty=false
-    conf="$CONFIG_DIR/${slug%%/*}__${slug#*/}.conf"
+    JSONL_FAILED=""
+    LOCK_PID=""
+    LOCK_SUB=""
+    RUN_DIR=""
+    local lock_start=""
+    conf="$(conf_path "$slug")"
     session_kind=other
     case "${ORCA_TERMINAL_HANDLE:-}" in structworker_*) session_kind=orca-worker ;; esac
     branch="$(git -C "$top" branch --show-current 2>/dev/null)"
     run_id="$(date +%Y%m%d-%H%M%S)-$$"
     rd="$RUNS_DIR/$run_id"
     mkdir -p "$rd"
+    RUN_DIR="$rd"
     started=$(date +%s)
     append_jsonl "$(jq -cn --arg r "$run_id" --arg t "$trigger" --arg s "$slug" --arg b "$branch" --arg a "$(iso "$started")" --arg k "$session_kind" \
         '{schema:1,event:"start",run_id:$r,trigger:$t,repo:$s,branch:$b,started_at:$a,session_kind:$k}')" || JSONL_FAILED=1
@@ -413,19 +453,23 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
         printf '%s' "$C_SMOKE_PRECHECK" >"$rd/cfg.smoke.precheck"
         printf '%s' "$C_FRESHNESS" >"$rd/cfg.freshness"
         printf '%s' "$top" >"$rd/top"
+        # 内側は写しで起動する（ロック待ちの間に install で置き換わっても、外側と同じ版で走る）
+        cp "$SELF" "$rd/hook.sh"
         local -a lockw
         read -r -a lockw <<<"$C_LOCK"
         (
             cd "$workdir_abs" || exit 70
             set -m
-            "${lockw[@]}" /bin/bash "$SELF" --inner "$rd" </dev/null >"$rd/lock.log" 2>&1 &
+            "${lockw[@]}" /bin/bash "$rd/hook.sh" --inner "$rd" </dev/null >"$rd/lock.log" 2>&1 &
             echo $! >"$rd/lock.pid"
             wait $!
         ) &
-        local sub=$! lock_start
+        local sub=$!
+        LOCK_SUB=$sub
         lock_start=$(date +%s)
         while [ ! -s "$rd/lock.pid" ] && kill -0 "$sub" 2>/dev/null; do sleep 0.1; done
         lock_pid="$(file_or "$rd/lock.pid" "")"
+        LOCK_PID="$lock_pid"
         while kill -0 "$sub" 2>/dev/null; do
             now=$(date +%s)
             if [ $((now - lock_start)) -ge "$C_TIMEOUT" ]; then
@@ -438,8 +482,12 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
             fi
             sleep 1
         done
+        local stop_at=""
+        [ "$timed_out" -eq 1 ] && stop_at=$now
         wait "$sub"
         lock_rc=$?
+        LOCK_SUB=""
+        LOCK_PID=""
         if [ "$timed_out" -eq 1 ]; then
             OUTCOME=timeout
             DETAIL="上限 ${C_TIMEOUT} 秒を超えたので止めました（${PHASE}）"
@@ -449,6 +497,12 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
         elif [ "$(file_or "$rd/inner_outcome" "")" = moved ]; then
             OUTCOME=skipped-moved
             DETAIL="ロックを取った時点の HEAD（$(file_or "$rd/head" "" | cut -c1-8)）が PR の head（$(printf '%s' "$pr_head" | cut -c1-8)）と違うので流しませんでした"
+        elif [ "$(file_or "$rd/inner_outcome" "")" != ran ] || [ "$lock_rc" -ne 0 ] ||
+            { [ -n "$C_TYPECHECK" ] && [ ! -s "$rd/typecheck.status" ]; } ||
+            { [ -n "$C_SMOKE" ] && [ ! -s "$rd/smoke.status" ]; }; then
+            # 内側が最後まで走った印が無い回は、検査が走っていなくても印の無い status が passed に落ちるので成功にしない
+            OUTCOME=inner-error
+            DETAIL="内側が途中で終わりました（rc=${lock_rc}・最後の段: $(file_or "$rd/phase" 不明)）"
         fi
     fi
 
@@ -478,12 +532,16 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
         fi
     fi
 
-    local ended lock_acq_iso="null" lock_wait=0
+    # ロック待ち = ロックを取りに行ってから取れるまで。取れなかった回は諦めるまで（時間切れなら止め始めるまで）。
+    # ロックまで行かなかった回は null
+    local ended lock_acq_iso="null" lock_wait=null
     ended=$(date +%s)
     lock_acq="$(file_or "$rd/lock_acquired" "")"
     if [ -n "$lock_acq" ]; then
         lock_acq_iso="\"$(iso "$lock_acq")\""
-        lock_wait=$((lock_acq - started))
+        [ -n "$lock_start" ] && lock_wait=$((lock_acq - lock_start))
+    elif [ -n "$lock_start" ]; then
+        lock_wait=$(( ${stop_at:-$ended} - lock_start ))
     fi
     head="$(git -C "$top" rev-parse HEAD 2>/dev/null)"
     local phase_json="null" timeout_json="null" skip_reason=""
@@ -553,6 +611,7 @@ $(tail -n 30 "$rd/smoke.log" | sed 's/^/  /')（全件は ${rd}/smoke.log）"
             skipped-moved) next="push してから流し直す。" ;;
             skipped-prereq) next="前提（生成コード・依存の install・DB など）を揃えてから流し直す（hook は worktree を書き換えない）。前提の確認の出力は ${rd}/ にある。" ;;
             timeout) next="ロック待ちか検査が長すぎた。他の重い処理が動いていないか確かめてから流し直す。" ;;
+            inner-error) next="内側が途中で終わった（強制終了・メモリ不足など）。${rd}/lock.log と各ログを確かめてから流し直す。" ;;
             *) next="設定・gh・ロックを確かめる。" ;;
         esac
         MSG="${MSG}
@@ -569,8 +628,9 @@ if [ "${1:-}" = "--run" ]; then
     dir="${2:-$PWD}"
     top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || { echo "[pr-local-checks] ${dir} は git の worktree ではありません"; exit 1; }
     slug="$(origin_slug "$top")" || { echo "[pr-local-checks] origin を読めません（${top}）"; exit 1; }
-    conf="$CONFIG_DIR/${slug%%/*}__${slug#*/}.conf"
+    conf="$(conf_path "$slug")"
     [ -f "$conf" ] || { echo "[pr-local-checks] 設定がありません（${conf}）"; exit 1; }
+    trap on_signal TERM HUP INT
     run_checks manual "$top" "$slug"
     printf '%s\n' "$MSG"
     [ "$OUTCOME" = passed ]
@@ -581,11 +641,12 @@ fi
 # hook
 # ============================================================
 INPUT="$(cat)"
-if ! printf '%s' "$INPUT" | jq -e 'type == "object" and ((.tool_input | type) | . == "object" or . == "null")' >/dev/null 2>&1; then
+# 入力の検査と command の取り出しを 1 回の jq で行う（全 Bash で走るので、大きい stdout を何度も読まない）
+if ! COMMAND="$(printf '%s' "$INPUT" | jq -r 'if type == "object" and ((.tool_input | type) | . == "object" or . == "null")
+        then (.tool_input.command // "") else error("malformed") end' 2>/dev/null)"; then
     echo "$(basename "$0"): malformed input JSON" >&2
     exit 2
 fi
-COMMAND="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""')"
 # 全 Bash で走るので、gh を含まないコマンドは外部コマンドを起こさずに抜ける
 case "$COMMAND" in *gh*) ;; *) exit 0 ;; esac
 TURN_ID="$(printf '%s' "$INPUT" | jq -r '.turn_id // ""')"
@@ -622,8 +683,9 @@ $URL_SLUGS
 $SLUG
 "*) ;; *) exit 0 ;; esac
 [ -e "$STATE_DIR/disabled" ] && exit 0
-[ -f "$CONFIG_DIR/${SLUG%%/*}__${SLUG#*/}.conf" ] || exit 0
+[ -f "$(conf_path "$SLUG")" ] || exit 0
 
+trap on_signal TERM HUP INT
 run_checks "$TRIGGER" "$TOP" "$SLUG"
 # 成功は起こさない。ただし記録を書けなかった回は、計測が黙って欠けるので成功でも知らせる
 if [ "$OUTCOME" = passed ] && [ -z "${JSONL_FAILED:-}" ]; then

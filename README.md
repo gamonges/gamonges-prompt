@@ -242,19 +242,23 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
   `FRESHNESS` の組ごとに、生成物の一番古いファイルが元の一番新しいファイルより古い（または生成物が無い）と、検査を流さず `skipped-prereq` にして `skip_reason` に古い組を残す。worktree は書き換えない（生成し直さない）。ブランチを行き来して時刻だけ新しくなった元も「古い」とみなす（流して誤検出するより飛ばす側に倒す）。生成物は**生成されるファイルだけ**を指す（手で書いた git 管理のファイルが混ざるディレクトリは checkout の時刻のままなので、毎回「古い」と誤判定する）。古い生成物のまま流すと、PR と関係の無い型エラー・起動の失敗が大量に出る（実機で、差分の外の 127 件と列挙型の undefined として出た）
 
   ロックは「渡したコマンドを子として走らせ、子と孫が終わるまで枠を持ち、TERM を子へ転送する」ものを前提にする。時間切れのときは、内側のプロセスグループ（検査を含む）を TERM → KILL で止めてからロックを止める（逆にすると枠が先に外れて次の回と重なる）。前提の確認はテストと同じ接続先と migrate の状態を見る（固定のポートの応答だけでは、別の DB を見て通る）
-- **結果の届き方**: 成功は記録だけ（セッションを起こさない。記録を書けなかった回だけは成功でも知らせる）。成功以外（`failed`・`timeout`・`skipped-prereq`・`skipped-moved`・`lock-error`・`no-pr`・`gh-error`・`config-error`）は stderr に結果を書いて exit 2 で起こす。Orca の supervised worker（`ORCA_TERMINAL_HANDLE` が `structworker_` で始まる）には「coordinator に知らせる」行を足す。オーナーのセッションには足さない
-- **typecheck をローカルで流さない決まりの例外**は、この hook と `--run` だけ（同時に 1 組・プロジェクトのロックの中）。確かめ直すときは `~/.claude/scripts/hook-pr-local-checks.sh --run [<dir>]` を `run_in_background` で 1 回だけ流す（結果は stdout。push する前に流すと `skipped-moved`）
+- **結果の届き方**: 成功は記録だけ（セッションを起こさない。記録を書けなかった回だけは成功でも知らせる）。成功以外（`failed`・`timeout`・`skipped-prereq`・`skipped-moved`・`lock-error`・`inner-error`（内側が途中で終わった。強制終了・メモリ不足など）・`no-pr`・`gh-error`・`config-error`）は stderr に結果を書いて exit 2 で起こす。Orca の supervised worker（`ORCA_TERMINAL_HANDLE` が `structworker_` で始まる）には「coordinator に知らせる」行を足す。オーナーのセッションには足さない
+- **typecheck をローカルで流さない決まり**（implement の L-2「typecheck は自動実行しない」。`shared/skills/implement/SKILL.md`）**の例外**は、この hook と `--run` だけ（同時に 1 組・プロジェクトのロックの中）。確かめ直すときは `~/.claude/scripts/hook-pr-local-checks.sh --run [<dir>]` を `run_in_background` で 1 回だけ流す（結果は stdout。push する前に流すと `skipped-moved`）
 - **記録**（外の automation が読む。キーを変えるときはここと hook の冒頭のコメントを直す）: `~/.claude/logs/pr-local-checks.jsonl` に 1 回 2 行（`event: start` / `end`）。end が無い start は途中で殺された回。end の 1 行の例:
 
   ```json
   {"schema":1,"event":"end","run_id":"20261201-101500-4242","trigger":"create","repo":"<owner>/<repo>","branch":"feat-x","head":"<sha>","pr":12,"session_kind":"orca-worker","started_at":"2026-12-01T01:15:00Z","lock_acquired_at":"2026-12-01T01:15:12Z","ended_at":"2026-12-01T01:18:11Z","lock_wait_s":12,"total_s":191,"timeout_s":1200,"dirty":false,"lock_rc":0,"typecheck":{"status":"failed","duration_s":48,"errors":3,"errors_in_diff":2},"smoke":{"status":"passed","duration_s":131},"outcome":"failed","phase":null,"skip_reason":null}
   ```
 
-  `trigger` は create / stack / manual、`status` は passed / failed / skipped-prereq / not-configured / not-run、`errors_in_diff` は型エラーが 0 件のとき・差分を取れなかったとき null、`duration_s` は検査が走らなかったとき null、`pr` は PR を引けなかったとき null、`lock_acquired_at` はロックを取れなかったとき null、`skip_reason` は飛ばした回の理由（生成物・依存が古い組、または前提の確認の失敗。流した回は null）、`phase` は timeout のときだけ lock-wait / typecheck-precheck / typecheck / smoke-precheck / smoke / unknown（段を特定できなかったとき）で、それ以外は null。各回の出力は `~/.claude/logs/pr-local-checks/<run_id>/`（完了した回を新しい方から 30 回分）
+  `trigger` は create / stack / manual、`status` は passed / failed / skipped-prereq / not-configured / not-run、`errors_in_diff` は型エラーが 0 件のとき・差分を取れなかったとき null、`duration_s` は検査が走らなかったとき null、`pr` は PR を引けなかったとき null、`lock_acquired_at` はロックを取れなかったとき null、`lock_wait_s` はロックを取りに行ってから取れるまでの秒数（取れなかった回は諦めるまで。時間切れは止め始めるまで。ロックまで行かなかった回は null）、`skip_reason` は飛ばした回の理由（生成物・依存が古い組、または前提の確認の失敗。流した回は null）、`phase` は timeout のときだけ lock-wait / typecheck-precheck / typecheck / smoke-precheck / smoke / unknown（段を特定できなかったとき）で、それ以外は null。各回の出力は `~/.claude/logs/pr-local-checks/<run_id>/`（完了した回を新しい方から 30 回分）
+- **動いたかの確かめ方**: 成功は無音なので、`tail -n 2 ~/.claude/logs/pr-local-checks.jsonl` で直近の回を見る（設定のファイル名の大文字小文字・origin の不一致で発火していないときは、行が増えない）
 - **止める**: `mkdir -p ~/.local/state/pr-local-checks && touch ~/.local/state/pr-local-checks/disabled`
 - **ベースでは流さない**。型エラーには、PR の差分のファイルかどうかの印だけを付ける（差分の外のエラーはベースから来ていることがある）
+- **拾わない形**: 最初のセグメントが `gh` でないもの（`cd x && gh pr create`・`git push && gh pr create` など）。実行されなかった `gh pr create` の後に別のコマンドが PR の URL を出して誤って発火するのを防ぐため、最初のセグメントだけを見る
+- **ロックの前提**: ロックは検査対象のブランチの版で走る。ロックが環境変数（CI など）でロックをやめる作りなら、その変数を持ったセッションでは同時に 1 組の保証が外れる
+- **設定の値の注意**: 値の中の ` #` 以降はコメントとして落ちる（コマンドに ` #` を含めない）
 - **既知の制限**: `-p`（print）のセッションでは hook が終わるまでツールの結果が返らない（実測。対話のセッションと `--input-format stream-json` の Orca の worker はすぐ返る）。Codex は async の hook を同期で走らせるので、入力に `turn_id` があれば何もしない。Orca のプロファイルの settings.json（通常のファイル）への反映は install の後
-- **入れたら**: Codex の hooks.json の PostToolUse の自前グループに 1 本増える（グループの数は変わらない）。Codex では何もしない hook なので、`/hooks` で信頼しなくてもよい
+- **入れたら**: Codex の hooks.json の PostToolUse の自前グループに 1 本増える（グループの数は変わらない）。Codex では何もしない hook なので、`/hooks` で信頼しなくてもよい（未信頼の hook はスキップされるだけで、動いても入力に `turn_id` があれば即 exit 0 する）
 
 ## 📚 Skills 一覧
 
