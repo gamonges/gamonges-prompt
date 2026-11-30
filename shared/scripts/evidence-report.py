@@ -7,11 +7,12 @@
     evidence-report.py append  --skill <名前> [--artifact <p>]... (--cmd <c> --rc <n>)...|--no-cmd
                                [--claim "<[Read]|[grep]|[subagent]|[推測]> <文>"]... [--unverified <文>]...
                                [--title <題名>] [--plan <p> [--plan-hash <h>]] [--run <ID>]
-                               [--verdict <値>] [--head <SHA>]
+                               [--verdict <値>] [--head <SHA> --range <k> --range-hash <h>]
     evidence-report.py check   [--require a,b] [--verify] [--remote] [--summary]
-    evidence-report.py verdict --skill review-plan --plan <p> --run <ID>
-    evidence-report.py verdict --skill plan-lgtm --plan <p> [--after <ISO 8601>]
+    evidence-report.py verdict --skill review-plan --plan <p> --run <ID> [--plan-hash <h>]
+    evidence-report.py verdict --skill plan-lgtm --plan <p> [--plan-hash <h>] [--after <ISO 8601>]
     evidence-report.py hash    --plan <p>
+    evidence-report.py range                     # 今の節の数 k と節 1〜k の hash（段 P の検証役が最初に取る）
     evidence-report.py run-id
     evidence-report.py rotate
 
@@ -19,8 +20,8 @@
 
 終了コード: 0 成功 / 1 検査の欠け・該当なし / 2 引数不正 / 3 別のブランチの報告ファイル /
 4 前提が成り立たない（detached HEAD・レビュー中に計画が変わった・検証役の HEAD や作業ツリー・
-ls-remote の失敗）/ 5 想定外（捕まえていない例外。python の既定の rc=1 と取り違えないため）。理由は stderr に 1 行で、先頭に固定の語（欠け: / 該当なし: / 引数: /
-別のブランチ: / 前提:）を置く。
+ls-remote の失敗）/ 5 想定外（捕まえていない例外。python の既定の rc=1 と取り違えないため）。理由は stderr に 1 行で、先頭に固定の語（該当なし: / 引数: /
+別のブランチ: / 前提: / 想定外:）を置く。check の欠けだけは 1 件 1 行で stdout に `欠け: …` と出し、件数を stderr に出す。
 
 /usr/bin/python3（3.9）でも動かす。標準ライブラリだけを使う。
 """
@@ -129,6 +130,9 @@ def now_iso():
 
 
 def parse_iso(text, what):
+    if text.endswith("Z"):
+        # 3.9 の fromisoformat は末尾の Z を読めない
+        text = text[:-1] + "+00:00"
     try:
         t = datetime.datetime.fromisoformat(text)
     except ValueError:
@@ -166,9 +170,19 @@ class Lock:
         if self.mode == fcntl.LOCK_SH and not os.path.isdir(d):
             return self
         os.makedirs(d, exist_ok=True)
-        self.f = open(self.path, "a+")
-        fcntl.flock(self.f, self.mode)
-        return self
+        for _ in range(3):
+            self.f = open(self.path, "a+")
+            fcntl.flock(self.f, self.mode)
+            # 取るまでの間にロックファイルが置き換わっていたら、別の inode を取っている。開き直す
+            try:
+                if os.fstat(self.f.fileno()).st_ino == os.stat(self.path).st_ino:
+                    return self
+            except FileNotFoundError:
+                pass
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+            self.f.close()
+            self.f = None
+        die(4, "前提: ロックファイル（{}）が取るたびに置き換わる".format(self.path))
 
     def __exit__(self, *exc):
         if self.f:
@@ -181,7 +195,7 @@ class Lock:
 
 def read_text(path):
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return f.read()
     except FileNotFoundError:
         return None
@@ -244,9 +258,13 @@ def unquote(v):
     return v
 
 
+# knowledge.py の NEEDS_QUOTE と同じ規則（import しないのは、install 先で 2 つの配置がずれても動くため。
+# 一致はテストで見る）
+NEEDS_QUOTE = re.compile(r"""^$|^[\s\-?:,\[\]{}#&*!|>'"%@`]|: | #|[:\s]$""")
+
+
 def yaml_value(v):
-    # knowledge.py の規則: 記号で始まる・`: `・` #` を含むときは '…' で引用する
-    if not v or re.match(r"^[-?:,\[\]{}#&*!|>'\"%@`]", v) or ": " in v or " #" in v:
+    if NEEDS_QUOTE.search(v):
         return "'" + v.replace("'", "''") + "'"
     return v
 
@@ -286,6 +304,33 @@ def range_hash(sections, k):
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
+def norm_cmd(c):
+    # 節に書くときと同じ形（照合も同じ形で行う）
+    return clean(c).replace("`", "'")
+
+
+CMD_ITEM = re.compile(r"^`(.*)` → 終了コード (-?\d+)$")
+
+
+def recorded_cmds(sections):
+    """[(skill, コマンド, 終了コード)] を節の順に返す"""
+    out = []
+    for s in sections:
+        for item in s["fields"].get("コマンド", {}).get("items", []):
+            m = CMD_ITEM.match(item)
+            if m:
+                out.append((s["skill"], m.group(1), int(m.group(2))))
+    return out
+
+
+def find_review_plan(sections, run):
+    found = None
+    for s in sections:
+        if s["skill"] == "review-plan" and s["fields"].get("実行 ID", {}).get("value") == run:
+            found = s
+    return found
+
+
 # ============================================================ append
 
 
@@ -304,9 +349,23 @@ def validate_append(a, root):
         if not re.match(r"^-?\d+$", r):
             die(2, "引数: --rc が整数でない（{}）".format(r))
         rcs.append(int(r))
+    for c in a.cmd:
+        if not clean(c):
+            die(2, "引数: --cmd が空")
     for c in a.claim:
-        if clean(c) != "なし" and not clean(c).startswith(LABELS):
+        c2 = clean(c)
+        if c2 == "なし":
+            continue
+        if not c2.startswith(LABELS):
             die(2, "引数: --claim の先頭に照合度ラベル（{}）が無い（{}）".format(" ".join(LABELS), c))
+        if c2 in LABELS:
+            die(2, "引数: --claim が照合度ラベルだけで、主張の本文が無い（{}）".format(c))
+    for u in a.unverified:
+        if not clean(u):
+            die(2, "引数: --unverified が空（無ければ「なし」）")
+    for p in a.artifact + ([a.plan] if a.plan else []):
+        if re.search(r"[`\r\n\t]", p):
+            die(2, "引数: パスにバッククォート・改行・タブがある（節の形が壊れる）（{!r}）".format(p))
     allowed = VERDICTS.get(skill)
     if a.verdict is not None and not allowed:
         die(2, "引数: {} の節は --verdict を持たない".format(skill))
@@ -323,9 +382,16 @@ def validate_append(a, root):
             die(2, "引数: verify は書いてあるコマンドを回した結果を書く。--no-cmd は使えない")
         if not a.head or not re.match(r"^[0-9a-f]{40}$", a.head):
             die(2, "引数: verify の --head は 40 桁の SHA（{}）".format(a.head))
-        if a.verdict == "PASS" and any(r != 0 for r in rcs):
-            die(2, "引数: 終了コードが 0 でないコマンドがあるのに PASS にしている")
-    elif not arts:
+        extra = [n for n, v in (("--artifact", a.artifact), ("--plan", a.plan), ("--plan-hash", a.plan_hash),
+                                ("--run", a.run)) if v]
+        if extra:
+            die(2, "引数: verify の節は {} を持たない".format("・".join(extra)))
+        if a.range is None or not re.match(r"^\d+$", a.range) or not a.range_hash \
+                or not re.match(r"^[0-9a-f]{64}$", a.range_hash):
+            die(2, "引数: verify は --range <節の数> と --range-hash <64 桁>（検証役が最初に `range` で取った値）が要る")
+    elif a.range is not None or a.range_hash:
+        die(2, "引数: --range・--range-hash は verify の節だけが持つ")
+    if skill != "verify" and not arts:
         die(2, "引数: --artifact が要る（成果物のパス）")
     plan = None
     if skill in ("review-plan", "plan-lgtm", "fix-lgtm-implement"):
@@ -333,11 +399,19 @@ def validate_append(a, root):
             die(2, "引数: {} の節は --plan（対象の計画）が要る".format(skill))
         if skill == "review-plan" and (not a.plan_hash or not a.run):
             die(2, "引数: review-plan の節は --plan-hash（レビュー開始時の hash）と --run（実行 ID）が要る")
+        if skill == "plan-lgtm" and not a.run:
+            die(2, "引数: plan-lgtm の節は --run（最後の review-plan の実行 ID）が要る")
+        if skill == "fix-lgtm-implement" and not a.plan_hash:
+            die(2, "引数: fix-lgtm-implement の節は --plan-hash（plan-lgtm を確かめたときに控えた hash）が要る")
     if a.plan:
         rel = rel_to_root(root, a.plan, "--plan")
         h = sha256_file(os.path.join(root, rel))
+        if skill == "fix-lgtm-implement":
+            # implement は計画のチェックボックスを書き換えるので、今の hash とは比べない。
+            # 実装を始める前に控えた hash（承認された計画）で記録し、その hash の plan-lgtm の節と照合する
+            return arts, rcs, (rel, a.plan_hash)
         if a.plan_hash and a.plan_hash != h:
-            die(4, "前提: 計画がレビューの開始後に変わった（開始時 {}… 今 {}…）。判定を記録しない"
+            die(4, "前提: 計画が控えた hash の後に変わった（控え {}… 今 {}…）。判定を記録しない"
                 .format(a.plan_hash[:12], h[:12]))
         plan = (rel, h)
     return arts, rcs, plan
@@ -347,7 +421,7 @@ def build_section(a, arts, rcs, plan, sections):
     out = ["## {}{}{}{}{}".format(a.skill, DASH, now_iso(), DASH, session_name())]
     if a.skill == "verify":
         out.append("- HEAD: {}".format(a.head))
-        k = len(sections)
+        k = int(a.range)
         out.append("- 確かめた範囲: 節 1〜{}(sha256: {})".format(k, range_hash(sections, k)))
     else:
         out.append("- 成果物: " + ", ".join("`{}`".format(clean(p)) for p in arts))
@@ -362,7 +436,7 @@ def build_section(a, arts, rcs, plan, sections):
     else:
         out.append("- コマンド:")
         for c, r in zip(a.cmd, rcs):
-            out.append("  - `{}` → 終了コード {}".format(clean(c).replace("`", "'"), r))
+            out.append("  - `{}` → 終了コード {}".format(norm_cmd(c), r))
     claims = [clean(c) for c in a.claim if clean(c) != "なし"]
     if claims:
         out.append("- 主張:")
@@ -392,7 +466,29 @@ def cmd_append(a):
         else:
             sections = []
         arts, rcs, plan = validate_append(a, root)
+        if a.skill == "plan-lgtm":
+            # plan-lgtm の節は今回の review-plan の節を写したもの。照合せずに書くと、判定の後に差し替わった計画に LGTM が付く
+            rp = find_review_plan(sections, clean(a.run))
+            if rp is None or plan_field(rp) != plan or rp["fields"].get("判定", {}).get("value") != a.verdict:
+                die(4, "前提: 今回の review-plan の節（実行 ID {}）と、計画・判定が一致しない。判定を記録しない".format(clean(a.run)))
+        if a.skill == "fix-lgtm-implement":
+            pl = [s for s in sections if s["skill"] == "plan-lgtm" and plan_field(s) == plan]
+            if not pl or pl[-1]["fields"].get("判定", {}).get("value") != a.verdict:
+                die(4, "前提: 控えた hash の計画を対象にした plan-lgtm の節と判定が一致しない（承認されていない計画で実装した）。判定を記録しない")
         if a.skill == "verify":
+            k = int(a.range)
+            if k > len(sections):
+                die(2, "引数: --range {} が今の節の数（{}）より大きい".format(k, len(sections)))
+            if range_hash(sections, k) != a.range_hash:
+                die(4, "前提: 検証役が読んだ後に、節 1〜{} の中身が変わった（差し替え・書き換え）".format(k))
+            expect = {}
+            for _, c, r in recorded_cmds(sections[:k]):
+                expect[c] = r  # 同じコマンドが複数回あれば最後の記録
+            if a.verdict == "PASS":
+                for c, r in zip(a.cmd, rcs):
+                    e = expect.get(norm_cmd(c), 0)
+                    if r != e:
+                        die(2, "引数: PASS なのに終了コード {} が期待 {} と違う（{}）".format(r, e, norm_cmd(c)))
             cwd = os.getcwd()
             if head_of(cwd) != a.head:
                 die(4, "前提: 検証役の worktree の HEAD（{}）が依頼された SHA（{}）と違う".format(head_of(cwd)[:12], a.head[:12]))
@@ -482,6 +578,11 @@ def verify_problems(sections, root):
     elif range_hash(sections, k) != rh:
         out.append("段 P の確かめた範囲（節 1〜{}）の中身が、段 P の後に書き換わった".format(k))
     else:
+        ran = {c for _, c, _ in recorded_cmds([last])}
+        need = [c for sk, c, _ in recorded_cmds(sections[:k]) if sk in ("implement", "fix-lgtm-implement")]
+        missing = [c for c in dict.fromkeys(need) if c not in ran]
+        if missing:
+            out.append("段 P で回していないコマンドがある（{}）".format("、".join(missing)))
         after = [s for s in sections[k:] if s["skill"] != "verify"]
         if after:
             out.append("段 P の後に証拠の節が足された（{}）。段 P をやり直す".format(", ".join(s["skill"] or "?" for s in after)))
@@ -490,8 +591,16 @@ def verify_problems(sections, root):
 
 def remote_problems(root):
     b = current_branch(root)
-    p = subprocess.run(["git", "-C", root, "ls-remote", "origin", "refs/heads/" + b], stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, universal_newlines=True)
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        limit = float(os.environ.get("EVIDENCE_REPORT_REMOTE_TIMEOUT", "30"))
+    except ValueError:
+        limit = 30.0
+    try:
+        p = subprocess.run(["git", "-C", root, "ls-remote", "origin", "refs/heads/" + b], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, env=env, timeout=limit)
+    except subprocess.TimeoutExpired:
+        die(4, "前提: git ls-remote origin が {} 秒で終わらない".format(limit))
     if p.returncode != 0:
         die(4, "前提: git ls-remote origin が失敗した（{}）".format(clean(p.stderr)[:200]))
     line = p.stdout.strip().split("\n")[0] if p.stdout.strip() else ""
@@ -504,7 +613,27 @@ def remote_problems(root):
     return []
 
 
-def summary(sections, problems, verify_on, root):
+SECRET_NAME = r"[A-Za-z0-9_-]*(?:token|key|secret|password|passwd|auth|credential)[A-Za-z0-9_-]*"
+REDACTIONS = [
+    # URL の userinfo（https://u:p@host）
+    (re.compile(r"(://)[^/\s:@]+:[^/\s@]+@"), r"\1***@"),
+    # -H / --header の値（引用の有無の両方）
+    (re.compile(r"((?:^|[\s`'\x22(])(?:-H|--header)[=\s]+)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1***"),
+    # 秘密らしい名前のオプションの値（--x=値 と --x 値）
+    (re.compile(r"((?:^|[\s`'\x22(])--?" + SECRET_NAME + r")(=|\s+)(\"[^\"]*\"|'[^']*'|[^\s-][^\s]*)", re.I), r"\1\2***"),
+    # NAME=値（環境変数への代入など）
+    (re.compile(r"((?:^|[\s`'\x22(])[A-Za-z_][A-Za-z0-9_]*=)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1***"),
+]
+
+
+def redact(line):
+    for pat, rep_ in REDACTIONS:
+        line = pat.sub(rep_, line)
+    return line
+
+
+def summary(sections, problems):
+    """PR 本文の ## Verification 用。公開されるので、全行に伏せ字をかける（ローカルの報告ファイルには伏せずに残す）"""
     out = ["### 工程の節", "", "| 工程 | 節 |", "|---|---|"]
     for name in STANDARD:
         n = sum(1 for s in sections if s["skill"] == name)
@@ -530,7 +659,10 @@ def summary(sections, problems, verify_on, root):
     out += ["", "### 欠け", ""]
     out += ["- " + p for p in problems] if problems else ["- なし"]
     out += ["", "証拠の全文は作業した worktree の `tmp/report.md`（PR には含めない）"]
-    return "\n".join(out)
+    red = [redact(x) for x in out]
+    if red != out:
+        red.append("コマンドの値の一部（認証情報になりうるもの）を伏せた")
+    return "\n".join(red)
 
 
 def cmd_check(a):
@@ -539,7 +671,8 @@ def cmd_check(a):
     with Lock(report, exclusive=False):
         fm, sections = load(report, root)
         problems = []
-        if sections is None:
+        exists = sections is not None
+        if not exists:
             problems.append("報告ファイルが無い（{}）".format(report))
             sections = []
         for i, s in enumerate(sections, 1):
@@ -547,12 +680,13 @@ def cmd_check(a):
         for r in [x.strip() for x in (a.require or "").split(",") if x.strip()]:
             if not any(s["skill"] == r for s in sections):
                 problems.append("工程 {} の節が無い".format(r))
-        if a.verify and sections:
+        if a.verify and exists:
             problems += verify_problems(sections, root)
-        if a.remote:
-            problems += remote_problems(root)
+    if a.remote:
+        # ネットワーク待ちの間に append・rotate を待たせないよう、ロックの外で呼ぶ（読むのは git の refs だけ）
+        problems += remote_problems(root)
     if a.summary:
-        print(summary(sections, problems, a.verify, root))
+        print(summary(sections, problems))
     else:
         for p in problems:
             print("欠け: " + p)
@@ -575,6 +709,10 @@ def cmd_verdict(a):
     after = parse_iso(a.after, "--after") if a.after else None
     rel = rel_to_root(root, a.plan, "--plan")
     h = sha256_file(os.path.join(root, rel))
+    if a.plan_hash and a.plan_hash != h:
+        # 呼ぶ側が控えた hash と今の計画が違う（hash を取ってから節を探す間に計画が変わった）
+        die(1, "該当なし: 控えた hash（{}…）と今の計画（{}…）が違う".format(a.plan_hash[:12], h[:12]))
+    run = clean(a.run) if a.run else None
     with Lock(report, exclusive=False):
         fm, sections = load(report, root)
     found = None
@@ -583,7 +721,9 @@ def cmd_verdict(a):
             continue
         if plan_field(s) != (rel, h):
             continue
-        if a.run and s["fields"].get("実行 ID", {}).get("value") != a.run:
+        if run and s["fields"].get("実行 ID", {}).get("value") != run:
+            continue
+        if not s["fields"].get("判定", {}).get("value"):
             continue
         if after:
             try:
@@ -600,6 +740,16 @@ def cmd_verdict(a):
 
 def cmd_hash(a):
     print(sha256_file(a.plan))
+    return 0
+
+
+def cmd_range(a):
+    report = a.file
+    root = repo_root(report)
+    with Lock(report, exclusive=False):
+        fm, sections = load(report, root)
+    sections = sections or []
+    print("{} {}".format(len(sections), range_hash(sections, len(sections))))
     return 0
 
 
@@ -657,6 +807,8 @@ def main(argv):
     ap.add_argument("--run")
     ap.add_argument("--verdict")
     ap.add_argument("--head")
+    ap.add_argument("--range")
+    ap.add_argument("--range-hash")
 
     cp = sub.add_parser("check")
     common(cp)
@@ -671,11 +823,14 @@ def main(argv):
     vp.add_argument("--plan", required=True)
     vp.add_argument("--run")
     vp.add_argument("--after")
+    vp.add_argument("--plan-hash")
 
     hp = sub.add_parser("hash")
     common(hp)
     hp.add_argument("--plan", required=True)
 
+    gp = sub.add_parser("range")
+    common(gp)
     rp = sub.add_parser("run-id")
     common(rp)
     op = sub.add_parser("rotate")
@@ -683,7 +838,7 @@ def main(argv):
 
     a = p.parse_args(argv)
     fn = {"append": cmd_append, "check": cmd_check, "verdict": cmd_verdict, "hash": cmd_hash,
-          "run-id": cmd_run_id, "rotate": cmd_rotate}[a.subcmd]
+          "range": cmd_range, "run-id": cmd_run_id, "rotate": cmd_rotate}[a.subcmd]
     try:
         return fn(a)
     except Fail as e:

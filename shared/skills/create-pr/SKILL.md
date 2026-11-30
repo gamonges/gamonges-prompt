@@ -222,10 +222,10 @@ diff_stats=$(git diff "origin/${base_branch}...HEAD" --stat)
 
 工程の証拠の報告ファイル（`./tmp/report.md`。書式と CLI は `../brief/reference/report.md`）から、PR 本文の `## Verification` を作る。`tmp/` は PR の diff に出ないので、レビュアーが証拠を見られるのは本文の要約だけになる。
 
-1. 存在を確かめる（`test -f ~/.claude/scripts/evidence-report.py`）。無ければ「`./setup.sh install` が要る」と報告して止める
-2. `./tmp/report.md` が無ければ、`## Verification` に「報告ファイルなし」と書いて進み、Phase 8 で 1 行知らせる（工程の skill を通さない作業もあるので止めない）
-3. 在れば `python3 ~/.claude/scripts/evidence-report.py check --summary` を回し（報告ファイルに段 P の節（verify）があれば `--verify` も付ける）、出力をそのまま `## Verification` に入れる。必須の工程は指定しない（`--require` を付けない。オーナーが直接動かす作業では工程がそろうとは限らない。Kaka の worker の工程は Kaka が別に `--require` で確かめる）
-4. rc=1（欠け）・rc=3（別のブランチの報告ファイル）なら、欠けを見せて止め、「欠けを `## Verification` に書いたまま作る／キャンセル」を確かめる。rc=4・想定外の rc なら止めて報告する
+1. `./tmp/report.md` が無ければ、`## Verification` に「報告ファイルなし」と書いて進み、Phase 8 で 1 行知らせる（工程の skill を通さない作業もあるので止めない。CLI の有無も問わない）
+2. 在れば、CLI の存在を確かめる（`test -f ~/.claude/scripts/evidence-report.py`）。無ければ「`./setup.sh install` が要る」と報告して止める
+3. `python3 ~/.claude/scripts/evidence-report.py check --summary` を回し（報告ファイルに段 P の節（verify）があれば `--verify` も付ける）、出力をそのまま `## Verification` に入れる。必須の工程は指定しない（`--require` を付けない。オーナーが直接動かす作業では工程がそろうとは限らない。Kaka の worker の工程は Kaka が別に `--require` で確かめる）
+4. rc=1（欠け）なら、欠けを見せて止め、「欠けを `## Verification` に書いたまま作る／キャンセル」を確かめる。rc=3（別のブランチの報告ファイル。前の作業の残骸）なら、正典の「題材の鍵」の手順で「退避（`rotate`）して `## Verification` を作り直す／キャンセル」を確かめる（別のブランチの節を本文に載せない）。rc=2・4・5 は止めて報告する（rc の扱いは正典（`../brief/reference/report.md`）の終了コードの表に従う）
 
 ### Phase 5: Generate PR Description
 
@@ -247,7 +247,7 @@ PR 本文の構成と Notion Page ID の挿入位置は `./reference/pr-descript
 
 ### Phase 6: Create Pull Request
 
-`./tmp/report.md` があるときは、PR を作る前に `python3 ~/.claude/scripts/evidence-report.py check --remote` を回す。PR の中身はリモートのブランチの head で決まる（下の `--head "$current_branch"`）ので、要約を作ったローカルの HEAD とずれていれば（push していない・別のコミットが載っている）、止めて「push してからやり直す／キャンセル」を確かめる。`check --remote` は節の検査も一緒に回すので、rc=1 のときは stdout の欠けの行を見て、「リモート」を含む行があればこの push のずれ、それ以外は 4.5.5 と同じ扱いにする。rc=3 は 4.5.5 と同じ扱い、rc=4（`git ls-remote` の失敗など）・想定外の rc は止めて報告する
+`./tmp/report.md` があるときは、PR を作る前に `python3 ~/.claude/scripts/evidence-report.py check --remote` を回す。PR の中身はリモートのブランチの head で決まる（下の `--head "$current_branch"`）ので、要約を作ったローカルの HEAD とずれていれば（push していない・別のコミットが載っている）、止めて「push してからやり直す／キャンセル」を確かめる。`check --remote` は節の検査も一緒に回すので、rc=1 のときは stdout の欠けの行を見て、「リモート」を含む行があればこの push のずれ、それ以外は 4.5.5 の手順 4 の rc=1 と同じ扱いにする。rc=3 は 4.5.5 の手順 4 の rc=3 と同じ扱い、rc=2・4・5（`git ls-remote` の失敗・時間切れを含む）は止めて報告する
 
 ```bash
 # Create PR with generated title and description

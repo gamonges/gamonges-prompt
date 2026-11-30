@@ -46,7 +46,7 @@ description: review-plan と revise を総合判定が LGTM になるまで自�
 各反復で以下を実施する:
 
 1. `python3 ~/.claude/scripts/evidence-report.py run-id` でこの反復の実行 ID を作り、`Skill` ツールで `review-plan` を呼び出す。引数の先頭に `--run <実行 ID>` を足し、その後に対象計画ファイルパスを渡す。反復カウンタが 1 以上（このループで 2 回目以降の `review-plan`）なら、`--no-codex` も足す（例: `--run 5b0c… --no-codex ./tmp/plan.md`）。初回は付けない。Codex のレビューは初回の 1 回だけにする（方向の誤りは初回で直すのが最も安く、毎回だとコストが反復回数に比例する）
-2. 呼び出し後、`python3 ~/.claude/scripts/evidence-report.py verdict --skill review-plan --plan <対象計画ファイル> --run <実行 ID>` を回す。rc=1（今の計画を対象にした今回の実行の節が無い）なら `review-plan` が正常完了しなかった（またはレビュー中に計画が変わった）とみなし、プロセスを停止してユーザーに報告する。rc=3（別のブランチの報告ファイル）は正典の「題材の鍵」の手順で退避かキャンセルを確かめ、退避したら同じ反復の review-plan から回し直す。それ以外の 0・1 以外は停止する（扱いは正典の終了コードの表）
+2. 呼び出し後、`python3 ~/.claude/scripts/evidence-report.py hash --plan <対象計画ファイル>` で今の hash を取り、`python3 ~/.claude/scripts/evidence-report.py verdict --skill review-plan --plan <対象計画ファイル> --run <実行 ID> --plan-hash <取った hash>` を回す（hash を取ってから節を探す間に計画が変わっても、古い判定を返さない）。rc=1（今の計画を対象にした今回の実行の節が無い）なら `review-plan` が正常完了しなかった（またはレビュー中に計画が変わった）とみなし、プロセスを停止してユーザーに報告する。rc=3（別のブランチの報告ファイル）は正典の「題材の鍵」の手順で退避かキャンセルを確かめ、退避したら同じ反復の review-plan から回し直す。rc=2・4・5 は停止して報告する（扱いは正典の終了コードの表）
 3. 判定は手順 2 の出力（`LGTM` / `要修正` / `要再設計` のいずれか。文字列一致で読み、LLM の雰囲気判断に頼らない）。あわせて `./tmp/plan-review.md` の「`**総合判定**:` 行」の直後の値も読み、**食い違えば停止して両方を報告する**（並行セッションが plan-review.md を上書きした場合などを素通りさせない）
 4. 判定に応じて分岐する:
    - **`LGTM`** → ループを抜けてフェーズ 3（完了報告）へ進む
@@ -58,7 +58,7 @@ description: review-plan と revise を総合判定が LGTM になるまで自�
 
 ### フェーズ 3: 完了報告
 
-報告の前に、`python3 ~/.claude/scripts/evidence-report.py append --skill plan-lgtm --artifact <対象計画ファイル> --plan <対象計画ファイル> --run <最後の実行 ID> --verdict <最後の判定> --no-cmd --claim … --unverified …` で `tmp/report.md` に節を足す（LGTM・中断のどちらも。中断なら最後の review-plan の判定を渡す）。後から LGTM を確かめる側（fix-lgtm・fix-lgtm-implement・series-init・series-run）は、この節を `verdict --skill plan-lgtm` で引く。主張は反復回数と各反復の主な修正点。終了コードの扱いは正典の表に従う
+報告の前に、`python3 ~/.claude/scripts/evidence-report.py append --skill plan-lgtm --artifact <対象計画ファイル> --plan <対象計画ファイル> --run <最後の実行 ID> --verdict <最後の判定> --no-cmd --claim … --unverified …` で `tmp/report.md` に節を足す（LGTM・中断のどちらも。中断なら最後の review-plan の判定を渡す）。append は、その実行 ID の review-plan の節の計画・判定が今の計画・渡した判定と一致するときだけ書く（判定の後に差し替わった計画に LGTM を付けないため。違えば rc=4 で書かず、「判定の後に計画が変わったので記録しない」と報告する）。最後の反復の review-plan が節を書かずに終わった（手順 2 で停止した）ときは append せず、「判定の記録なし」と報告する。後から LGTM を確かめる側（fix-lgtm・fix-lgtm-implement・series-init・series-run）は、この節を `verdict --skill plan-lgtm` で引く。主張は反復回数と各反復の主な修正点。終了コードの扱いは正典の表に従う
 
 以下の内容をユーザーに報告する:
 

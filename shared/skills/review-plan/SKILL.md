@@ -30,6 +30,8 @@ description: 実装計画 plan.md をスタッフエンジニア視点でレビ�
 
 `$ARGUMENTS` で実装計画ファイルのパスを指定できる。省略時は `./tmp/plan.md` を使用する。
 
+最初に、証拠の CLI の存在を確かめる（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める。以下の `run-id`・`hash`・`append` はすべてこの CLI）。
+
 `$ARGUMENTS` に `--no-codex` があれば取り除き、この回は Codex を起動しない（`/plan-lgtm` が 2 回目以降に付ける）。`--run <実行 ID>` があれば取り除いて ID を控える（`/plan-lgtm` が反復ごとに付ける。無ければ `python3 ~/.claude/scripts/evidence-report.py run-id` で自分で作る）。取り除いた残りを計画ファイルのパスとして読む（残りが空なら `./tmp/plan.md`）。フラグが無ければ Codex を起動する（単独の `/review-plan` は毎回 1 本）。
 
 ## ワークフロー上の位置付け

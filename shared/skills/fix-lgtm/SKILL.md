@@ -37,7 +37,7 @@ description: fix で修正計画を作成し、review-plan と revise を LGTM �
 
 ### フェーズ 3: 完了報告
 
-`plan-lgtm` の完了報告に加え、`python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan ./tmp/fix-plan.md` の出力で判定を直接確認する（`plan-lgtm` が抜けるときに `tmp/report.md` に書く節で、対象の計画の hash が今の fix-plan.md と一致するもの。書式は `../brief/reference/report.md`。完了報告の自然文にも、ファイルの更新時刻にも頼らない）。`./tmp/plan-review.md` の「総合判定」も読み、食い違えば両方を報告する。スクリプトが無い（`test -f ~/.claude/scripts/evidence-report.py` が偽）なら「`./setup.sh install` が要る」と報告する。
+`plan-lgtm` の完了後、`verdict` の直前に `python3 ~/.claude/scripts/evidence-report.py hash --plan ./tmp/fix-plan.md` で計画の hash を控え（`plan-lgtm` の中の `revise` が計画を書き換えるので、呼ぶ前の hash は使えない）、完了報告に加え、`python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan ./tmp/fix-plan.md --plan-hash <控えた hash>` の出力で判定を直接確認する（`plan-lgtm` が抜けるときに `tmp/report.md` に書く節で、対象の計画の hash が今の fix-plan.md と一致するもの。書式は `../brief/reference/report.md`。完了報告の自然文にも、ファイルの更新時刻にも頼らない）。`./tmp/plan-review.md` の「総合判定」も読み、食い違えば両方を報告する。呼ぶ前に存在を確かめ（`test -f ~/.claude/scripts/evidence-report.py`）、無ければ「`./setup.sh install` が要る」と報告して止める。rc の扱いは正典（`../brief/reference/report.md`）の終了コードの表に従う（rc=1 は LGTM の記録なし、rc=3 は題材の鍵の手順、rc=2・4・5 は止めて報告）。
 
 その上で以下をまとめて報告する:
 

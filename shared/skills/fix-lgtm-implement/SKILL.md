@@ -37,13 +37,13 @@ description: fix で修正計画を作成し、review-plan と revise を LGTM �
 
 ### フェーズ 3: 実装
 
-- `plan-lgtm` の完了報告に加え、`python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan ./tmp/fix-plan.md` の出力が `LGTM` であることを直接確認する（`plan-lgtm` が抜けるときに書く節で、対象の計画の hash が今の fix-plan.md と一致するもの。書式は `../brief/reference/report.md`。完了報告の自然文にも、ファイルの更新時刻にも頼らない）。`./tmp/plan-review.md` の「総合判定」も読み、食い違えば `implement` へ進まず両方を報告する。スクリプトが無い（`test -f ~/.claude/scripts/evidence-report.py` が偽）なら「`./setup.sh install` が要る」と報告して止める
+- `plan-lgtm` の完了報告に加え、`python3 ~/.claude/scripts/evidence-report.py hash --plan ./tmp/fix-plan.md` で計画の hash を控えてから `python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan ./tmp/fix-plan.md --plan-hash <控えた hash>` の出力が `LGTM` であることを直接確認する（hash を控えてから節を探す間に計画が変わっても、古い LGTM を返さない）（`plan-lgtm` が抜けるときに書く節で、対象の計画の hash が今の fix-plan.md と一致するもの。書式は `../brief/reference/report.md`。完了報告の自然文にも、ファイルの更新時刻にも頼らない）。`./tmp/plan-review.md` の「総合判定」も読み、食い違えば `implement` へ進まず両方を報告する。呼ぶ前に存在を確かめ（`test -f ~/.claude/scripts/evidence-report.py`）、無ければ「`./setup.sh install` が要る」と報告して止める。rc の扱いは正典（`../brief/reference/report.md`）の終了コードの表に従う（rc=1 は LGTM の記録なしで implement へ進まない、rc=3 は題材の鍵の手順、rc=2・4・5 は止めて報告）
 - 上記が確認できた場合のみ、`Skill` ツールで `implement`（引数 `./tmp/fix-plan.md`）を呼び出す
 - `plan-lgtm` が反復上限到達・要再設計・ユーザー中断等で `LGTM` に至らず終了した場合は、**`implement` へは進まず**その時点の状態をそのままユーザーに報告して終了する
 
 ### フェーズ 4: 完了報告
 
-報告の前に、`python3 ~/.claude/scripts/evidence-report.py append --skill fix-lgtm-implement --artifact ./tmp/fix-plan.md --plan ./tmp/fix-plan.md --verdict <plan-lgtm の最終判定> …` で `tmp/report.md` に束ねの節を足す（内側の `implement`・`plan-lgtm` もそれぞれ自分の節を書く。ここは 3 つをまとめた結果）。コマンドは implement が最後に回したテストの要約、回していなければ `--no-cmd`。終了コードの扱いは正典の表に従う
+報告の前に、`python3 ~/.claude/scripts/evidence-report.py append --skill fix-lgtm-implement --artifact ./tmp/fix-plan.md --plan ./tmp/fix-plan.md --plan-hash <フェーズ 3 で控えた hash> --verdict <plan-lgtm の最終判定> …` で `tmp/report.md` に束ねの節を足す（内側の `implement`・`plan-lgtm` もそれぞれ自分の節を書く。ここは 3 つをまとめた結果）。コマンドは implement が最後に回したテストの要約、回していなければ `--no-cmd`。rc=4（控えた hash の計画が plan-lgtm で承認されていない）なら、束ねの節は書かれず、「承認されていない計画で実装した」と報告する（implement が計画のチェックボックスを書き換えるのは正常で、照合は控えた hash で行う）。ほかの rc の扱いは正典（`../brief/reference/report.md`）の終了コードの表に従う
 
 `fix`/`plan-lgtm`/`implement` それぞれの実施結果をまとめて報告する:
 
