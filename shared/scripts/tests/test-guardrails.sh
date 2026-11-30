@@ -3199,6 +3199,13 @@ ft "FT-14 コミットメッセージの中の文字列 → 通す" pass 'git co
 ft "FT-15 dresscode 以外のリポジトリ → 通す" pass 'pnpm test' /Users/x/other-repo
 ft "FT-16 重い処理のロックで包んだ全件 → deny" deny 'bash ~/.claude/scripts/heavy-lock.sh pnpm test'
 ft "FT-17 重い処理のロックで包んだ対象つきの vitest → 通す" pass 'bash ~/.claude/scripts/heavy-lock.sh pnpm exec vitest run src/foo'
+FLH="$REPO_ROOT/shared/scripts/hook-block-full-lint.sh"
+out="$(run_hook_on "$FLH" 'bash ~/.claude/scripts/heavy-lock.sh pnpm run lint' /tmp)"
+assert_hook_contains "FL-HL1 重い処理のロックで包んだ全件 lint → deny" "$out" '"permissionDecision": "deny"'
+out="$(run_hook_on "$FLH" 'bash ~/.claude/scripts/heavy-lock.sh FOO=1 pnpm run lint' /tmp)"
+assert_hook_contains "FL-HL2 ロックの直後の代入の後の全件 lint → deny" "$out" '"permissionDecision": "deny"'
+out="$(run_hook_on "$FLH" 'bash ~/.claude/scripts/heavy-lock.sh pnpm run lint:changed' /tmp)"
+assert_hook_empty "FL-HL3 ロックで包んだ変更分の lint → 通す" "$out"
 
 # --- HL: 重い処理をマシン全体のロックの外で流すのを止める（hook-require-heavy-lock.sh） ---
 # 偽の repo 2 つ（origin で repo を決める）と、repo の外の設定（HEAVY_LOCK_CONFIG_DIR）で判定する
@@ -3244,7 +3251,7 @@ hl "HL-4j リダイレクトとパイプ → deny" deny 'pnpm build 2>&1 | tail 
 hl "HL-4k env の後 → deny" deny 'env FOO=1 pnpm typecheck'
 hl "HL-4l コマンド置換の中 → deny" deny 'echo "$(pnpm typecheck)"'
 hl "HL-5a cd で infra へ移ってから → deny（infra の設定）" deny "cd $HL_W/infra && pnpm synth:development"
-hl "HL-5b cd で web へ移ってから → 通す（web の設定に無い）" pass "cd $HL_W/web && pnpm synth:development" "$HL_W/infra"
+hl "HL-5b 場所は到達しうる場所の和集合なので、web へ移った後でも元の infra の規則で止める（誤検出を許す）" deny "cd $HL_W/web && pnpm synth:development" "$HL_W/infra"
 hl "HL-5c サブシェルの cd は親に効かない → deny" deny "(cd $HL_W/web && ls) ; pnpm synth:development" "$HL_W/infra"
 hl "HL-5d pushd の後の popd で戻る → deny" deny "pushd $HL_W/web && popd && pnpm synth:development" "$HL_W/infra"
 hl "HL-5e 行き先が決まらない cd は元の場所を残す → deny" deny 'cd "$X" && pnpm synth:development' "$HL_W/infra"
@@ -3275,11 +3282,18 @@ assert_contains "HL-10c Codex 向けの待ちの案内" "$out" "exec の timeout
 printf 'not json' | HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_HOOK" >/dev/null 2>&1
 assert_equal "HL-11 オブジェクトでない入力は exit 2" "2" "$?"
 # HL-12: 理由に今の枠の持ち主が出る（owner を書いただけでは「空き」なので、実際に枠を持たせる）
-HEAVY_LOCK_DIR="$HL_W/locks" HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_LOCK" sh -c 'touch "$1"; sleep 4 # hl-holder-mark' _ "$HL_W/held" >/dev/null 2>&1 &
+# 持ち主は目印ファイル（release）が消えるまで枠を持つ。時間では解放しない
+touch "$HL_W/release"
+HEAVY_LOCK_DIR="$HL_W/locks" HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_LOCK" sh -c 'touch "$1"; while [ -e "$2" ]; do sleep 0.1; done # hl-holder-mark' _ "$HL_W/held" "$HL_W/release" >/dev/null 2>&1 &
 hl_holder=$!
-for _ in $(seq 50); do [[ -e "$HL_W/held" ]] && break; sleep 0.1; done
-out="$(hl_run 'pnpm typecheck')"
-assert_contains "HL-12a 理由に枠の持ち主の cmd が出る" "$out" "hl-holder-mark"
+for _ in $(seq 100); do [[ -e "$HL_W/held" ]] && break; sleep 0.1; done
+if [[ -e "$HL_W/held" ]]; then
+    out="$(hl_run 'pnpm typecheck')"
+    assert_contains "HL-12a 理由に枠の持ち主の cmd が出る" "$out" "hl-holder-mark"
+else
+    fail "HL-12a 持ち主が起動しなかった"
+fi
+rm -f "$HL_W/release"
 wait "$hl_holder"
 out="$(hl_run 'pnpm typecheck')"
 assert_not_contains "HL-12b 放した後は古い持ち主を出さない" "$out" "hl-holder-mark"
@@ -3301,12 +3315,69 @@ assert_equal "HL-14a 規則の語が無ければ python を起動しない" "no"
 jq -n --arg w "$HL_W/web" '{tool_input:{command:"pnpm typecheck"},cwd:$w}' |
     PATH="$HL_W/fakebin:$PATH" HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_HOOK" >/dev/null 2>&1
 assert_equal "HL-14b 規則の語があれば python を起動する（足切りの前提の確かめ）" "yes" "$([[ -e "$HL_W/py-called" ]] && echo yes || echo no)"
+out="$(jq -n --arg w "$HL_W/web" '{tool_input:{command:"pnpm typecheck"},cwd:$w}' |
+    PATH="$HL_W/fakebin:$PATH" HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_HOOK" 2>&1)"
+assert_empty "HL-14d python3 が落ちたら deny を出さない（素通し）" "$out"
 rm -f "$HL_W/py-called"
 printf '%s\n' 'HEAVY=*vitest' >"$HL_W/conf/acme__glob.conf"
 jq -n --arg w "$HL_W/web" '{tool_input:{command:"ls -la"},cwd:$w}' |
     PATH="$HL_W/fakebin:$PATH" HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_HOOK" >/dev/null 2>&1
 assert_equal "HL-14c 先頭の語が glob の規則があれば足切りしない" "yes" "$([[ -e "$HL_W/py-called" ]] && echo yes || echo no)"
 rm -f "$HL_W/conf/acme__glob.conf"
+# HL-15: 複合文の予約語の後の重い処理
+hl "HL-15a for/do の中 → deny" deny 'for p in a b; do pnpm typecheck; done'
+hl "HL-15b if/then の中 → deny" deny 'if true; then pnpm typecheck; fi'
+hl "HL-15c while/do の中 → deny" deny 'while true; do vitest run; done'
+hl "HL-15d { } の中 → deny" deny '{ pnpm typecheck; }'
+hl "HL-15e ! の後 → deny" deny '! pnpm typecheck'
+hl "HL-15f if の条件の中 → deny" deny 'if pnpm typecheck; then :; fi'
+hl "HL-15g for の語の並びはコマンドではない → 通す" pass 'for x in pnpm typecheck; do :; done'
+# HL-16: 到達しうる場所の和集合・置換・ヒアドキュメントの本文の置換
+hl "HL-16a cd の後の引用した置換 → deny" deny "cd $HL_W/infra && echo \"\$(pnpm synth:dev)\""
+hl "HL-16b 失敗しうる cd の後の || → deny" deny "cd $HL_W/missing || pnpm synth:dev" "$HL_W/infra"
+hl "HL-16c || の後の ; で合流 → deny" deny "cd $HL_W/infra || :; pnpm synth:dev"
+hl "HL-16d ! cd の後の && → deny" deny "! cd $HL_W/missing && pnpm synth:dev" "$HL_W/infra"
+hl "HL-16e cd の後のバッククォート → deny" deny "cd $HL_W/infra && echo \`pnpm synth:dev\`"
+hl "HL-16f リダイレクトの引数の置換 → deny" deny 'cat > "$(pnpm typecheck)"'
+hl "HL-16g 引用しないヒアドキュメントの本文の置換 → deny" deny 'cat <<EOF
+$(pnpm typecheck)
+EOF'
+hl "HL-16h 引用しないヒアドキュメントの本文の単一引用は文字 → deny" deny "cat <<EOF
+'\$(pnpm typecheck)'
+EOF"
+hl "HL-16i 単一引用の中の置換は実行されない → 通す" pass "echo '\$(pnpm typecheck)'"
+hl "HL-16j 引用したヒアドキュメントの本文の置換 → 通す" pass "cat <<'EOF'
+\$(pnpm typecheck)
+EOF"
+# HL-17: 案内は前置きを組み直さない
+out="$(hl_run "NODE_OPTIONS='a b' timeout 590 pnpm typecheck")"
+assert_hook_contains "HL-17a 前置きありは、前置きを残してコマンド本体の直前に入れる指示" "$out" "コマンド本体 pnpm typecheck の直前に bash $HL_LOCK を入れて"
+assert_not_contains "HL-17b 前置きありは、組み直した打てるコマンドを出さない" "$out" "次の操作: bash $HL_LOCK pnpm typecheck"
+out="$(hl_run 'pnpm typecheck -p "a b"')"
+hl_next="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason' | sed -n 's/^次の操作: //p' | head -1)"
+assert_equal "HL-17c 前置きなしは、1 行目が次の操作" "次の操作: bash $HL_LOCK pnpm typecheck -p 'a b'" "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason' | head -1)"
+bash -n -c "$hl_next" 2>/dev/null
+assert_equal "HL-17d 案内のコマンドは構文が通る" "0" "$?"
+hl "HL-17e 案内のコマンドをそのまま打つと通す" pass "$hl_next"
+# HL-18: ラッパー・オプション・プロセス置換・SKIP・workdir
+hl "HL-18a time -p → deny" deny 'time -p pnpm typecheck'
+hl "HL-18b exec → deny" deny 'exec pnpm typecheck'
+hl "HL-18c sudo -u → deny" deny 'sudo -u x pnpm typecheck'
+hl "HL-18d bash -o pipefail -c → deny" deny "bash -o pipefail -c 'pnpm typecheck'"
+hl "HL-18e pnpm run -r → deny" deny 'pnpm run -r typecheck'
+hl "HL-18f node のオプションの後の vitest → deny" deny 'node --max-old-space-size=8192 node_modules/.bin/vitest run a.ts'
+hl "HL-18g node -r <値> の後の vitest → deny" deny 'node -r ./setup.js node_modules/.bin/vitest run a.ts'
+hl "HL-18h プロセス置換の中 → deny" deny 'diff <(pnpm typecheck) x'
+hl "HL-18i env の中の HEAVY_LOCK_SKIP=1 → 通す" pass 'timeout 590 env HEAVY_LOCK_SKIP=1 pnpm typecheck'
+out="$(cd / && jq -n --arg w "$HL_W/web" '{tool_input:{command:"cdk synth",workdir:"../infra"},cwd:$w}' |
+    HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" HEAVY_LOCK_DIR="$HL_W/locks" bash "$HL_HOOK" 2>&1)"
+assert_contains "HL-18j 相対の workdir は入力の cwd に重ねる → deny" "$out" '"permissionDecision": "deny"'
+# HL-19: 設定の行の空白・CRLF・コメント（この設定だけの repo で、足切りと python の両方）
+mkdir -p "$HL_W/cr" "$HL_W/crconf"
+git -C "$HL_W/cr" init -q && git -C "$HL_W/cr" remote add origin git@github.com:acme/cr.git
+printf '  HEAVY=pnpm typecheck*  # 型検査\r\n' >"$HL_W/crconf/acme__cr.conf"
+out="$(jq -n --arg w "$HL_W/cr" '{tool_input:{command:"pnpm typecheck"},cwd:$w}' | HEAVY_LOCK_CONFIG_DIR="$HL_W/crconf" bash "$HL_HOOK" 2>&1)"
+assert_contains "HL-19 空白・コメント・CRLF の付いた規則でも止める" "$out" '"permissionDecision": "deny"'
 
 echo
 echo "${pass_count} passed / ${fail_count} failed"

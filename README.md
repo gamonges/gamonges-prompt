@@ -240,6 +240,7 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
   LOCK=bash scripts/<ロックのスクリプト>             # 必須。<LOCK…> /bin/bash <hook> --inner <run_dir> で起動する
                                                    # 自前のロックの無い repo は LOCK=bash /Users/<you>/.claude/scripts/heavy-lock.sh
                                                    # （絶対パス。LOCK は語に分けて直接起動するので ~・$HOME は展開されない）
+                                                   # TIMEOUT はロックの待ちを含む。heavy-lock の TIMEOUT より短いと、待ちの途中でこちらが止める
   TYPECHECK=<ロックを外す環境変数>=0 pnpm run typecheck   # ロックの中で走るので、内側で同じロックを取らない形にする
   TYPECHECK_PRECHECK=test -d node_modules            # 任意。ロックを取った後、型検査の直前
   SMOKE=pnpm exec vitest run --config <SQL テストの設定> <起動スモークの spec>
@@ -274,35 +275,55 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 
 型検査・vitest・build・cdk の synth などメモリを大量に使う処理が、worktree・セッションをまたいで同時に走ると PC が落ちる。`heavy-lock.sh` がマシン全体で枠（既定 1 本）を取って子として流し、`hook-require-heavy-lock.sh`（PreToolUse・matcher `Bash`）が、設定に書いた重いコマンドをロックの外で流そうとした Bash を deny して、ロックで包んだコマンドを案内する。
 
-- **案内の形**: `bash ~/.claude/scripts/heavy-lock.sh pnpm typecheck`。複合コマンドでは重いセグメントごとに前置きを付け、他のセグメントはそのまま書く。シェルの `-c`・`eval`・`git`・`curl` を包む形は deny する（シェルの中では 1 つの枠で 2 本並走でき、`git`・`curl` は他の hook が中身を読めなくなる）。自動では包まない（Codex は `updatedInput` に未対応）
+- **案内の形**: `bash ~/.claude/scripts/heavy-lock.sh pnpm typecheck`。コマンドの前に環境変数の代入・`timeout` などがあるときは、それを元の書き方のまま残し、コマンド本体の直前に前置きを入れる（`NODE_OPTIONS=… timeout 590 bash ~/.claude/scripts/heavy-lock.sh pnpm typecheck`）。複合コマンドでは重いセグメントごとに前置きを付け、他のセグメントはそのまま書く。シェルの `-c`・`eval`・`git`・`curl` を包む形は deny する（シェルの中では 1 つの枠で 2 本並走でき、`git`・`curl` は他の hook が中身を読めなくなる）。自動では包まない（Codex は `updatedInput` に未対応）
 - **ロックの設定**: `~/.config/gamonges-prompt/heavy-lock/lock.conf`（repo の外。`KEY=VALUE` で、source しない）
 
   ```
-  LOCK_DIR=/Users/<you>/.cache/<repo 側のロックの置き場所>   # 既定 ~/.cache/gamonges-prompt/heavy-locks
-  SLOTS=1                                               # 同時に走らせる本数
-  TIMEOUT=1500                                          # 待つ秒数の上限（0 は無制限）。超えたら exit 75
-  CHILD_ENV=<repo 側のロックを外す環境変数>=0            # 子に渡す環境変数（複数行可）
+  # ロックの置き場所（既定 ~/.cache/gamonges-prompt/heavy-locks）
+  LOCK_DIR=/Users/<you>/.cache/<repo 側のロックの置き場所>
+  # 同時に走らせる本数
+  SLOTS=1
+  # 待つ秒数の上限（0 は無制限）。超えたら exit 75
+  TIMEOUT=1500
+  # 子に渡す環境変数（複数行可）
+  CHILD_ENV=<repo 側のロックを外す環境変数>=0
   ```
+
+  空白の後の `#` 以降はコメントとして落とし、`=` の無い行は無視する。値の引用符は外さない（`LOCK_DIR="/x"` は引用符ごと値になる）。置き場所を作れない・slot ファイルを開けないときは、待たずに exit 78 で止まる
 
   枠は `<LOCK_DIR>/slot-<i>.lock` を flock（macOS は `lockf`）で取る。同じ取り方の repo 側のロックと置き場所を揃えると、同じ枠を取り合う。そのときは子の中で repo 側のロックを取り直すと枠 1 では自分で詰まるので、`CHILD_ENV` で外す（置き場所を揃えないときは書かない。外すと repo 側の絞りが外れる）
 - **何が重いか**: `~/.config/gamonges-prompt/heavy-lock/<owner>__<repo>.conf`（origin の owner・repo を小文字に）に `HEAVY=<語の並び>`（各語は glob）。例:
 
   ```
-  # acme__web.conf
+  # acme__web.conf（フロントエンド）
   HEAVY=pnpm typecheck*
   HEAVY=pnpm build*
+  HEAVY=pnpm test*
   HEAVY=vitest
+
+  # acme__infra.conf（cdk。synth を伴う diff・deploy も入れる）
+  HEAVY=pnpm build
+  HEAVY=tsc
+  HEAVY=vitest
+  HEAVY=cdk synth
+  HEAVY=cdk diff
+  HEAVY=cdk deploy
+  HEAVY=pnpm synth:*
+  HEAVY=pnpm diff:*
+  HEAVY=pnpm deploy:*
   ```
 
-  `pnpm run X` は `pnpm X`、`pnpm exec X`・`npx X`・`node_modules/.bin/X` は `X` として照らす。`cd`・`pushd`・`popd`・サブシェル・`pnpm -C <dir>`・Codex の `workdir` で実行する場所を追い、その場所の repo の設定で判定する。repo 側のロックを既に通るコマンドは書かない
-- **待ちの見方**: `bash ~/.claude/scripts/heavy-lock.sh --status`（枠ごとの持ち主と待っている者）。待っている間は 30 秒ごとに stderr に持ち主を出す。deny の理由にも今の枠を載せる。Claude Code の前景の Bash は時間切れで殺されずバックグラウンドへ移る
+  `pnpm run X` は `pnpm X`、`pnpm exec X`・`npx X`・`node_modules/.bin/X`・`node <オプション> <パス>/X` は `X` として照らす。複合文（`for`・`if`・`{ }`・`!`）の中、コマンド置換の中、引用しないヒアドキュメントの本文のコマンド置換も読む。repo 側のロックを既に通るコマンド（repo 側のスクリプトがロックを取る型検査など）と、対象を絞った軽いテストは書かない
+- **どの repo の規則で判定するか**: コマンドの中で到達しうる場所の和集合（入力の cwd・Codex の `workdir` と、`cd`・`pushd`・`pnpm -C <dir>` の決まる行き先）で判定し、どれかの場所の repo の規則に一致すれば止める。経路ごとに場所を追わないので、別の repo へ `cd` した先では重くないコマンドも、元の repo の規則で止まりうる（取りこぼしより誤検出を選ぶ。止まっても案内どおりに包めば流せる）
+- **待ちの見方**: `bash ~/.claude/scripts/heavy-lock.sh --status`（枠ごとの持ち主と待っている者。repo 側のロックが持っている枠は「heavy-lock 以外」と出る）。待っている間は 30 秒ごとに stderr に持ち主を出す。deny の理由にも今の枠を載せる。Claude Code の前景の Bash は時間切れで殺されずバックグラウンドへ移る
+- **時間切れ（exit 75）のとき**: 持ち主の処理が終わるのを待って再実行するか、ユーザーに状況を報告する。ロックを通さずに流さない
 - **入れ子**: ロックは子に `HEAVY_LOCK_HELD=1` を渡し、子の中の `heavy-lock.sh` は枠を取らずに走る
-- **止める**: そのセグメントだけ通すなら先頭に `HEAVY_LOCK_SKIP=1`（ユーザーが許したときだけ）。全体を止めるなら設定の `<owner>__<repo>.conf` を消す
-- **既知の制限**: 変数で組んだコマンド名・`xargs`・スクリプトファイルの中身は見ない。行き先が決まらない `cd`（変数・glob・`||` の後）は元の場所で判定する。hook を通らない経路（ターミナルで直接流す）は絞れない。python3 が落ちたときは素通しにする（全 Bash を止めるより開く側に倒す）
+- **止める**: そのセグメントだけ通すなら先頭（`env` の中でもよい）に `HEAVY_LOCK_SKIP=1`（ユーザーに確認して許可を得たときだけ）。全体を止めるなら設定の `<owner>__<repo>.conf` を消す
+- **既知の制限**: 変数で組んだコマンド名・`xargs`・スクリプトファイルの中身・`case` の中は見ない。行き先が決まらない `cd`（変数・glob）は場所に足さない。hook を通らない経路（ターミナルで直接流す）は絞れない。python3 が落ちたときは素通しにする（全 Bash を止めるより開く側に倒す）。`heavy-lock.sh` だけが KILL されると枠が外れ、別グループの子が残る。子は別のプロセスグループで走るので、端末の前景で入力を読む対話のコマンドは包まない（端末の入力で止まりうる）。owner の PID の再利用は見分けない。block-full-lint は外側の `timeout` などの前置きを読めない（`timeout 590 pnpm run lint` も PR #63 の前から抜ける）
 - **入れたら**: Codex の hooks.json の PreToolUse の自前グループの末尾に 1 本増える（既存の hook の位置は変わらない）。Codex の `/hooks` で新しい 1 本を信頼する
 - **判断の記録**（2026-11-30。重い処理が同時に走って PC がメモリ不足で落ちた）:
   - 自動で包まない（`updatedInput`）。Codex は `permissionDecision: allow` と `updatedInput` に未対応（0.171.0 のバイナリの文字列）で、Claude Code とで挙動が分かれる
-  - 包めるものを絞る。前置き `bash <path>/heavy-lock.sh` を external-curl・tmp-commit は読めない（偽の入力で確かめた）ので、各 hook に読ませるより 1 か所で塞ぐ。block-full-test だけは vitest を包む案内の経路に乗るので、前置きをラッパーとして外す
+  - 包めるものを絞る。前置き `bash <path>/heavy-lock.sh` を external-curl・tmp-commit は読めない（偽の入力で確かめた）ので、各 hook に読ませるより 1 か所で塞ぐ。block-full-test と block-full-lint は、包んだ全件のテスト・lint が禁止を抜けないように、前置き（と、その直後の代入）をラッパーとして外す
   - PreToolUse / Bash のグループの末尾に足した。Codex の信頼は位置で決まるので、末尾なら既存の hook の信頼キーは変わらない（生成した hooks.json で確かめた）
   - 子は別のプロセスグループに置く。Claude Code の TaskStop は別グループの子にも TERM を送り、前景の Bash は時間切れで殺さずバックグラウンドへ移す（実測）。hook-pr-local-checks.sh の時間切れも内側のグループを先に止める
 

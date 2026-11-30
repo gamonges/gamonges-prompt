@@ -8,21 +8,23 @@
 #   違う（repo 側のロックを既に通るものもある）ので、repo の外の設定で決める（公開 repo に製品名を書かない）。
 #
 # 設定: ${HEAVY_LOCK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-prompt/heavy-lock}/<owner>__<repo>.conf
-#   origin の owner・repo を小文字にした名前。HEAVY=<語の並び>（複数行可。各語は glob）。
+#   origin の owner・repo を小文字にした名前。HEAVY=<語の並び>（複数行可。各語は glob。空白の後の # 以降はコメント）。
 #   正規化したコマンドの語の先頭が、語ごとの glob で一致すれば重い処理とみなす。
 #
 # 判定（python3）:
-#   - ヒアドキュメントの本文を除き、コマンド置換の中身も読む（walk() は hook-confirm-destructive-git.sh の複製）
-#   - セグメントごとに実行する場所を追う（cd・pushd・popd・サブシェル。起点は tool_input.workdir、無ければ cwd）。
-#     行き先が決まらない cd は元の場所を候補に残す
+#   - ヒアドキュメントの本文を除き、コマンド置換の中身も読む（walk() は hook-confirm-destructive-git.sh の複製）。
+#     引用しないヒアドキュメントの本文の置換も読む
+#   - 場所は経路ごとに追わず、コマンドの中で到達しうる場所の和集合（workdir・cwd と、cd・pushd・pnpm -C の決まる行き先）で
+#     判定する。どれかの場所の repo の規則に一致すれば deny。取りこぼしより誤検出を選ぶ（止まっても包めば流せる）
+#   - 複合文の予約語（do・then・{・! など）は語として来るので、先頭から外してからコマンドとして読む
 #   - ロックで包んだセグメントは素通し。ただし包めるのは重いコマンドそのものだけで、シェルの -c・eval・git・curl を
 #     包む形は deny（シェルの中では & で 1 枠の中に 2 本並走できる。git・curl は他の hook が前置きを読めず素通しになる）
 #   - 包んでいない bash -c '<文字列>' は中身も読む
 # 自動で包まない（updatedInput）: Codex は permissionDecision: allow と updatedInput に未対応で、挙動が分かれる。
+# 案内は前置き（代入・timeout など）を組み直さない（shlex で組み直すと代入の引用と展開が壊れる）。前置きがあるときは文で指示する。
 # python3 が落ちたときは素通し。重い処理の枠であって安全のガードではないので、全 Bash を止めるより開く側に倒す。
-# 既知の制限: 変数で組んだコマンド名・xargs・スクリプトファイルの中身は見ない。Codex で workdir が入力に無いとき、
-#   場所は turn の作業ディレクトリになる。
-# 抜け道: セグメントの先頭に HEAVY_LOCK_SKIP=1（ユーザーが許したときだけ）。
+# 既知の制限: 変数で組んだコマンド名・xargs・スクリプトファイルの中身・case の中は見ない。
+# 抜け道: セグメントの先頭（env の中を含む）に HEAVY_LOCK_SKIP=1（ユーザーに確認して許可を得たときだけ）。
 
 set -uo pipefail
 
@@ -41,16 +43,18 @@ CONFIG_DIR="${HEAVY_LOCK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-
 
 # 足切り: 規則の先頭の語も heavy-lock.sh も文字列に無ければ、python を起動しない（全 Bash で走るため）。
 # 正規化は語を外す・選ぶだけなので、一致する規則の先頭の語は必ず文字列のどこかにある。
-# 先頭の語が glob の規則があるときは、文字列で探せないので足切りしない
+# 先頭の語が glob の規則があるときは、文字列で探せないので足切りしない。行の読み方（空白・\r・コメント）は python と揃える
 needed=0
 [[ "$COMMAND" == *heavy-lock.sh* ]] && needed=1
 if [[ $needed -eq 0 && -d "$CONFIG_DIR" ]]; then
     for conf in "$CONFIG_DIR"/*__*.conf; do
         [[ -f "$conf" ]] || continue
         while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            line="${line#"${line%%[![:space:]]*}"}"
             [[ "$line" == HEAVY=* ]] || continue
             read -r first _ <<<"${line#HEAVY=}"
-            [[ -n "${first:-}" ]] || continue
+            [[ -n "${first:-}" && "$first" != \#* ]] || continue
             case "$first" in
                 *[\*\?\[]*) needed=1 ;;
                 *) [[ "$COMMAND" == *"$first"* ]] && needed=1 ;;
@@ -70,13 +74,17 @@ if echo "$INPUT" | jq -e 'has("turn_id")' >/dev/null 2>&1; then IS_CODEX=1; fi
 # プログラムはコマンド置換の外で読む（bash 3.2 は $(...) の中のヒアドキュメントにあるバッククォートで構文エラーになり、
 # hook が何も出さずに終わる）
 read -r -d '' CLASSIFY <<'PY' || true
-import fnmatch, glob, os, re, shlex, subprocess
+import fnmatch, json, os, re, shlex, subprocess
 
 CMD = os.environ["CMD"]
-START = os.environ.get("WORKDIR") or os.environ.get("CWD") or ""
+CWD = os.environ.get("CWD") or os.getcwd()
+WORKDIR = os.environ.get("WORKDIR") or ""
 CONFIG_DIR = os.environ["CONFIG_DIR"]
 SHELLS = {"bash", "sh", "zsh", "dash"}
 WRAPPED_DENY = {"eval", "git", "curl"}
+RESERVED_HEAD = {"{", "then", "do", "else", "elif", "if", "while", "until", "!"}
+RESERVED_ONLY = {"}", "fi", "done", "esac"}
+NOT_COMMAND = {"for", "select", "case"}
 
 
 def close_paren(s, k):
@@ -188,7 +196,8 @@ def walk(s, i=0, stop=False, dq=False):
 
 
 def tokens(cmd):
-    """区切り（; & | 改行）と括弧を 1 文字ずつの記号にした語の並び。リダイレクトの記号と対象の語は捨てる"""
+    """区切り（; & | 改行）と括弧を記号にした語の並び。リダイレクトの記号と対象の語は捨てる。
+    場所は和集合で判定するので、括弧（サブシェル）とプロセス置換は区切りとして扱う"""
     cmd = cmd.replace("\\\n", "").replace("\n", " ; ")
     cmd = re.sub(r"(?:(?<=[\s;&|()])|^)\d+(?=[<>])", "", cmd)
     lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
@@ -198,25 +207,41 @@ def tokens(cmd):
     for t in lex:
         if skip:
             skip = False
+        elif re.fullmatch(r"[<>]\(", t) or set(t) <= set(";&|()"):
+            out.append(None)
         elif re.fullmatch(r"[<>&]*[<>][<>&]*", t):
             skip = True
-        elif set(t) <= set(";&|()"):
-            k = 0
-            while k < len(t):
-                if t[k] in "()":
-                    out.append((t[k],))
-                    k += 1
-                else:
-                    m = re.match(r"\|\||&&|[;&|]+", t[k:])
-                    out.append(("sep", m.group(0)))
-                    k += len(m.group(0))
         else:
             out.append(t)
     return out
 
 
+def segments(cmd):
+    segs, cur = [], []
+    for t in tokens(cmd) + [None]:
+        if t is None:
+            if cur:
+                segs.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    return segs
+
+
 ORIGIN = re.compile(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$")
 _rules = {}
+
+
+def conf_words(line):
+    line = line.strip()
+    if not line.startswith("HEAVY="):
+        return None
+    words = []
+    for w in line[len("HEAVY="):].split():
+        if w.startswith("#"):
+            break
+        words.append(w)
+    return words or None
 
 
 def rules_for(d):
@@ -233,11 +258,9 @@ def rules_for(d):
         try:
             with open(conf, encoding="utf-8") as f:
                 for line in f:
-                    line = line.strip()
-                    if line.startswith("HEAVY="):
-                        words = line[len("HEAVY="):].split()
-                        if words:
-                            rules.append(words)
+                    words = conf_words(line)
+                    if words:
+                        rules.append(words)
         except OSError:
             pass
     _rules[d] = rules
@@ -247,20 +270,40 @@ def rules_for(d):
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 
+def strip_reserved(w):
+    """複合文の予約語を先頭から外す。コマンドでないセグメント（for の語の並び・} だけ）は None"""
+    i = 0
+    while i < len(w) and w[i] in RESERVED_HEAD:
+        i += 1
+    w = w[i:]
+    if not w or w[0] in NOT_COMMAND or all(x in RESERVED_ONLY for x in w):
+        return None
+    return w
+
+
 def strip_front(w):
-    """先頭の代入とラッパーを外す。戻り値: (残りの語, SKIP の印があったか)"""
+    """先頭の代入とラッパーを外す。戻り値: (外した語の数, SKIP の印があったか)"""
     i, skip = 0, False
     while i < len(w):
         t = w[i]
         if ASSIGN.match(t):
             skip = skip or t == "HEAVY_LOCK_SKIP=1"
             i += 1
-        elif t in ("time", "command", "nohup"):
+        elif t in ("command", "nohup", "exec"):
             i += 1
+        elif t == "time":
+            i += 1
+            while i < len(w) and w[i].startswith("-"):
+                i += 1
         elif t == "env":
             i += 1
             while i < len(w) and (w[i].startswith("-") or ASSIGN.match(w[i])):
+                skip = skip or w[i] == "HEAVY_LOCK_SKIP=1"
                 i += 2 if w[i] in ("-u", "-C", "-S") else 1
+        elif t == "sudo":
+            i += 1
+            while i < len(w) and w[i].startswith("-"):
+                i += 2 if w[i] in ("-u", "-g", "-C", "-h", "-p") else 1
         elif t == "nice":
             i += 1
             if i < len(w) and w[i] == "-n":
@@ -274,16 +317,22 @@ def strip_front(w):
             i += 1
         else:
             break
-    return w[i:], skip
+    return i, skip
 
 
 def shell_script(args):
-    # bash -c '<script>'（-lc などのまとめ書きを含む）の <script>。-c が無ければ None
-    for idx, a in enumerate(args):
-        if a == "--" or not a.startswith("-"):
+    # bash -c '<script>'（-lc などのまとめ書きを含む）の <script>。-c が無ければ None。-o・-O の値は読み飛ばす
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == "--" or not (a.startswith("-") or a.startswith("+")):
             return None
-        if not a.startswith("--") and "c" in a[1:]:
-            return args[idx + 1] if idx + 1 < len(args) else ""
+        if a in ("-o", "+o", "-O", "+O"):
+            k += 2
+            continue
+        if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
+            return args[k + 1] if k + 1 < len(args) else ""
+        k += 1
     return None
 
 
@@ -302,11 +351,14 @@ def lock_args(w):
     return None
 
 
+NODE_VALUE_OPTS = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions"}
+
+
 def candidates(w):
-    """正規化した語の並びの候補と、オプションで移る場所（pnpm -C）。戻り値: ([語の並び…], 場所 or None)"""
-    out, where = [], None
+    """正規化した語の並びの候補"""
+    out = []
     if not w:
-        return out, where
+        return out
     head = os.path.basename(w[0]) if "/" in w[0] else w[0]
     rest = w[1:]
     if head in ("npx", "pnpx", "bunx"):
@@ -314,36 +366,44 @@ def candidates(w):
         while k < len(rest) and rest[k].startswith("-"):
             k += 2 if rest[k] in ("-p", "--package") else 1
         return candidates(rest[k:])
-    if head == "node" and rest and not rest[0].startswith("-"):
-        sub, _ = candidates(rest)
-        out.extend(sub)
-    if head in ("pnpm", "npm", "yarn"):
+    if head == "node":
         k = 0
         while k < len(rest) and rest[k].startswith("-"):
-            o = rest[k]
-            if o in ("-C", "--dir", "--prefix"):
-                where = rest[k + 1] if k + 1 < len(rest) else None
-                k += 2
-            elif o in ("--filter", "-F", "--workspace"):
-                k += 2
-            elif o.startswith(("--dir=", "--prefix=")):
-                where = o.split("=", 1)[1]
+            if rest[k] == "--":
                 k += 1
-            else:
-                k += 1
-        sub = rest[k:]
+                break
+            k += 2 if rest[k] in NODE_VALUE_OPTS else 1
+        if k < len(rest):
+            out.extend(candidates(rest[k:]))
+    if head in ("pnpm", "npm", "yarn"):
+        def skip_opts(xs):
+            k = 0
+            while k < len(xs) and xs[k].startswith("-"):
+                k += 2 if xs[k] in ("-C", "--dir", "--prefix", "--filter", "-F", "--workspace") else 1
+            return xs[k:]
+        sub = skip_opts(rest)
         if sub and sub[0] in ("exec", "dlx"):
-            inner, _ = candidates(sub[1:])
-            return inner, where
+            return candidates(sub[1:])
         if sub and sub[0] == "run":
-            sub = sub[1:]
+            sub = skip_opts(sub[1:])
         if sub:
-            out.append([w[0] if "/" not in w[0] else head] + sub)
-            inner, _ = candidates(sub)
-            out.extend(inner)
-        return out, where
+            out.append([head] + sub)
+            out.extend(candidates(sub))
+        return out
     out.append([head] + rest)
-    return out, where
+    return out
+
+
+def pm_dirs(w):
+    """pnpm|npm|yarn の -C/--dir/--prefix の行き先"""
+    out = []
+    if w and w[0] in ("pnpm", "npm", "yarn"):
+        for k, x in enumerate(w[1:], 1):
+            if x in ("-C", "--dir", "--prefix") and k + 1 < len(w):
+                out.append(w[k + 1])
+            elif x.startswith(("--dir=", "--prefix=")):
+                out.append(x.split("=", 1)[1])
+    return out
 
 
 def matches(rule, cand):
@@ -355,112 +415,146 @@ def resolve(base, target):
     return os.path.normpath(target if os.path.isabs(target) else os.path.join(base, target))
 
 
+def decided(target):
+    return target and target != "-" and not re.search(r"[$*?\[`]", target)
+
+
 class Deny(Exception):
-    pass
+    def __init__(self, payload):
+        self.payload = payload
 
 
-def check_words(w, places, depth):
-    w, skip = strip_front(w)
-    if skip or not w:
+def texts(cmd, depth=0):
+    """実行されるコマンドの文字列を並べる（本体・コマンド置換の中身・引用しないヒアドキュメントの本文の置換・bash -c の中身）"""
+    if depth > 3:
+        return []
+    _, text, subs, bodies = walk(cmd)
+    out = [text]
+    for sub in subs:
+        out.extend(texts(sub, depth + 1))
+    for body in bodies:
+        # 引用しないヒアドキュメントの本文では単一引用は文字なので、二重引用の中として読む
+        _, _, bsubs, _ = walk(body, dq=True)
+        for sub in bsubs:
+            out.extend(texts(sub, depth + 1))
+    for seg in segments(text):
+        w = strip_reserved(seg)
+        if not w:
+            continue
+        n, _ = strip_front(w)
+        rest = w[n:]
+        if rest and os.path.basename(rest[0]) in SHELLS and lock_args(rest) is None:
+            script = shell_script(rest[1:])
+            if script:
+                out.extend(texts(script, depth + 1))
+    return out
+
+
+def places_of(all_texts):
+    """到達しうる場所の和集合。相対の行き先は、それまでに集めた全ての場所に重ねる"""
+    start = {os.path.normpath(CWD)}
+    if WORKDIR:
+        start.add(resolve(CWD, WORKDIR))
+    places = set(start)
+    for text in all_texts:
+        for seg in segments(text):
+            w = strip_reserved(seg)
+            if not w:
+                continue
+            n, _ = strip_front(w)
+            w = w[n:]
+            targets = []
+            if w and w[0] in ("cd", "pushd"):
+                args = [a for a in w[1:] if not a.startswith("-")]
+                if args and decided(args[0]):
+                    targets.append(args[0])
+            targets.extend(t for t in pm_dirs(w) if decided(t))
+            for t in targets:
+                places |= {resolve(p, t) for p in list(places)}
+    return places
+
+
+def check(seg, places):
+    w = strip_reserved(seg)
+    if not w:
         return
-    wrapped = lock_args(w)
+    n, skip = strip_front(w)
+    if skip:
+        return
+    prefix, rest = w[:n], w[n:]
+    if not rest:
+        return
+    wrapped = lock_args(rest)
     if wrapped is not None:
-        inner, _ = strip_front(wrapped)
+        m, _ = strip_front(wrapped)
+        inner = wrapped[m:]
         if inner:
             h = os.path.basename(inner[0])
             if (h in SHELLS and shell_script(inner[1:]) is not None) or h in WRAPPED_DENY:
-                raise Deny("WRAP\t" + shlex.join(w))
+                raise Deny({"kind": "wrap", "segment": shlex.join(w)})
         return
-    if os.path.basename(w[0]) in SHELLS:
-        script = shell_script(w[1:])
-        if script is not None and depth < 2:
-            scan(script, places, depth + 1)
-            return
-    cands, where = candidates(w)
-    ps = {resolve(p, where) for p in places} if where else places
-    for p in ps:
+    if os.path.basename(rest[0]) in SHELLS and shell_script(rest[1:]) is not None:
+        return  # 中身は texts() が別に読む
+    cands = candidates(rest)
+    for p in sorted(places):
         for rule in rules_for(p):
             for c in cands:
                 if matches(rule, c):
-                    raise Deny("HEAVY\t" + " ".join(rule) + "\t" + shlex.join(w))
-
-
-def scan(cmd, places, depth=0):
-    _, text, subs, _ = walk(cmd)
-    for sub in subs:
-        scan(sub, places, depth)
-    stack = []  # サブシェルの入れ子ごとの (場所, pushd のスタック)
-    dirs = []
-    cur, prev_sep = [], None
-    toks = tokens(text) + [("sep", ";")]
-    for t in toks:
-        if isinstance(t, str):
-            cur.append(t)
-            continue
-        if cur:
-            head = cur[0]
-            if head in ("cd", "pushd"):
-                args = [a for a in cur[1:] if not a.startswith("-") or a == "-"]
-                target = args[0] if args else "~"
-                if head == "pushd":
-                    dirs.append(places)
-                if target == "-" or re.search(r"[$*?\[`]", target) or prev_sep == "||":
-                    pass  # 行き先が決まらないので元の場所を残す
-                else:
-                    places = {resolve(p, target) for p in places}
-            elif head == "popd":
-                if dirs:
-                    places = dirs.pop()
-            else:
-                check_words(cur, places, depth)
-            cur = []
-        if t == ("(",):
-            stack.append((places, list(dirs)))
-        elif t == (")",):
-            if stack:
-                places, dirs = stack.pop()
-        else:
-            prev_sep = t[1]
+                    raise Deny({"kind": "heavy", "rule": " ".join(rule), "prefix": shlex.join(prefix), "cmd": shlex.join(rest)})
 
 
 try:
-    scan(CMD, {os.path.normpath(START)} if START else {os.getcwd()})
-    print("pass")
+    all_texts = texts(CMD)
+    places = places_of(all_texts)
+    for text in all_texts:
+        for seg in segments(text):
+            check(seg, places)
+    print(json.dumps({"kind": "pass"}))
 except Deny as e:
-    print(e)
+    print(json.dumps(e.payload, ensure_ascii=False))
 except ValueError as e:
-    print(f"PARSE\t{e}")
+    print(json.dumps({"kind": "parse", "error": str(e)}))
 PY
 
-verdict=$(CMD="$COMMAND" CWD="$CWD" WORKDIR="$WORKDIR" CONFIG_DIR="$CONFIG_DIR" python3 -c "$CLASSIFY" 2>/dev/null) || verdict="FAIL"
-kind="${verdict%%$'\t'*}"
-if [[ "$kind" != HEAVY && "$kind" != WRAP ]]; then
+verdict=$(CMD="$COMMAND" CWD="$CWD" WORKDIR="$WORKDIR" CONFIG_DIR="$CONFIG_DIR" python3 -c "$CLASSIFY" 2>/dev/null) || verdict=""
+kind=$(printf '%s' "$verdict" | jq -r '.kind // empty' 2>/dev/null)
+if [[ "$kind" != heavy && "$kind" != wrap ]]; then
     if [[ -n "${CLAUDE_CODE_HOOK_TRACE:-}" && "$kind" != pass ]]; then
         mkdir -p ~/.claude/logs
-        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $(basename "$0") verdict=${verdict%%$'\n'*}" >>~/.claude/logs/hook-trace.log
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $(basename "$0") verdict=${verdict:-（python3 が失敗）}" >>~/.claude/logs/hook-trace.log
     fi
     exit 0
 fi
+field() { printf '%s' "$verdict" | jq -r --arg k "$1" '.[$k] // ""'; }
 
 # 今の枠（2 秒で打ち切る。macOS に timeout は無いので perl の alarm）
-status="$(perl -e 'alarm 2; exec @ARGV' bash "$LOCK_SCRIPT" --status 2>/dev/null | sed -n '2,6p' | tr '\n' ' ')"
-[[ -n "$status" ]] || status="（取得できませんでした）"
+status="$(perl -e 'alarm 2; exec @ARGV' bash "$LOCK_SCRIPT" --status 2>/dev/null | sed -n '2,6p' | sed 's/^ *//' | paste -sd ';' - | sed 's/;/; /g')"
+[[ -n "$status" ]] || status="（取得できませんでした。bash ${LOCK_SCRIPT} --status で確かめられます）"
 if [[ $IS_CODEX -eq 1 ]]; then
     wait_note="枠が空くまで待つので、待ちが長くなりうる前提で exec の timeout を長めにしてください。"
 else
     wait_note="枠が空くまで待ちます。待ちが Bash の timeout を超えるとバックグラウンドへ移るので、完了の通知を待ってください。"
 fi
+skip_note="ロックを通さずに流すのは、ユーザーに確認して許可を得たときだけです（そのときはセグメントの先頭に HEAVY_LOCK_SKIP=1）。"
 
-if [[ "$kind" == WRAP ]]; then
-    seg="${verdict#WRAP$'\t'}"
-    reason="ロックで包めるのは重いコマンドそのものだけです（シェルの -c・eval・git・curl は包みません。シェルの中では 1 つの枠で複数の重い処理が並走でき、git・curl は他の検査が中身を読めなくなるため）。重いセグメントごとに前置き bash ${LOCK_SCRIPT} を付け、他のセグメントはそのまま書いてください。対象: ${seg}"
+if [[ "$kind" == wrap ]]; then
+    reason="次の操作: 重いセグメントごとに前置き bash ${LOCK_SCRIPT} を付け、他のセグメントはそのまま書いて流し直してください。
+理由: ロックで包めるのは重いコマンドそのものだけです（シェルの -c・eval・git・curl は包みません。シェルの中では 1 つの枠で複数の重い処理が並走でき、git・curl は他の検査が中身を読めなくなるため）。
+対象: $(field segment)"
 else
-    rest="${verdict#HEAVY$'\t'}"
-    rule="${rest%%$'\t'*}"
-    seg="${rest#*$'\t'}"
-    reason="重い処理（${seg}。規則: ${rule}）をマシン全体のロックの外で流そうとしました。同時に走るとメモリ不足で PC が落ちます。重いコマンドだけをロックで包んで流し直してください: bash ${LOCK_SCRIPT} ${seg}（複合コマンドでは重いセグメントごとに前置きを付け、他のセグメントはそのまま。bash -c などでコマンド全体を包まない）。${wait_note}今の枠: ${status}。ロックを通さずに流すのはユーザーが許したときだけで、そのときはセグメントの先頭に HEAVY_LOCK_SKIP=1 を付けます。"
+    cmd="$(field cmd)"
+    prefix="$(field prefix)"
+    if [[ -n "$prefix" ]]; then
+        next="次の操作: 元のコマンドでコマンド本体より前にある部分（環境変数の代入・timeout などのラッパー）は元の書き方のまま残し、コマンド本体 ${cmd} の直前に bash ${LOCK_SCRIPT} を入れて流し直してください。"
+    else
+        next="次の操作: bash ${LOCK_SCRIPT} ${cmd}"
+    fi
+    reason="${next}
+理由: 重い処理（規則: $(field rule)）をマシン全体のロックの外で流そうとしました。同時に走るとメモリ不足で PC が落ちます。
+注意: 複合コマンドでは重いセグメントごとに前置きを付け、他のセグメントはそのまま書きます（bash -c などでコマンド全体を包まない）。${wait_note}
+今の枠: ${status}
+${skip_note}"
 fi
 
-jq -n --arg r "$reason" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}' |
-    sed 's/"permissionDecision":"deny"/"permissionDecision": "deny"/'
+jq -n --arg r "$reason" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
 exit 0

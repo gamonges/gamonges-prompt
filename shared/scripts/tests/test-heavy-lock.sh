@@ -6,9 +6,10 @@
 #   - 同じ枠を取る処理は 1 本ずつ走る。repo 側のロック（同じ slot ファイルを flock で取る）とも取り合う
 #   - 入れ子・repo 側のロックで固まらない
 #   - PR 作成後の検査（hook-pr-local-checks.sh）の LOCK の契約を満たす（子として走らせ・TERM を子のグループへ・孫まで待つ）
-#   - 待ちすぎたら止まり、何を待っていたかが分かる
+#   - 待ちすぎたら止まり、何を待っていたかが分かる。置き場所の誤りは待たずに止まる
 #
-# 子は sleep などの偽の処理だけを使う（重い処理は流さない）。
+# 子は sleep などの偽の処理だけを使う（重い処理は流さない）。持ち主は目印ファイルが消えるまで枠を持つ形にし、
+# テストが目印を消して解放する（時間で解放すると、負荷で順序が入れ替わって不安定になる）。
 # 起動: bash shared/scripts/tests/test-heavy-lock.sh
 
 # set -e は使わない。1 件目の失敗で残りが走らなくなると、Red で全件の失敗を確かめられない
@@ -41,20 +42,34 @@ WORK="$(cd "$(mktemp -d)" && pwd -P)"
 MARK="heavy-lock-test-marker-$$"
 cleanup() {
     pkill -f "$MARK" 2>/dev/null || true
+    chmod -R u+rwx "$WORK" 2>/dev/null
     rm -rf "$WORK"
 }
 trap cleanup EXIT
 
 export HEAVY_LOCK_CONFIG_DIR="$WORK/conf"
 export HEAVY_LOCK_DIR="$WORK/locks"
-unset HEAVY_LOCK_HELD HEAVY_LOCK_TIMEOUT
+unset HEAVY_LOCK_HELD HEAVY_LOCK_TIMEOUT HEAVY_LOCK_TEST_SPAWN_DELAY
 mkdir -p "$HEAVY_LOCK_CONFIG_DIR"
 
-# wait_for <秒> <ファイル>: ファイルができるまで待つ（0.1 秒刻み）。できなければ 1
+# wait_for <秒> <ファイル> <何を待つか>: ファイルができるまで待つ（0.1 秒刻み）。できなければ fail にして 1
 wait_for() {
     local n=$(($1 * 10))
     while [ ! -e "$2" ] && [ "$n" -gt 0 ]; do sleep 0.1; n=$((n - 1)); done
-    [ -e "$2" ]
+    [ -e "$2" ] && return 0
+    fail "待ちの前提: ${3}（$2 ができなかった）"
+    return 1
+}
+# wait_glob <秒> <glob> <何を待つか>: glob に一致するファイルができるまで待つ
+wait_glob() {
+    local n=$(($1 * 10)) f
+    while [ "$n" -gt 0 ]; do
+        for f in $2; do [ -e "$f" ] && return 0; done
+        sleep 0.1
+        n=$((n - 1))
+    done
+    fail "待ちの前提: ${3}（$2 ができなかった）"
+    return 1
 }
 # wait_gone <秒> <pid>: プロセスが消えるまで待つ
 wait_gone() {
@@ -62,14 +77,23 @@ wait_gone() {
     while kill -0 "$2" 2>/dev/null && [ "$n" -gt 0 ]; do sleep 0.1; n=$((n - 1)); done
     ! kill -0 "$2" 2>/dev/null
 }
-# try_slot: repo 側のロック（backend の heavy-task-lock.sh）と同じ取り方で slot-0 を一瞬だけ試す。取れたら 0
+# try_slot: repo 側のロック（同じ slot ファイルを flock で取る）と同じ取り方で slot-0 を一瞬だけ試す。取れたら 0
 try_slot() {
     mkdir -p "$HEAVY_LOCK_DIR"
     bash -c 'exec 9>>"$1/slot-0.lock"; lockf -s -t 0 9' _ "$HEAVY_LOCK_DIR" 2>/dev/null
 }
+# hold <名前>: heavy-lock で枠を持つ持ち主を起動する。$T/<名前>.held ができてから戻り、$T/<名前>.release を消すまで持つ
+hold() {
+    touch "$T/$1.release"
+    bash "$HL" sh -c 'touch "$1.held"; while [ -e "$1.release" ]; do sleep 0.1; done # holder-'"$1-$MARK" _ "$T/$1" >/dev/null 2>&1 &
+    HOLDER=$!
+    wait_for 10 "$T/$1.held" "持ち主 $1 の起動"
+}
+release() { rm -f "$T/$1.release"; }
 reset() {
     pkill -f "$MARK" 2>/dev/null || true
     sleep 0.2
+    chmod -R u+rwx "$WORK" 2>/dev/null
     rm -rf "$HEAVY_LOCK_DIR" "$WORK/t"
     rm -f "$HEAVY_LOCK_CONFIG_DIR/lock.conf"
     mkdir -p "$WORK/t"
@@ -79,41 +103,45 @@ T="$WORK/t"
 
 # --- HLK-1: 2 本は 1 本ずつ走る ---
 reset
-bash "$HL" sh -c 'touch "$1/a.start"; sleep 2; touch "$1/a.end" # '"$MARK" _ "$T" >/dev/null 2>&1 &
-a=$!
-wait_for 5 "$T/a.start"
-bash "$HL" sh -c 'if [ -e "$1/a.end" ]; then touch "$1/b.after"; else touch "$1/b.overlap"; fi' _ "$T" >/dev/null 2>&1
-wait "$a"
+hold a
+bash "$HL" sh -c 'if [ -e "$1/a.release" ]; then touch "$1/b.overlap"; else touch "$1/b.after"; fi' _ "$T" >/dev/null 2>&1 &
+b=$!
+wait_glob 10 "$HEAVY_LOCK_DIR/wait-*.info" "2 本目の待ち"
+release a
+wait "$HOLDER" "$b"
 assert_eq "HLK-1 2 本目は 1 本目の終了後に始まる" "after" "$([ -e "$T/b.after" ] && echo after || echo overlap)"
 
 # --- HLK-2: repo 側のロック（同じ slot ファイル・同じ flock）と取り合う ---
 reset
 mkdir -p "$HEAVY_LOCK_DIR"
-bash -c 'exec 9>>"$1/slot-0.lock"; lockf -s -t 0 9 || exit 9; touch "$2/held"; sleep 2; touch "$2/released" # '"$MARK" _ "$HEAVY_LOCK_DIR" "$T" &
-holder=$!
-wait_for 5 "$T/held"
-bash "$HL" sh -c 'if [ -e "$1/released" ]; then touch "$1/after"; else touch "$1/overlap"; fi' _ "$T" >/dev/null 2>&1
-wait "$holder"
+touch "$T/r.release"
+bash -c 'exec 9>>"$1/slot-0.lock"; lockf -s -t 0 9 || exit 9; touch "$2/r.held"; while [ -e "$2/r.release" ]; do sleep 0.1; done # '"$MARK" _ "$HEAVY_LOCK_DIR" "$T" &
+repo=$!
+wait_for 10 "$T/r.held" "repo 側の持ち主の起動"
+bash "$HL" sh -c 'if [ -e "$1/r.release" ]; then touch "$1/overlap"; else touch "$1/after"; fi' _ "$T" >/dev/null 2>&1 &
+c=$!
+wait_glob 10 "$HEAVY_LOCK_DIR/wait-*.info" "heavy-lock の待ち"
+rm -f "$T/r.release"
+wait "$repo" "$c"
 assert_eq "HLK-2a repo 側のロックが持つ間は待つ" "after" "$([ -e "$T/after" ] && echo after || echo overlap)"
-bash "$HL" sh -c 'touch "$1/held2"; sleep 2 # '"$MARK" _ "$T" >/dev/null 2>&1 &
-h2=$!
-wait_for 5 "$T/held2"
+hold h2
 if try_slot; then r=taken; else r=blocked; fi
 assert_eq "HLK-2b heavy-lock が持つ間は repo 側のロックが取れない" "blocked" "$r"
-wait "$h2"
+release h2
+wait "$HOLDER"
 if try_slot; then r=taken; else r=blocked; fi
 assert_eq "HLK-2c 終わったら枠が空く" "taken" "$r"
 
-# --- HLK-3: 時間切れは exit 75 で、持ち主が分かる ---
+# --- HLK-3: 時間切れは exit 75 で、持ち主と次の操作が分かる ---
 reset
-bash "$HL" sh -c 'touch "$1/h"; sleep 4 # holder-'"$MARK" _ "$T" >/dev/null 2>&1 &
-h3=$!
-wait_for 5 "$T/h"
+hold h3
 err="$(HEAVY_LOCK_TIMEOUT=2 bash "$HL" true 2>&1 >/dev/null)"
 rc=$?
 assert_eq "HLK-3a 時間切れは exit 75" "75" "$rc"
-assert_contains "HLK-3b 待っていた持ち主の cmd が出る" "$err" "holder-$MARK"
-wait "$h3"
+assert_contains "HLK-3b 待っていた持ち主の cmd が出る" "$err" "holder-h3-$MARK"
+assert_contains "HLK-3c 次の操作が出る" "$err" "ユーザーに状況を報告"
+release h3
+wait "$HOLDER"
 
 # --- HLK-4: 入れ子は待たない。印を外すと待つ ---
 reset
@@ -148,10 +176,11 @@ lockstr="bash $HL"
     echo $! >"$T/lock.pid"
     wait $!
 ) &
-wait_for 5 "$T/ran"
-assert_eq "HLK-6a 絶対パスの LOCK で内側が起動する" "yes" "$([ -e "$T/ran" ] && echo yes || echo no)"
+if wait_for 10 "$T/ran" "絶対パスの LOCK での内側の起動"; then
+    pass "HLK-6a 絶対パスの LOCK で内側が起動する"
+fi
 lp="$(cat "$T/lock.pid")"
-assert_eq "HLK-6b 内側はロックと別のプロセスグループ" "differ" "$([ "$(cat "$T/inner.pgid")" != "$lp" ] && echo differ || echo same)"
+assert_eq "HLK-6b 内側はロックと別のプロセスグループ" "differ" "$([ "$(cat "$T/inner.pgid" 2>/dev/null)" != "$lp" ] && echo differ || echo same)"
 kill -TERM -- "-$lp" 2>/dev/null
 wait_gone 5 "$lp"
 assert_eq "HLK-6c ロックのグループへの TERM が内側へ転送される" "yes" "$([ -e "$T/termed" ] && echo yes || echo no)"
@@ -179,16 +208,15 @@ assert_eq "HLK-8 子の終了コードがそのまま返る" "0 3" "$r0 $r3"
 
 # --- HLK-9: --status ---
 reset
-bash "$HL" sh -c 'touch "$1/h"; sleep 4 # holder-'"$MARK" _ "$T" >/dev/null 2>&1 &
-h9=$!
-wait_for 5 "$T/h"
-HEAVY_LOCK_TIMEOUT=10 bash "$HL" sh -c 'true # waiter-'"$MARK" >/dev/null 2>&1 &
+hold h9
+HEAVY_LOCK_TIMEOUT=30 bash "$HL" sh -c 'true # waiter-'"$MARK" >/dev/null 2>&1 &
 w9=$!
-sleep 1
+wait_glob 10 "$HEAVY_LOCK_DIR/wait-*.info" "待ち手の待ち"
 st="$(bash "$HL" --status 2>&1)"
-assert_contains "HLK-9a 持ち主の cmd が出る" "$st" "holder-$MARK"
+assert_contains "HLK-9a 持ち主の cmd が出る" "$st" "holder-h9-$MARK"
 assert_contains "HLK-9b 待っている者の cmd が出る" "$st" "waiter-$MARK"
-wait "$h9" "$w9"
+release h9
+wait "$HOLDER" "$w9"
 echo "12:00:00 pid=1 cwd=/x cmd=stale-$MARK" >"$HEAVY_LOCK_DIR/slot-0.owner"
 st="$(bash "$HL" --status 2>&1)"
 assert_contains "HLK-9c 枠が空いていれば「空き」" "$st" "空き"
@@ -202,6 +230,122 @@ bash "$HL" true >/dev/null 2>&1
 pwned=none
 for f in "$T"/pwned*; do [ -e "$f" ] && pwned="$f"; done
 assert_eq "HLK-10 設定の値は実行されない" "none" "$pwned"
+
+# --- HLK-11: 子の起動直後・trap の差し替えの前に親だけへ TERM が届いても、子へ転送する ---
+reset
+cat >"$T/child.sh" <<'EOF'
+d="$1"
+trap 'touch "$d/child.termed"; while [ -e "$d/child.release" ]; do sleep 0.1; done; exit 143' TERM
+touch "$d/child.started"
+while :; do sleep 0.1; done
+EOF
+touch "$T/child.release"
+HEAVY_LOCK_TEST_SPAWN_DELAY="$T/spawned" bash "$HL" /bin/bash "$T/child.sh" "$T" "$MARK" >/dev/null 2>&1 &
+lk=$!
+if wait_for 10 "$T/spawned" "ロックが子を起動して trap の差し替えの前で止まる"; then
+    kill -TERM "$lk"
+    wait_for 10 "$T/child.termed" "子への TERM の転送" && pass "HLK-11a 差し替えの前の TERM が子のグループへ転送される"
+    if try_slot; then r=taken; else r=blocked; fi
+    assert_eq "HLK-11b TERM を受けた子が終わるまで枠を持つ" "blocked" "$r"
+fi
+rm -f "$T/child.release"
+wait_gone 10 "$lk"
+if try_slot; then r=taken; else r=blocked; fi
+assert_eq "HLK-11c 子が終わったら枠が空く" "taken" "$r"
+
+# --- HLK-12: 入れ子・lockf も flock も無い経路でも、先頭の代入を渡せる ---
+reset
+out="$(HEAVY_LOCK_HELD=1 bash "$HL" FOO=nested sh -c 'echo "$FOO"' 2>/dev/null)"
+assert_eq "HLK-12a 入れ子で先頭の代入が子に入る" "nested" "$out"
+mkdir -p "$T/nolockbin"
+for c in sh env mkdir date cat sed sleep rm printf; do p="$(command -v "$c")" && ln -sf "$p" "$T/nolockbin/$c"; done
+out="$(PATH="$T/nolockbin" /bin/bash "$HL" FOO=nolock sh -c 'echo "$FOO"' 2>/dev/null)"
+assert_eq "HLK-12b lockf も flock も無い経路で先頭の代入が子に入る" "nolock" "$out"
+
+# --- HLK-13: 置き場所の誤りは待たずに exit 78 で止まる ---
+reset
+mkdir -p "$T/ro"
+chmod 500 "$T/ro"
+for mode in run status; do
+    if [ "$mode" = run ]; then
+        err="$(HEAVY_LOCK_DIR="$T/ro/locks" HEAVY_LOCK_TIMEOUT=5 bash "$HL" true 2>&1)"
+    else
+        err="$(HEAVY_LOCK_DIR="$T/ro/locks" bash "$HL" --status 2>&1)"
+    fi
+    rc=$?
+    assert_eq "HLK-13a 作れない置き場所は exit 78（${mode}）" "78" "$rc"
+    assert_contains "HLK-13b 作れない置き場所を名指しする（${mode}）" "$err" "$T/ro/locks"
+done
+mkdir -p "$T/rw"
+touch "$T/rw/slot-0.lock"
+chmod 000 "$T/rw/slot-0.lock"
+for mode in run status; do
+    if [ "$mode" = run ]; then
+        err="$(HEAVY_LOCK_DIR="$T/rw" HEAVY_LOCK_TIMEOUT=5 bash "$HL" true 2>&1)"
+    else
+        err="$(HEAVY_LOCK_DIR="$T/rw" bash "$HL" --status 2>&1)"
+    fi
+    rc=$?
+    assert_eq "HLK-13c 開けない slot ファイルは exit 78（${mode}）" "78" "$rc"
+    assert_contains "HLK-13d 開けない slot ファイルを名指しする（${mode}）" "$err" "$T/rw/slot-0.lock"
+done
+chmod 600 "$T/rw/slot-0.lock"
+
+# --- HLK-14: lock.conf の読み方（コメント・\r・= の無い行）。相対の置き場所に化けても repo を汚さないよう一時ディレクトリで走らせる ---
+reset
+printf 'LOCK_DIR=%s   # repo 側のロックと同じ置き場所\n' "$T/c1" >"$HEAVY_LOCK_CONFIG_DIR/lock.conf"
+st="$(cd "$T" && env -u HEAVY_LOCK_DIR bash "$HL" --status 2>&1 | head -1)"
+assert_contains "HLK-14a 行末のコメントを落とす" "$st" "置き場所: $T/c1（"
+printf 'LOCK_DIR=%s\r\n' "$T/c2" >"$HEAVY_LOCK_CONFIG_DIR/lock.conf"
+st="$(cd "$T" && env -u HEAVY_LOCK_DIR bash "$HL" --status 2>&1 | head -1)"
+assert_contains "HLK-14b 行末の \\r を落とす" "$st" "置き場所: $T/c2（"
+printf 'LOCK_DIR\nSLOTS\n' >"$HEAVY_LOCK_CONFIG_DIR/lock.conf"
+st="$(cd "$T" && env -u HEAVY_LOCK_DIR HOME="$T/home" bash "$HL" --status 2>&1 | head -1)"
+assert_contains "HLK-14c = の無い行は無視して既定の置き場所" "$st" "置き場所: $T/home/.cache/gamonges-prompt/heavy-locks（"
+
+# --- HLK-15: 待っている間の TERM はすぐ終わり、待ちの記録を残さない ---
+reset
+hold h15
+HEAVY_LOCK_TIMEOUT=30 bash "$HL" true >/dev/null 2>&1 &
+w15=$!
+wait_glob 10 "$HEAVY_LOCK_DIR/wait-*.info" "待ち手の待ち"
+kill -TERM "$w15"
+if wait_gone 1 "$w15"; then r=gone; else r=alive; fi
+assert_eq "HLK-15a 待ち中の TERM は 1 秒以内に終わる" "gone" "$r"
+left=none
+for f in "$HEAVY_LOCK_DIR"/wait-*.info; do [ -e "$f" ] && left="$f"; done
+assert_eq "HLK-15b 待ちの記録が残らない" "none" "$left"
+release h15
+wait "$HOLDER"
+
+# --- HLK-16: repo 側のロックが持つ間、古い owner を持ち主として出さない ---
+reset
+mkdir -p "$HEAVY_LOCK_DIR"
+echo "12:00:00 pid=999999 lock=999999 cwd=/x cmd=stale16-$MARK" >"$HEAVY_LOCK_DIR/slot-0.owner"
+touch "$T/r16.release"
+bash -c 'exec 9>>"$1/slot-0.lock"; lockf -s -t 0 9 || exit 9; touch "$2/r16.held"; while [ -e "$2/r16.release" ]; do sleep 0.1; done # '"$MARK" _ "$HEAVY_LOCK_DIR" "$T" &
+r16=$!
+wait_for 10 "$T/r16.held" "repo 側の持ち主の起動"
+st="$(bash "$HL" --status 2>&1)"
+assert_contains "HLK-16a --status は heavy-lock 以外が持っていると出す" "$st" "heavy-lock 以外"
+assert_not_contains "HLK-16b --status は古い owner を出さない" "$st" "stale16-$MARK"
+err="$(HEAVY_LOCK_TIMEOUT=2 bash "$HL" true 2>&1 >/dev/null)"
+assert_contains "HLK-16c 待ち・時間切れの表示も heavy-lock 以外と出す" "$err" "heavy-lock 以外"
+assert_not_contains "HLK-16d 待ち・時間切れの表示に古い owner を出さない" "$err" "stale16-$MARK"
+rm -f "$T/r16.release"
+wait "$r16"
+
+# --- HLK-17: 子が終わり孫だけが残る間も、heavy-lock の持ち主として出す ---
+reset
+touch "$T/g17.release"
+bash "$HL" sh -c '(while [ -e "$1/g17.release" ]; do sleep 0.1; done) >/dev/null 2>&1 & touch "$1/g17.started"; exit 0 # gc17-'"$MARK" _ "$T" >/dev/null 2>&1 &
+g17=$!
+wait_for 10 "$T/g17.started" "孫を残す子の起動"
+sleep 0.5
+st="$(bash "$HL" --status 2>&1)"
+assert_contains "HLK-17 孫だけが残る間も owner の cmd を出す" "$st" "gc17-$MARK"
+rm -f "$T/g17.release"
+wait "$g17"
 
 echo
 echo "${pass_count} passed / ${fail_count} failed"

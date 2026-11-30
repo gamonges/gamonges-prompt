@@ -6,7 +6,7 @@
 #   bash ~/.claude/scripts/heavy-lock.sh --status              # 枠ごとの持ち主（空き / 持ち主）と待っている者
 #
 # 設定: ${HEAVY_LOCK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-prompt/heavy-lock}/lock.conf
-#   KEY=VALUE。source しない（既知のキーだけを文字列として読む）。キー:
+#   KEY=VALUE。source しない（既知のキーだけを文字列として読む。空白の後の # 以降はコメント）。キー:
 #     LOCK_DIR   ロックの置き場所（既定 ~/.cache/gamonges-prompt/heavy-locks）。repo 側のロックと枠を共有するときは、
 #                その置き場所を書く。枠は <LOCK_DIR>/slot-<i>.lock を flock（macOS は lockf）で取るので、
 #                同じ取り方の repo 側のロックとは同じ枠を取り合う
@@ -16,11 +16,14 @@
 #                （同じ枠を共有しているので、取り直すと枠 1 では自分で詰まる）ために使う
 #   環境変数 HEAVY_LOCK_DIR・HEAVY_LOCK_TIMEOUT は設定ファイルより優先する
 #
+# 終了コード: 子のもの / 75 = 待ちの時間切れ / 78 = 置き場所を作れない・slot ファイルを開けない / 64 = コマンドが無い
+#
 # 入れ子: 子には HEAVY_LOCK_HELD=1 を渡す。これがあれば枠を取らずに実行する（祖先が枠を持っている）。
 #   印が祖先の枠なしに漏れる経路は、ロックの中から Claude などのセッションを起動したときだけ
 #
 # hook-pr-local-checks.sh の LOCK からも呼ばれる。その契約（子として走らせ、終わるまで枠を持ち、TERM を子へ転送する）を守る。
 # lockf も flock も無ければ制限せずに実行する。
+# 既知の制限: このスクリプトだけが KILL されると枠が外れ、別グループの子が残る。owner の PID の再利用は見分けない
 
 set -u
 
@@ -28,15 +31,25 @@ CONFIG_DIR="${HEAVY_LOCK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-
 CONFIG_FILE="$CONFIG_DIR/lock.conf"
 
 is_uint() { case "$1" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
-trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
 
 c_lock_dir="" c_slots="" c_timeout=""
 child_env=()
 if [ -f "$CONFIG_FILE" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in '' | '#'*) continue ;; esac
+        line="${line%$'\r'}"
+        case "$line" in *=*) ;; *) continue ;; esac
         key="$(trim "${line%%=*}")"
-        value="$(trim "${line#*=}")"
+        case "$key" in '' | '#'*) continue ;; esac
+        value="${line#*=}"
+        # 空白の後の # 以降はコメント（値の中の # そのものは残す）
+        case "$value" in *[[:space:]]'#'*) value="${value%%[[:space:]]#*}" ;; esac
+        value="$(trim "$value")"
         case "$key" in
             LOCK_DIR) c_lock_dir="$value" ;;
             SLOTS) c_slots="$value" ;;
@@ -69,19 +82,53 @@ else
 fi
 have_lock_cmd() { command -v lockf >/dev/null 2>&1 || command -v flock >/dev/null 2>&1; }
 
+config_error() {
+    echo "[heavy-lock] $1（lock.conf の LOCK_DIR か HEAVY_LOCK_DIR を確かめてください: ${CONFIG_FILE}）" >&2
+    exit 78
+}
+ensure_lock_dir() {
+    mkdir -p "$lock_dir" 2>/dev/null || config_error "ロックの置き場所を作れません: ${lock_dir}"
+}
+# open_slot <i>: fd 9 に slot ファイルを開く。開けなければ設定の誤りとして止める（待ち続けると原因が時間切れに化ける）
+open_slot() {
+    { exec 9>>"$lock_dir/slot-$1.lock"; } 2>/dev/null || config_error "slot ファイルを開けません: ${lock_dir}/slot-$1.lock"
+}
+pid_alive() { is_uint "$1" && kill -0 "$1" 2>/dev/null; }
+
+# slot_holder <i>: 持たれている枠の持ち主の 1 行。owner の生存は heavy-lock 自身の PID（lock=）で見る
+# （子が終わっても孫が残る間は枠を持つ）。lock= の無い行（repo 側のロックが書いた形）は pid= で見る
+slot_holder() {
+    local line lp cp
+    line="$(cat "$lock_dir/slot-$1.owner" 2>/dev/null)"
+    lp="$(printf '%s' "$line" | sed -n 's/.* lock=\([0-9]*\).*/\1/p')"
+    cp="$(printf '%s' "$line" | sed -n 's/.* pid=\([0-9]*\).*/\1/p')"
+    if { [ -n "$lp" ] && pid_alive "$lp"; } || { [ -z "$lp" ] && [ -n "$cp" ] && pid_alive "$cp"; }; then
+        printf '%s\n' "$line"
+    else
+        echo "heavy-lock 以外（repo 側のロックなど）が持っています"
+    fi
+}
+# show_holders: 持たれている枠の持ち主を並べる（待ち・時間切れで使う）
+show_holders() {
+    local i=0
+    while [ "$i" -lt "$slots" ]; do
+        echo "  枠 $i: $(slot_holder "$i")"
+        i=$((i + 1))
+    done
+}
+
 # --status: 空きの判定は flock で行う（owner ファイルは持ち主が止められても残るので、表示にだけ使う）
 show_status() {
-    local i owner f pid
-    mkdir -p "$lock_dir" 2>/dev/null
+    local i f pid
+    ensure_lock_dir
     echo "[heavy-lock] 置き場所: ${lock_dir}（同時 ${slots} 本まで）"
     i=0
     while [ "$i" -lt "$slots" ]; do
-        exec 9>>"$lock_dir/slot-$i.lock"
+        open_slot "$i"
         if try_lock 2>/dev/null; then
             echo "  枠 $i: 空き"
         else
-            owner="$(cat "$lock_dir/slot-$i.owner" 2>/dev/null)"
-            echo "  枠 $i: 実行中 ${owner:-（持ち主の記録なし）}"
+            echo "  枠 $i: 実行中 $(slot_holder "$i")"
         fi
         exec 9>&-
         i=$((i + 1))
@@ -90,8 +137,10 @@ show_status() {
         [ -f "$f" ] || continue
         pid="${f##*/wait-}"
         pid="${pid%.info}"
-        if is_uint "$pid" && kill -0 "$pid" 2>/dev/null; then
+        if pid_alive "$pid"; then
             echo "  待ち: $(cat "$f" 2>/dev/null)"
+        else
+            rm -f "$f"
         fi
     done
 }
@@ -107,16 +156,17 @@ if [ "$#" -eq 0 ]; then
     exit 64
 fi
 
+# 枠を取らない経路も、枠を取る経路と同じく env 経由で起動する（先頭の NAME=value を子に渡せるように）
 if [ "${HEAVY_LOCK_HELD:-}" = "1" ]; then
-    exec "$@"
+    exec env "$@"
 fi
 
 if ! have_lock_cmd; then
     echo "[heavy-lock] lockf / flock が無いため同時実行を制限せずに実行します" >&2
-    exec "$@"
+    exec env "$@"
 fi
 
-mkdir -p "$lock_dir"
+ensure_lock_dir
 wait_file="$lock_dir/wait-$$.info"
 
 # 枠を持ったまま子を走らせる。
@@ -125,19 +175,29 @@ wait_file="$lock_dir/wait-$$.info"
 # - 子は別のプロセスグループに置き、止めるときはグループごと止める（型検査・lint は node → node → ネイティブと孫を作る）。
 #   別グループでも子が枠の外に残らないのは、Claude Code の TaskStop が別グループの子にも TERM を送り、
 #   hook-pr-local-checks.sh の時間切れも内側のグループを先に止めるため
+# - 子の起動から転送の trap の差し替えまでに届いたシグナルは保留し、差し替えた直後に子のグループへ送る
+#   （親だけが終わると、別グループの子が枠の外に残る）
 # - 子が先に終わっても孫が残っていれば、枠を持ったまま全員の終了を待つ
 run_holding_lock() {
-    local slot=$1 child status
+    local slot=$1 child status pending=""
     shift
+    trap 'pending=TERM' TERM HUP
+    trap 'pending=INT' INT
     exec 3<&0
     set -m
     env HEAVY_LOCK_HELD=1 ${child_env[@]+"${child_env[@]}"} "$@" <&3 3<&- 9>&- &
     child=$!
     set +m
-    printf '%s pid=%s cwd=%s cmd=%s\n' "$(date '+%H:%M:%S')" "$child" "$PWD" "$*" >"$lock_dir/slot-$slot.owner"
+    printf '%s pid=%s lock=%s cwd=%s cmd=%s\n' "$(date '+%H:%M:%S')" "$child" "$$" "$PWD" "$*" >"$lock_dir/slot-$slot.owner"
+    if [ -n "${HEAVY_LOCK_TEST_SPAWN_DELAY:-}" ]; then
+        # テスト専用: 差し替えの前の隙間を広げ、そこに居ることを目印で知らせる
+        touch "$HEAVY_LOCK_TEST_SPAWN_DELAY"
+        sleep 1
+    fi
     trap 'kill -TERM -- "-$child" 2>/dev/null' TERM HUP
     # グループが分かれたので、端末の Ctrl+C（SIGINT）は子に届かない。こちらから転送する
     trap 'kill -INT -- "-$child" 2>/dev/null' INT
+    [ -n "$pending" ] && kill "-$pending" -- "-$child" 2>/dev/null
     status=0
     wait "$child" || status=$?
     # trap で wait が早く戻った場合に備え、子が終わるまで待ち直す
@@ -151,14 +211,18 @@ run_holding_lock() {
     exit "$status"
 }
 
-trap 'rm -f "$wait_file"; exit 143' TERM HUP
-trap 'rm -f "$wait_file"; exit 130' INT
+on_wait_signal() {
+    rm -f "$wait_file"
+    exit "$1"
+}
+trap 'on_wait_signal 143' TERM HUP
+trap 'on_wait_signal 130' INT
 started=$SECONDS
 next_notice=0
 while :; do
     i=0
     while [ "$i" -lt "$slots" ]; do
-        exec 9>>"$lock_dir/slot-$i.lock"
+        open_slot "$i"
         if try_lock; then
             rm -f "$wait_file"
             if [ "$next_notice" -gt 0 ]; then
@@ -173,23 +237,22 @@ while :; do
     waited=$((SECONDS - started))
     if [ "$timeout" -gt 0 ] && [ "$waited" -ge "$timeout" ]; then
         rm -f "$wait_file"
-        echo "[heavy-lock] ${timeout} 秒待っても枠が空かないので中止します。実行中:" >&2
-        i=0
-        while [ "$i" -lt "$slots" ]; do
-            sed 's/^/  /' "$lock_dir/slot-$i.owner" >&2 2>/dev/null
-            i=$((i + 1))
-        done
+        {
+            echo "[heavy-lock] ${timeout} 秒待っても枠が空かないので中止します。実行中:"
+            show_holders
+            echo "[heavy-lock] 次の操作: 持ち主の処理が終わるのを待って再実行するか、ユーザーに状況を報告してください（ロックを通さずに流さない）"
+        } >&2
         exit 75
     fi
     if [ "$waited" -ge "$next_notice" ]; then
         [ -f "$wait_file" ] || printf '%s pid=%s cwd=%s cmd=%s\n' "$(date '+%H:%M:%S')" "$$" "$PWD" "$*" >"$wait_file"
-        echo "[heavy-lock] 重い処理の枠が空くのを待っています（${waited} 秒経過・上限 ${timeout} 秒・同時 ${slots} 本まで）。実行中:" >&2
-        i=0
-        while [ "$i" -lt "$slots" ]; do
-            sed 's/^/  /' "$lock_dir/slot-$i.owner" >&2 2>/dev/null
-            i=$((i + 1))
-        done
+        {
+            echo "[heavy-lock] 重い処理の枠が空くのを待っています（${waited} 秒経過・上限 ${timeout} 秒・同時 ${slots} 本まで）。実行中:"
+            show_holders
+        } >&2
         next_notice=$((waited + 30))
     fi
-    sleep 2
+    # 前景の sleep の間は trap が遅れるので、バックグラウンドにして wait で待つ（TERM ですぐ戻る）
+    sleep 2 &
+    wait $!
 done
