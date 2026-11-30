@@ -101,6 +101,7 @@ bash shared/scripts/tests/test-setup-codex.sh    # setup.sh・verify・agents �
 bash shared/scripts/tests/test-series-sync.sh    # series-sync の同期スクリプトの挙動（偽の gh。python3 と /usr/bin/python3）。series_sync.py を編集したら
 bash shared/scripts/tests/test-codex-run.sh      # codex-run.sh の挙動（偽の companion）。codex-run.sh を編集したら
 bash shared/scripts/tests/test-evidence-report.sh  # 工程の証拠の報告ファイルの CLI（偽の repo・worktree・bare の origin。python3 と /usr/bin/python3）と skill の配線。evidence-report.py か、呼ぶ skill の手順を編集したら
+bash shared/scripts/tests/test-worker-spec.sh    # Kaka の worker 指示書の CLI（worker-spec.py。偽の repo・linked worktree・bare の origin・偽の orca と gh。python3 と /usr/bin/python3）と手順書の配線。worker-spec.py か、worker-launch.md・worker-request.md を編集したら
 bash shared/scripts/tests/test-knowledge.sh      # knowledge.py の規則・目録・snapshot と、skill の雛形の frontmatter（python3 と /usr/bin/python3）。knowledge.py か tmp/ に md を書く skill の雛形を編集したら
 bash shared/scripts/tests/test-series-inbox.sh   # series-run の横断の受信箱の挙動（SERIES_RUN_STATE_DIR。python3 と /usr/bin/python3）。series_inbox.py を編集したら
 bash shared/scripts/tests/test-review-to-atlas-notes.sh  # review-to-atlas-notes.py の挙動（偽の gh・偽の atlas-notes。python3 と /usr/bin/python3）。スクリプトを編集したら
@@ -232,7 +233,7 @@ AI が付けた記号（案 B・P-2・X-7 など）の意味を忘れ、長い�
 
 draft の PR では CI が skip されるので、段に固有の型エラー・DI のエラーが Ready の後に初めて見つかる。`hook-pr-local-checks.sh`（PostToolUse・matcher `Bash`・`asyncRewake: true`・`timeout: 1800`）が、PR を作った直後にその worktree で型検査と起動スモークを 1 組流し、結果を PR を作ったセッションに返す。
 
-- **動くとき**: コマンドの最初のセグメントが `gh pr create` / `gh stack submit`（先頭の `VAR=value` は許す）で、stdout の `https://github.com/<owner>/<repo>/pull/<n>` が cwd の origin と一致し、設定ファイルがあるときだけ。`cd x && gh pr create` は拾わない。PR の番号と head は checkout 中のブランチの `gh pr view` から引き直す（スタックは checkout 中のレイヤーの PR だけを検査する）
+- **動くとき**: heredoc の本文を除いたコマンドのどれかのセグメント（`$(...)` の中を含む）が `gh pr create` / `gh stack submit`（先頭の `VAR=value` は外す）で、stdout の `https://github.com/<owner>/<repo>/pull/<n>` が gh を打った場所の worktree の origin と一致し、設定ファイルがあるときだけ。場所は cwd から前の `cd` を順に追って求め、cd 先の worktree で判定・検査する。候補が複数あれば順に照合し、origin の合う最初のものを採る。python3 が無ければ最初の行の最初のセグメントだけを見る。PR の番号と head は checkout 中のブランチの `gh pr view` から引き直す（スタックは checkout 中のレイヤーの PR だけを検査する）
 - **設定ファイル**: `~/.config/gamonges-prompt/pr-local-checks/<owner>__<repo>.conf`（owner・repo は小文字。repo の外に置き、コミットしない）。`KEY=VALUE` で、source しない。無ければ何もしない
 
   ```
@@ -265,7 +266,8 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 - **動いたかの確かめ方**: 成功は無音なので、`tail -n 2 ~/.claude/logs/pr-local-checks.jsonl` で直近の回を見る（設定のファイル名の大文字小文字・origin の不一致で発火していないときは、行が増えない）
 - **止める**: `mkdir -p ~/.local/state/pr-local-checks && touch ~/.local/state/pr-local-checks/disabled`
 - **ベースでは流さない**。型エラーには、PR の差分のファイルかどうかの印だけを付ける（差分の外のエラーはベースから来ていることがある）
-- **拾わない形**: 最初のセグメントが `gh` でないもの（`cd x && gh pr create`・`git push && gh pr create` など）。実行されなかった `gh pr create` の後に別のコマンドが PR の URL を出して誤って発火するのを防ぐため、最初のセグメントだけを見る
+- **拾わない形**: `bash -c`・`eval` の中、読めない `cd`（変数・置換・`-`・`~user`・サブシェル・パイプ・バックグラウンドの中の cd、`pushd`・`popd` など）の後、heredoc の本文とコメントの中、`cd` のあるコマンドの `$(...)` の中、`env`・`nohup` などのラッパーの後（`{`・`if`・`then`・`do`・`!`・`time`・`command` などの先頭語は外して読む）。create-pr・stack-pr-submit は `gh pr create` / `gh stack submit` を単独の Bash 呼び出しで流す
+- **既知の誤発火**: 実行されたかは判定しないので、実行されなかった `gh pr create` の後に同じ repo の PR の URL が出ると発火する（`false && gh pr create; gh pr view` など）。URL・origin・設定の 3 判定に任せている
 - **ロックの前提**: ロックは検査対象のブランチの版で走る。ロックが環境変数（CI など）でロックをやめる作りなら、その変数を持ったセッションでは同時に 1 組の保証が外れる
 - **設定の値の注意**: 値の中の ` #` 以降はコメントとして落ちる（コマンドに ` #` を含めない）
 - **既知の制限**: `-p`（print）のセッションでは hook が終わるまでツールの結果が返らない（実測。対話のセッションと `--input-format stream-json` の Orca の worker はすぐ返る）。Codex は async の hook を同期で走らせるので、入力に `turn_id` があれば何もしない。Orca のプロファイルの settings.json（通常のファイル）への反映は install の後

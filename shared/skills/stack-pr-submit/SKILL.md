@@ -37,6 +37,8 @@ description: スタックの各レイヤーを PR 化し create-pr と同じ本�
 
 作成の前に `gh stack view --json` で、PR が既にあるブランチと PR 番号を控える（ステップ 5 で、この実行で作った PR と既存の PR を分けるため）。
 
+`gh stack submit --auto` は単独の Bash 呼び出しで流す（push とも分ける。PR を作った後の検査の hook がコマンドを拾い、結果の URL も読みやすいため）。
+
 ```bash
 gh stack submit --auto
 ```
