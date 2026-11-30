@@ -63,7 +63,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="DD-API-KEY=$CLAUDE_CODE_TELEMETRY_DD_API_KEY"
 
 ### deny リストの判断記録（Claude Code 固有。settings.json はコメントを書けないためここに置く）
 
-`"defaultMode": "bypassPermissions"` かつ `"skipDangerousModePermissionPrompt": true` のため、allow / ask は実質機能せず **`deny` がほぼ唯一の実効ガード**。deny からパターンを外すときは理由をここに残す。
+`"defaultMode": "bypassPermissions"` かつ `"skipDangerousModePermissionPrompt": true` のため、allow は実質機能せず **`deny` がほぼ唯一の実効ガード**。`permissions.ask` は空（2026-11-30。戻せる git 操作の確認を外した）で、確認は hook だけが出す（README の「git push の確認と .env 系の制限」）。deny からパターンを外すときは理由をここに残す。
 
 - **AWS 資格情報**: `Read/Edit(**/.aws/**)` と `Read/Edit(**/*credentials*)` で保護する。`*aws*` の全面 deny は `aws-cdk-lib` / `aws-sdk` 等の通常のソースファイルに誤爆するため採らない。`~/` 表記は permission パターンで展開されるかを実測していないため、パス基準の `**/.aws/**` を使う
 - **誤爆したとき**: `bypassPermissions` 下では deny にマッチした操作は確認プロンプトなしでブロックされる（ask へのフォールバックがない）。`~/.claude/settings.local.json` で一時的に上書きするか、`claude/settings.json` の該当パターンを外す
@@ -73,17 +73,16 @@ export OTEL_EXPORTER_OTLP_HEADERS="DD-API-KEY=$CLAUDE_CODE_TELEMETRY_DD_API_KEY"
 
 ### hook 登録の判断記録（Claude Code 固有。settings.json にコメントを書けないため）
 
-`hook-block-local-contract-link.sh`（PreToolUse / Bash）: 依存宣言が `link:` / `file:` のままの `package.json` を staged にした `git commit` を `ask` にする。
+`hook-block-local-contract-link.sh`（PreToolUse / Bash）: 依存宣言が `link:` / `file:` のままの `package.json` を staged にした `git commit` を `deny` にする。
 
 - **パッケージ名もリポジトリパスも持たない汎用パターン**にした。settings.json は PUBLIC リポジトリにコミットされるため引数にパスを書けず、Claude Code は settings.json `env` の `${VAR}` 展開を非サポートなので環境変数でも渡せない。汎用にすると適用範囲も広がる（pnpm workspace は `workspace:` を使うので、コミットされた `link:` / `file:` はほぼ常に事故）
-- **`deny` ではなく `ask`**。`file:` を正規に使うリポジトリでの誤爆に備える（`bypassPermissions` 下では deny は確認プロンプトなしでブロックされる）
-- **足切り（基点に `pnpm-lock.yaml` が無ければ素通し）を fail-closed より前に置く**。逆順だと変数展開を含む commit が pnpm 非使用リポジトリでも `ask` になり、**本リポジトリ自身が該当する**。日常的に出る ask は「中身を読まずに承認する習慣」を育て、fail-open とは別方向で同じくガードを無効化する
+- **検出は `deny`、commit 先を静的に特定できなければ検査しない**（2026-11-30。30 日で ask 58 件・検出 0 件で、日常的に出る ask は中身を読まずに承認する習慣を育てる）。正規の `file:` は、ユーザーに確認したうえで同じ単純コマンドの先頭の代入に `ALLOW_LOCAL_LINK=1`（確認の担保は理由文の指示だけ。第一ガードは skip-worktree）。`git commit … -- <paths>` は指定したパスだけを見る
 - **第一ガードは hook ではない**。`link-contract.sh` が張る `git update-index --skip-worktree` が経路を問わず巻き込みを防ぎ、hook は 2 枚目（Bash 経路のみ。Codex の `workdir` と wrapper 経由の commit は素通し）
 
-`hook-confirm-external-curl.sh`（PreToolUse / Bash）: 宛先が localhost 以外の curl を `ask` にする（localhost・`*.localhost`・127.0.0.0/8・`::1`・0.0.0.0 宛ては素通し）。
+`hook-confirm-external-curl.sh`（PreToolUse / Bash）: 外部へ本文・ファイル・認証情報を送る curl を `ask` にする（本文なしの GET と、localhost・`*.localhost`・127.0.0.0/8・`::1`・0.0.0.0 宛ては素通し）。
 
 - **`permissions.ask` の `Bash(curl:*)` は外した**。ルールは deny → ask → allow の順に評価され、否定も書けないので、「localhost なら許可」を permission ルールでは表せない
-- **判定に迷うものは `ask` に倒す**: host に `$`・glob を含む・userinfo の `@` が 2 つ以上・`-x`/`--proxy`/`--resolve`/`--connect-to`/`-K` 等の向け直し・`xargs` で起動する curl・解析失敗・python3 の失敗。ラッパー（`sudo -u root curl …`）はオプションを読み飛ばさず最初の curl を起動とみなす（読み飛ばしで見落とすとガードが開く）
+- **送信・認証の印があるときに判定に迷うものは `ask` に倒す**: host に `$`・glob・`-x`/`--resolve` 等の向け直し・`-L`。印によらず `ask`: `-K`・`xargs` で起動する curl・解析失敗・python3 の失敗・既定の設定ファイル（`~/.curlrc` 等）があり `-q` の無い外部への curl。heredoc の本文（シェルに渡すものを除く）と、シェルの `-c`・`eval`・`ssh` 等以外の引用の中の「curl」は読まない（`python3 -c` の文字列の中・コマンド名を変数で組む形は残差）。`--expand-` 付きのオプションは読めないので `ask`
 - **判定の python プログラムはコマンド置換の外で読む**。bash 3.2 は `$(...)` 内のヒアドキュメントにあるバッククォートで構文エラーになり、hook が何も出さずに終わる（全件素通し）
 
 ### hook の判断記録（Codex）

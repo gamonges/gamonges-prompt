@@ -64,13 +64,7 @@
       "Edit(id_rsa)",
       "mcp__supabase__execute_sql"
     ],
-    "ask": [
-      "Bash(git checkout:*)",
-      "Bash(git config:*)",
-      "Bash(git rebase:*)",
-      "Bash(git reset:*)",
-      "Bash(git rm:*)"
-    ],
+    "ask": [],
     "defaultMode": "bypassPermissions"
   },
   "model": "opus[1m]",
