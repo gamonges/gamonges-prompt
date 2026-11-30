@@ -52,6 +52,8 @@ is_full_test() {
       ALLOW_FULL_TEST=1) return 1 ;;
       *=*) i=$((i + 1)) ;;
       env | time | command | nice | node) i=$((i + 1)) ;;
+      # 重い処理のロック（hook-require-heavy-lock.sh が包むよう案内する）。包んでも全件の禁止を抜けないように外す
+      heavy-lock.sh | */heavy-lock.sh) i=$((i + 1)) ;;
       timeout) ((i += 2)) ;;
       bash | sh | zsh) i=$((i + 1)); [[ "${t[i]:-}" == -*c* ]] && i=$((i + 1)) ;;
       *) break ;;

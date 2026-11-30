@@ -3197,6 +3197,116 @@ ft "FT-12 ALLOW_FULL_TEST=1 → 通す" pass 'ALLOW_FULL_TEST=1 pnpm test'
 ft "FT-13 typecheck・lint は対象外 → 通す" pass 'pnpm run typecheck && pnpm run lint:changed'
 ft "FT-14 コミットメッセージの中の文字列 → 通す" pass 'git commit -m "pnpm test"'
 ft "FT-15 dresscode 以外のリポジトリ → 通す" pass 'pnpm test' /Users/x/other-repo
+ft "FT-16 重い処理のロックで包んだ全件 → deny" deny 'bash ~/.claude/scripts/heavy-lock.sh pnpm test'
+ft "FT-17 重い処理のロックで包んだ対象つきの vitest → 通す" pass 'bash ~/.claude/scripts/heavy-lock.sh pnpm exec vitest run src/foo'
+
+# --- HL: 重い処理をマシン全体のロックの外で流すのを止める（hook-require-heavy-lock.sh） ---
+# 偽の repo 2 つ（origin で repo を決める）と、repo の外の設定（HEAVY_LOCK_CONFIG_DIR）で判定する
+HL_HOOK="$REPO_ROOT/shared/scripts/hook-require-heavy-lock.sh"
+HL_LOCK="$REPO_ROOT/shared/scripts/heavy-lock.sh"
+HL_W="$(cd "$WORK" && pwd -P)/hl"
+mkdir -p "$HL_W/conf" "$HL_W/web" "$HL_W/infra" "$HL_W/plain"
+git -C "$HL_W/web" init -q && git -C "$HL_W/web" remote add origin git@github.com:Acme/Web.git
+git -C "$HL_W/infra" init -q && git -C "$HL_W/infra" remote add origin https://github.com/acme/infra.git
+printf '%s\n' '# frontend' 'HEAVY=pnpm typecheck*' 'HEAVY=pnpm build*' 'HEAVY=vitest' >"$HL_W/conf/acme__web.conf"
+printf '%s\n' 'HEAVY=pnpm synth:*' 'HEAVY=cdk synth' >"$HL_W/conf/acme__infra.conf"
+hl_run() {  # $1=command, $2=cwd（既定 web）, $3=追加の jq（例: . + {turn_id:"t"}）
+    jq -n --arg c "$1" --arg w "${2:-$HL_W/web}" '{tool_input:{command:$c},cwd:$w}' | jq -c "${3:-.}" |
+        HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" HEAVY_LOCK_DIR="$HL_W/locks" bash "$HL_HOOK" 2>&1
+    echo "${PIPESTATUS[2]}" > "$RC_FILE"
+}
+hl() {  # $1=ラベル, $2=deny|pass, $3=command, $4=cwd, $5=追加の jq
+    local out
+    out="$(hl_run "$3" "${4:-}" "${5:-}")"
+    if [[ "$2" == deny ]]; then
+        assert_hook_contains "$1" "$out" '"permissionDecision": "deny"'
+    else
+        assert_hook_empty "$1" "$out"
+    fi
+}
+hl "HL-1 ロックの外の pnpm typecheck → deny" deny 'pnpm typecheck'
+out="$(hl_run 'pnpm typecheck')"
+assert_hook_contains "HL-1b 理由にロックの絶対パスと包んだコマンド" "$out" "bash $HL_LOCK pnpm typecheck"
+out="$(hl_run 'pnpm typecheck -p "a b"')"
+assert_hook_contains "HL-1c 案内のコマンドは引用を残す" "$out" "pnpm typecheck -p 'a b'"
+hl "HL-2 ロックで包んだ pnpm typecheck → 通す" pass "bash $HL_LOCK pnpm typecheck"
+hl "HL-3 包んだのは前のセグメントだけ → deny" deny "bash $HL_LOCK pnpm build && pnpm typecheck"
+hl "HL-4a pnpm run typecheck → deny" deny 'pnpm run typecheck'
+hl "HL-4b pnpm typecheck:tsc（glob） → deny" deny 'pnpm typecheck:tsc'
+hl "HL-4c 先頭の代入 → deny" deny 'FOO=1 pnpm typecheck'
+hl "HL-4d timeout の後 → deny" deny 'timeout 590 pnpm typecheck'
+hl "HL-4e --filter の値を外して run 省略の script → deny" deny 'pnpm --filter @x/app build:with-typecheck'
+hl "HL-4f pnpm exec vitest → deny" deny 'pnpm exec vitest run a.ts'
+hl "HL-4g npx vitest → deny" deny 'npx vitest run a.ts'
+hl "HL-4h パス指定の vitest → deny" deny 'node_modules/.bin/vitest run a.ts'
+hl "HL-4i bash -c の中 → deny" deny "bash -c 'pnpm typecheck'"
+hl "HL-4j リダイレクトとパイプ → deny" deny 'pnpm build 2>&1 | tail -5'
+hl "HL-4k env の後 → deny" deny 'env FOO=1 pnpm typecheck'
+hl "HL-4l コマンド置換の中 → deny" deny 'echo "$(pnpm typecheck)"'
+hl "HL-5a cd で infra へ移ってから → deny（infra の設定）" deny "cd $HL_W/infra && pnpm synth:development"
+hl "HL-5b cd で web へ移ってから → 通す（web の設定に無い）" pass "cd $HL_W/web && pnpm synth:development" "$HL_W/infra"
+hl "HL-5c サブシェルの cd は親に効かない → deny" deny "(cd $HL_W/web && ls) ; pnpm synth:development" "$HL_W/infra"
+hl "HL-5d pushd の後の popd で戻る → deny" deny "pushd $HL_W/web && popd && pnpm synth:development" "$HL_W/infra"
+hl "HL-5e 行き先が決まらない cd は元の場所を残す → deny" deny 'cd "$X" && pnpm synth:development' "$HL_W/infra"
+hl "HL-5f 相対の cd → deny" deny "cd ../infra && cdk synth"
+hl "HL-6a pnpm -C <infra> cdk synth → deny" deny "pnpm -C $HL_W/infra cdk synth"
+hl "HL-6b workdir が infra → deny" deny 'cdk synth' "$HL_W/web" ". + {tool_input: (.tool_input + {workdir: \"$HL_W/infra\"})}"
+hl "HL-7a 設定の無い repo → 通す" pass 'pnpm typecheck' "$HL_W/plain"
+hl "HL-7b git でない場所 → 通す" pass 'pnpm typecheck' /
+out="$(jq -n --arg w "$HL_W/web" '{tool_input:{command:"pnpm typecheck"},cwd:$w}' | HEAVY_LOCK_CONFIG_DIR="$HL_W/none" bash "$HL_HOOK" 2>&1)"
+assert_empty "HL-7c 設定ディレクトリが無い → 通す" "$out"
+hl "HL-8 HEAVY_LOCK_SKIP=1 → 通す" pass 'HEAVY_LOCK_SKIP=1 pnpm typecheck'
+hl "HL-9a 検索の引数 → 通す" pass 'rg "pnpm typecheck" .'
+hl "HL-9b コミットメッセージ → 通す" pass 'git commit -m "pnpm typecheck"'
+hl "HL-9c echo の引数 → 通す" pass 'echo pnpm typecheck'
+hl "HL-9d 引用したヒアドキュメントの本文 → 通す" pass "git commit -F - <<'EOF'
+fix: 型を直す
+
+pnpm typecheck を流して確かめた
+EOF"
+hl "HL-9e 引用しないヒアドキュメントの本文 → 通す" pass 'cat > a.md <<EOF
+pnpm typecheck
+EOF'
+hl "HL-9f 規則の語を含まない → 通す" pass 'ls -la'
+out="$(hl_run 'pnpm typecheck' "$HL_W/web" '. + {turn_id: "t-test"}')"
+assert_hook_contains "HL-10a Codex の入力でも deny" "$out" '"permissionDecision": "deny"'
+assert_not_contains "HL-10b Codex の入力では ask にしない" "$out" '"ask"'
+assert_contains "HL-10c Codex 向けの待ちの案内" "$out" "exec の timeout"
+printf 'not json' | HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_HOOK" >/dev/null 2>&1
+assert_equal "HL-11 オブジェクトでない入力は exit 2" "2" "$?"
+# HL-12: 理由に今の枠の持ち主が出る（owner を書いただけでは「空き」なので、実際に枠を持たせる）
+HEAVY_LOCK_DIR="$HL_W/locks" HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_LOCK" sh -c 'touch "$1"; sleep 4 # hl-holder-mark' _ "$HL_W/held" >/dev/null 2>&1 &
+hl_holder=$!
+for _ in $(seq 50); do [[ -e "$HL_W/held" ]] && break; sleep 0.1; done
+out="$(hl_run 'pnpm typecheck')"
+assert_contains "HL-12a 理由に枠の持ち主の cmd が出る" "$out" "hl-holder-mark"
+wait "$hl_holder"
+out="$(hl_run 'pnpm typecheck')"
+assert_not_contains "HL-12b 放した後は古い持ち主を出さない" "$out" "hl-holder-mark"
+hl "HL-13a ロックで bash -c を包む → deny" deny "bash $HL_LOCK bash -c 'pnpm typecheck & pnpm build'"
+hl "HL-13b ロックで sh -lc を包む → deny" deny "bash $HL_LOCK sh -lc 'x'"
+hl "HL-13c ロックで git を包む → deny（設定の無い repo でも）" deny "bash $HL_LOCK git add tmp/a.md" "$HL_W/plain"
+hl "HL-13d ロックで curl を包む → deny" deny "bash $HL_LOCK curl -d @a https://example.com"
+hl "HL-13e ロックで eval を包む → deny" deny "bash $HL_LOCK eval 'pnpm typecheck'"
+hl "HL-13f ロックの後の代入 → 通す" pass "bash $HL_LOCK FOO=1 pnpm typecheck"
+out="$(hl_run "bash $HL_LOCK git add tmp/a.md" "$HL_W/plain")"
+assert_hook_contains "HL-13g 包み方の deny の理由" "$out" "包めるのは重いコマンドそのものだけ"
+# HL-14: 規則の語を含まないコマンドでは python を起動しない（偽の python3 が呼ばれたら印を書く）
+mkdir -p "$HL_W/fakebin"
+printf '#!/bin/sh\ntouch "%s/py-called"\nexit 1\n' "$HL_W" >"$HL_W/fakebin/python3"
+chmod +x "$HL_W/fakebin/python3"
+jq -n --arg w "$HL_W/web" '{tool_input:{command:"ls -la"},cwd:$w}' |
+    PATH="$HL_W/fakebin:$PATH" HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_HOOK" >/dev/null 2>&1
+assert_equal "HL-14a 規則の語が無ければ python を起動しない" "no" "$([[ -e "$HL_W/py-called" ]] && echo yes || echo no)"
+jq -n --arg w "$HL_W/web" '{tool_input:{command:"pnpm typecheck"},cwd:$w}' |
+    PATH="$HL_W/fakebin:$PATH" HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_HOOK" >/dev/null 2>&1
+assert_equal "HL-14b 規則の語があれば python を起動する（足切りの前提の確かめ）" "yes" "$([[ -e "$HL_W/py-called" ]] && echo yes || echo no)"
+rm -f "$HL_W/py-called"
+printf '%s\n' 'HEAVY=*vitest' >"$HL_W/conf/acme__glob.conf"
+jq -n --arg w "$HL_W/web" '{tool_input:{command:"ls -la"},cwd:$w}' |
+    PATH="$HL_W/fakebin:$PATH" HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" bash "$HL_HOOK" >/dev/null 2>&1
+assert_equal "HL-14c 先頭の語が glob の規則があれば足切りしない" "yes" "$([[ -e "$HL_W/py-called" ]] && echo yes || echo no)"
+rm -f "$HL_W/conf/acme__glob.conf"
 
 echo
 echo "${pass_count} passed / ${fail_count} failed"

@@ -106,6 +106,7 @@ bash shared/scripts/tests/test-series-inbox.sh   # series-run の横断の受信
 bash shared/scripts/tests/test-review-to-atlas-notes.sh  # review-to-atlas-notes.py の挙動（偽の gh・偽の atlas-notes。python3 と /usr/bin/python3）。スクリプトを編集したら
 bash shared/scripts/tests/test-disk-cleanup.sh   # disk-cleanup.sh の挙動（偽のコマンド。/bin/bash 3.2 でも）。disk-cleanup.sh を編集したら
 bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル検査の hook（偽の gh・実物と同じ構成の偽のロック。/bin/bash 3.2）。hook-pr-local-checks.sh を編集したら
+bash shared/scripts/tests/test-heavy-lock.sh     # マシン全体の重い処理のロック（偽の処理 sleep・repo 側のロックと同じ取り方の偽の持ち主）。heavy-lock.sh を編集したら
 bash shared/scripts/tests/test-pr-explain-overview.sh  # pr-explain の図解の流し込み（埋め込みのエスケープ・データの検証。python3 と /usr/bin/python3）。render_overview.py か図解の雛形を編集したら
 bash shared/scripts/tests/test-release-video.sh  # release-video の補助スクリプト（偽の ffmpeg・ffprobe・say・VOICEVOX。python3 と /usr/bin/python3）。scripts か雛形を編集したら
 bash shared/scripts/tests/test-review-adr-scripts.sh  # review-adr のスクリプト（観点の選択・Notion の本文の取り出し・入力のガード。python3 と /usr/bin/python3）。shared/skills/review-adr/scripts/ を編集したら
@@ -237,6 +238,8 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
   ```
   WORKDIR=<worktree のルートからの相対パス>          # 既定 .。.. と絶対パスは拒否
   LOCK=bash scripts/<ロックのスクリプト>             # 必須。<LOCK…> /bin/bash <hook> --inner <run_dir> で起動する
+                                                   # 自前のロックの無い repo は LOCK=bash /Users/<you>/.claude/scripts/heavy-lock.sh
+                                                   # （絶対パス。LOCK は語に分けて直接起動するので ~・$HOME は展開されない）
   TYPECHECK=<ロックを外す環境変数>=0 pnpm run typecheck   # ロックの中で走るので、内側で同じロックを取らない形にする
   TYPECHECK_PRECHECK=test -d node_modules            # 任意。ロックを取った後、型検査の直前
   SMOKE=pnpm exec vitest run --config <SQL テストの設定> <起動スモークの spec>
@@ -266,6 +269,42 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 - **設定の値の注意**: 値の中の ` #` 以降はコメントとして落ちる（コマンドに ` #` を含めない）
 - **既知の制限**: `-p`（print）のセッションでは hook が終わるまでツールの結果が返らない（実測。対話のセッションと `--input-format stream-json` の Orca の worker はすぐ返る）。Codex は async の hook を同期で走らせるので、入力に `turn_id` があれば何もしない。Orca のプロファイルの settings.json（通常のファイル）への反映は install の後
 - **入れたら**: Codex の hooks.json の PostToolUse の自前グループに 1 本増える（グループの数は変わらない）。Codex では何もしない hook なので、`/hooks` で信頼しなくてもよい（未信頼の hook はスキップされるだけで、動いても入力に `turn_id` があれば即 exit 0 する）
+
+### 重い処理のロック（マシン全体で 1 本）
+
+型検査・vitest・build・cdk の synth などメモリを大量に使う処理が、worktree・セッションをまたいで同時に走ると PC が落ちる。`heavy-lock.sh` がマシン全体で枠（既定 1 本）を取って子として流し、`hook-require-heavy-lock.sh`（PreToolUse・matcher `Bash`）が、設定に書いた重いコマンドをロックの外で流そうとした Bash を deny して、ロックで包んだコマンドを案内する。
+
+- **案内の形**: `bash ~/.claude/scripts/heavy-lock.sh pnpm typecheck`。複合コマンドでは重いセグメントごとに前置きを付け、他のセグメントはそのまま書く。シェルの `-c`・`eval`・`git`・`curl` を包む形は deny する（シェルの中では 1 つの枠で 2 本並走でき、`git`・`curl` は他の hook が中身を読めなくなる）。自動では包まない（Codex は `updatedInput` に未対応）
+- **ロックの設定**: `~/.config/gamonges-prompt/heavy-lock/lock.conf`（repo の外。`KEY=VALUE` で、source しない）
+
+  ```
+  LOCK_DIR=/Users/<you>/.cache/<repo 側のロックの置き場所>   # 既定 ~/.cache/gamonges-prompt/heavy-locks
+  SLOTS=1                                               # 同時に走らせる本数
+  TIMEOUT=1500                                          # 待つ秒数の上限（0 は無制限）。超えたら exit 75
+  CHILD_ENV=<repo 側のロックを外す環境変数>=0            # 子に渡す環境変数（複数行可）
+  ```
+
+  枠は `<LOCK_DIR>/slot-<i>.lock` を flock（macOS は `lockf`）で取る。同じ取り方の repo 側のロックと置き場所を揃えると、同じ枠を取り合う。そのときは子の中で repo 側のロックを取り直すと枠 1 では自分で詰まるので、`CHILD_ENV` で外す（置き場所を揃えないときは書かない。外すと repo 側の絞りが外れる）
+- **何が重いか**: `~/.config/gamonges-prompt/heavy-lock/<owner>__<repo>.conf`（origin の owner・repo を小文字に）に `HEAVY=<語の並び>`（各語は glob）。例:
+
+  ```
+  # acme__web.conf
+  HEAVY=pnpm typecheck*
+  HEAVY=pnpm build*
+  HEAVY=vitest
+  ```
+
+  `pnpm run X` は `pnpm X`、`pnpm exec X`・`npx X`・`node_modules/.bin/X` は `X` として照らす。`cd`・`pushd`・`popd`・サブシェル・`pnpm -C <dir>`・Codex の `workdir` で実行する場所を追い、その場所の repo の設定で判定する。repo 側のロックを既に通るコマンドは書かない
+- **待ちの見方**: `bash ~/.claude/scripts/heavy-lock.sh --status`（枠ごとの持ち主と待っている者）。待っている間は 30 秒ごとに stderr に持ち主を出す。deny の理由にも今の枠を載せる。Claude Code の前景の Bash は時間切れで殺されずバックグラウンドへ移る
+- **入れ子**: ロックは子に `HEAVY_LOCK_HELD=1` を渡し、子の中の `heavy-lock.sh` は枠を取らずに走る
+- **止める**: そのセグメントだけ通すなら先頭に `HEAVY_LOCK_SKIP=1`（ユーザーが許したときだけ）。全体を止めるなら設定の `<owner>__<repo>.conf` を消す
+- **既知の制限**: 変数で組んだコマンド名・`xargs`・スクリプトファイルの中身は見ない。行き先が決まらない `cd`（変数・glob・`||` の後）は元の場所で判定する。hook を通らない経路（ターミナルで直接流す）は絞れない。python3 が落ちたときは素通しにする（全 Bash を止めるより開く側に倒す）
+- **入れたら**: Codex の hooks.json の PreToolUse の自前グループの末尾に 1 本増える（既存の hook の位置は変わらない）。Codex の `/hooks` で新しい 1 本を信頼する
+- **判断の記録**（2026-11-30。重い処理が同時に走って PC がメモリ不足で落ちた）:
+  - 自動で包まない（`updatedInput`）。Codex は `permissionDecision: allow` と `updatedInput` に未対応（0.171.0 のバイナリの文字列）で、Claude Code とで挙動が分かれる
+  - 包めるものを絞る。前置き `bash <path>/heavy-lock.sh` を external-curl・tmp-commit は読めない（偽の入力で確かめた）ので、各 hook に読ませるより 1 か所で塞ぐ。block-full-test だけは vitest を包む案内の経路に乗るので、前置きをラッパーとして外す
+  - PreToolUse / Bash のグループの末尾に足した。Codex の信頼は位置で決まるので、末尾なら既存の hook の信頼キーは変わらない（生成した hooks.json で確かめた）
+  - 子は別のプロセスグループに置く。Claude Code の TaskStop は別グループの子にも TERM を送り、前景の Bash は時間切れで殺さずバックグラウンドへ移す（実測）。hook-pr-local-checks.sh の時間切れも内側のグループを先に止める
 
 ## 📚 Skills 一覧
 
