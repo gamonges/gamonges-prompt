@@ -94,6 +94,14 @@ rp_section() {  # $1=実行 ID $2=判定
     er append --skill review-plan --artifact tmp/plan.md --plan tmp/plan.md --plan-hash "$h" --run "$1" --verdict "$2" --no-cmd --claim "[Read] x" --unverified なし
 }
 
+# pl_section: 計画に review-plan と plan-lgtm の節を同じ判定で足す（$1=判定 $2=計画。既定 tmp/plan.md）
+pl_section() {
+    local plan="${2:-tmp/plan.md}" id h
+    id="$("$PY" "$ER" run-id)"; h="$("$PY" "$ER" hash --plan "$plan")"
+    er append --skill review-plan --artifact "$plan" --plan "$plan" --plan-hash "$h" --run "$id" --verdict "$1" --no-cmd --claim "[Read] x" --unverified なし
+    er append --skill plan-lgtm --artifact "$plan" --plan "$plan" --run "$id" --verdict "$1" --no-cmd --claim "[Read] x" --unverified なし
+}
+
 # rng: 報告ファイルの今の節の数と範囲の hash を RK・RH に置く（段 P の検証役が最初に取る値）
 RK=""; RH=""
 rng() {  # $1=報告ファイル
@@ -323,6 +331,113 @@ BADEOF
     er check --require ask,design,implement
     assert_rc "check --require の欠け rc=1" 1
     assert_has "check --require の欠け 理由" "$OUT" "design"
+    # --since: 工程は節 k+1 以降だけで数える（回し直しで前回の節を数えない）。節は ask・implement・design の 3 つ
+    ok_append design
+    er check --require ask,design --since 2
+    assert_rc "check --since 範囲の外の工程を数えない rc=1" 1
+    assert_has "check --since 範囲の外の工程 理由" "$OUT" "工程 ask の節が無い"
+    assert_not_has "check --since 範囲の中の工程は欠けにしない" "$OUT" "工程 design"
+    er check --require ask,design --since 0
+    assert_rc "check --since 0 は全節 rc=0" 0
+    er check --require ask,design
+    assert_rc "check --since なしは全節 rc=0" 0
+    er check --require ask,design --since 3
+    assert_rc "check --since が節の数と同じ 範囲が空 rc=1" 1
+    er check --require ask --since -1
+    assert_rc "check --since 負の数 rc=2" 2
+    assert_has "check --since 負の数 理由" "$ERR" "--since は 0 以上の整数"
+    er check --require ask --since x
+    assert_rc "check --since 整数でない rc=2" 2
+    assert_has "check --since 整数でない 理由" "$ERR" "--since は 0 以上の整数"
+    er check --require ask --since 9
+    assert_rc "check --since が節の数より大きい rc=4" 4
+    assert_has "check --since が節の数より大きい 理由の語" "$ERR" "前提:"
+    cp tmp/report.md "$BASE/since.good"
+    # 範囲の外（節 1）の形の欠けも検出する。工程はそろえたまま形だけ崩す
+    awk '!d && /^- 成果物: `a.txt`$/ { print "- 成果物: `no-such.txt`"; d = 1; next } { print }' "$BASE/since.good" >tmp/report.md
+    er check --require design --since 2
+    assert_rc "check --since でも範囲の外の形の欠けを検出 rc=1" 1
+    assert_has "check --since 範囲の外の形の欠け 理由" "$OUT" "no-such.txt"
+    cp "$BASE/since.good" tmp/report.md
+    er check --require design --since 2
+    assert_rc "check --since 範囲の中に工程がそろう rc=0" 0
+
+    # ---------------------------------------------------- check --require-lgtm（regression: plan-lgtm は中断のときも節を書く）
+    new_repo || return
+    printf 'plan\n' >tmp/plan.md
+    pl_section 要修正
+    er check --require plan-lgtm
+    assert_rc "require-lgtm なしは従来どおり（節があれば通る）rc=0" 0
+    er check --require plan-lgtm --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "regression require-lgtm 中断（要修正）だけ rc=1" 1
+    assert_has "regression require-lgtm 中断の理由" "$OUT" "plan-lgtm の判定が LGTM でない（要修正）"
+    pl_section LGTM
+    er check --require plan-lgtm --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "require-lgtm 要修正の後に LGTM rc=0" 0
+    pl_section 要再設計
+    er check --require plan-lgtm --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "require-lgtm 最後が要再設計 rc=1" 1
+    assert_has "require-lgtm 最後が要再設計 理由" "$OUT" "（要再設計）"
+    pl_section LGTM
+    rng tmp/report.md
+    ok_append design
+    er check --require-lgtm plan-lgtm=tmp/plan.md --since "$RK"
+    assert_rc "require-lgtm 範囲に plan-lgtm の節が無い rc=1" 1
+    assert_has "require-lgtm 範囲に節が無い 理由" "$OUT" "工程 plan-lgtm の節が無い"
+    assert_not_has "require-lgtm 範囲に節が無いときは判定の欠けを重ねない" "$OUT" "判定が LGTM でない"
+    # 別の計画に付いた LGTM
+    printf 'other\n' >tmp/other.md
+    pl_section LGTM tmp/other.md
+    er check --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "require-lgtm 別の計画の LGTM rc=1" 1
+    assert_has "require-lgtm 別の計画の LGTM 理由" "$OUT" "対象の計画が tmp/other.md（tmp/plan.md のはず）"
+    er check --require-lgtm plan-lgtm=tmp/other.md
+    assert_rc "require-lgtm 計画のパスが一致 rc=0" 0
+    # 判定の欄が無い最後の節（古い LGTM はある）は rc=5 にならない
+    cp tmp/report.md "$BASE/lgtm.good"
+    awk '{ l[NR] = $0 } /^- 判定: / { last = NR } END { for (i = 1; i <= NR; i++) if (i != last) print l[i] }' "$BASE/lgtm.good" >tmp/report.md
+    er check --require-lgtm plan-lgtm=tmp/other.md
+    assert_rc "require-lgtm 判定の欄が無い rc=1" 1
+    assert_has "require-lgtm 判定の欄が無い 理由" "$OUT" "（判定なし）"
+    cp "$BASE/lgtm.good" tmp/report.md
+    er check --require-lgtm plan-lgtm
+    assert_rc "require-lgtm 値の形が不正 rc=2" 2
+    assert_has "require-lgtm 値の形が不正 理由" "$ERR" "<工程>=<計画のパス>"
+    er check --require-lgtm design=tmp/plan.md
+    assert_rc "require-lgtm 判定を持たない工程 rc=2" 2
+    assert_has "require-lgtm 判定を持たない工程 理由" "$ERR" "plan-lgtm・fix-lgtm-implement"
+
+    # ---------------------------------------------------- check --since-hash・--after（起動の後の節だけで数える）
+    new_repo || return
+    ok_append ask
+    ok_append design
+    rng tmp/report.md
+    ok_append implement
+    er check --require implement --since "$RK" --since-hash "$RH"
+    assert_rc "since-hash 一致 rc=0" 0
+    cp tmp/report.md "$BASE/sh.good"
+    # 節 1 の主張だけを書き換える（節の数は同じ）
+    awk '!d && /a\.txt がある/ { sub(/a\.txt がある/, "差し替えた主張"); d = 1 } { print }' "$BASE/sh.good" >tmp/report.md
+    if cmp -s "$BASE/sh.good" tmp/report.md; then fail "since-hash の fixture が書き換わっていない"; fi
+    er check --require implement --since "$RK" --since-hash "$RH"
+    assert_rc "since-hash 節の数の同じ差し替え rc=4" 4
+    assert_has "since-hash 差し替えの理由" "$ERR" "差し替えられた"
+    cp "$BASE/sh.good" tmp/report.md
+    er check --require implement --since-hash "$RH"
+    assert_rc "since-hash だけ（--since なし）rc=2" 2
+    assert_has "since-hash だけ 理由" "$ERR" "--since と一緒に"
+    er check --require implement --since "$RK" --since-hash xyz
+    assert_rc "since-hash の形が不正 rc=2" 2
+    assert_has "since-hash の形が不正 理由" "$ERR" "64 桁の 16 進"
+    local itime; itime="$(grep '^## implement — ' tmp/report.md | tail -1 | awk -F' — ' '{print $2}')"
+    er check --require implement --after "$itime"
+    assert_rc "after 同じ秒の節は数える rc=0" 0
+    er check --require implement --after "2999-01-01T00:00:00+09:00"
+    assert_rc "after より前の節は数えない rc=1" 1
+    assert_has "after より前の節は数えない 理由" "$OUT" "工程 implement の節が無い"
+    er check --require implement --after "2026-11-30T10:00:00"
+    assert_rc "after 時差が無い rc=2" 2
+    assert_has "after 時差が無い 理由" "$ERR" "--after に時差が無い"
     cp tmp/report.md "$BASE/ck.good"
     # 見出しの形を崩す
     sed -e 's/^## implement — .*/## implement/' "$BASE/ck.good" >tmp/report.md
@@ -764,8 +879,8 @@ wiring() {
     local caller rel
     while IFS= read -r caller; do
         rel="${caller#"$SK"/}"
-        # 検証役への依頼文と PR 本文の雛形は skill の手順ではない（CLI の名前を書くだけ）
-        [[ "$rel" == brief/reference/verify-request.md || "$rel" == create-pr/reference/pr-description-template.md ]] && continue
+        # 検証役への依頼文・worker の指示書・PR 本文の雛形は skill の手順ではない（CLI の名前を書くだけ）
+        [[ "$rel" == brief/reference/verify-request.md || "$rel" == brief/reference/worker-request.md || "$rel" == create-pr/reference/pr-description-template.md ]] && continue
         assert_has "$rel が呼ぶ前に CLI の存在を確かめる" "$(cat "$caller")" "test -f ~/.claude/scripts/evidence-report.py"
         [[ "$rel" == brief/reference/report.md ]] && continue
         if grep -q -E '終了コードの(表|扱いは正典の表)' "$caller"; then pass "$rel が正典の終了コードの表に従う"; else fail "$rel が正典の終了コードの表を参照していない"; fi

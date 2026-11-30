@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""Kaka が worker に渡す指示書・既知の context.md・段 P の依頼文を作り、指示書の工程で証拠を検査する。
+
+    worker-spec.py context     --worktree <wt> --mode <mode> --title … --description … --fill "<見出し>=<行>"…
+    worker-spec.py spec        --worktree <wt> --out <path> --goal …  --done … --steps a,b,… \
+                               --rules-dir <dir> --repo <名前> [--pr <n> --pr-branch <b> --pr-head <SHA>]
+    worker-spec.py gate        --spec <指示書>
+    worker-spec.py verify-spec --worktree <wt> --out <path>
+
+orca・gh は叩かない（起動・後始末は Kaka が行う）。stdout に次に回すコマンドを出す。
+雛形は --templates-dir（既定 ~/.claude/skills/brief/reference）から読む。
+書式と手順の正典は shared/skills/brief/reference/worker-launch.md。
+
+終了コード（番号の割り当ては evidence-report.py にならう。3 だけは意味が違う）:
+  0 成功 / 1 欠け / 2 引数不正 / 3 書き出し先が既にある / 4 前提が成り立たない / 5 想定外
+理由は stderr に 1 行。gate の欠けは 1 件ごとの行を stdout に出す。
+gate だけは、中で回す evidence-report.py check の rc が 0・1 以外なら、その rc（3=別のブランチ・4=前提）をそのまま返す。
+
+python3（mise）と /usr/bin/python3（3.9）の両方で動かす前提で書く。
+"""
+
+import argparse
+import datetime
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from typing import NoReturn
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+# 同じディレクトリの evidence-report.py を呼ぶ（install 先でも repo でも、同じ版のものを使う）
+ER = os.path.join(HERE, "evidence-report.py")
+DEFAULT_TEMPLATES = "~/.claude/skills/brief/reference"
+
+# 工程の正しい順（Kaka の memory/dev-cycle.md の表）。review-plan は plan-lgtm の中で呼ばれ、指示書には書かない
+ORDER = ("ask", "design", "plan-lgtm", "implement", "review", "fix-lgtm-implement")
+# PR が要る工程。PR の作成にオーナーの /create-pr が挟まるので、PR の前の工程と 1 枚の指示書でまたげない
+POST_PR = ("review", "fix-lgtm-implement")
+STEP_ARG = {
+    "ask": "./tmp/context.md",
+    "design": "./tmp/context.md",
+    "plan-lgtm": "./tmp/plan.md",
+    "implement": "./tmp/plan.md",
+}
+
+# knowledge.py の NEEDS_QUOTE（shared/scripts/knowledge.py:L175）と同じ規則。食い違いは
+# test-worker-spec.sh が書いた context.md を knowledge.py check に通して捕まえる
+NEEDS_QUOTE = re.compile(r"""^$|^[\s\-?:,\[\]{}#&*!|>'"%@`]|: | #|[:\s]$""")
+MARK = re.compile(r"^<!-- worker-spec: steps=(\S*) phase=(\S*) since=(\S*) since_hash=(\S*) started=(\S*) "
+                  r"branch=(\S*) worktree=(\S*) -->$", re.M)
+SHA64 = re.compile(r"[0-9a-f]{64}")
+# 禁止事項のファイルで、箇条書きに見えるのに「- 」で始まらず、1 項目として取り込めない行
+ODD_BULLET = re.compile(r"^(?:[*+]\s|\d+[.)]\s|-\t|\s+[-*+]\s)")
+PLACEHOLDER = re.compile(r"\{([^{}\n]+)\}")
+SHA40 = re.compile(r"[0-9a-f]{40}")
+UNSAFE_PATH = re.compile(r"""[\s'"`$\\]""")
+
+NEXT_IMPL = "次の一手: 段 P。worker-spec.py verify-spec で依頼文を作り、出たコマンドで検証役を起こす"
+NEXT_PARTIAL = "次の一手: 同じ worktree で、続きの工程の指示書を作る"
+NEXT_POST = "次の一手: 段 P は無い。PR への反映（push 済み）をオーナーに伝える"
+
+
+class Stop(Exception):
+    def __init__(self, rc: int, msg: str) -> None:
+        Exception.__init__(self, msg)
+        self.rc = rc
+        self.msg = msg
+
+
+def die(rc: int, msg: str) -> NoReturn:
+    raise Stop(rc, msg)
+
+
+def run(args, cwd=None):
+    p = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def git(wt, *args):
+    return run(["git", "-C", wt] + list(args))
+
+
+def one_line(text):
+    return " ".join(text.split())[:300]
+
+
+# ------------------------------------------------------------ 共通の部品
+
+def check_steps(text):
+    """工程の並びを検査して list を返す。正しい順の中で、途中を抜かず、PR の前後をまたがない並びだけを受ける"""
+    steps = [x.strip() for x in (text or "").split(",")]
+    if not steps or any(not x for x in steps):
+        die(2, "引数: --steps が空、または空の要素がある（{!r}）".format(text))
+    for s in steps:
+        if s not in ORDER:
+            die(2, "引数: 知らない工程（{}）。{} のどれか（review-plan は plan-lgtm の中で呼ばれるので書かない）".format(s, ", ".join(ORDER)))
+    idx = [ORDER.index(s) for s in steps]
+    for a, b in zip(idx, idx[1:]):
+        if b == a:
+            die(2, "引数: 工程が重なっている（{}）".format(ORDER[a]))
+        if b < a:
+            die(2, "引数: 工程の順が逆（{} の後に {}）".format(ORDER[a], ORDER[b]))
+        if b != a + 1:
+            die(2, "引数: 工程の途中の抜け（{} と {} の間の {}）".format(ORDER[a], ORDER[b], ", ".join(ORDER[a + 1:b])))
+    post = [s in POST_PR for s in steps]
+    if any(post) and not all(post):
+        die(2, "引数: PR の前と後の工程をまたいでいる（{}）。PR の作成にオーナーの /create-pr が挟まるので、指示書を分ける".format(",".join(steps)))
+    return steps
+
+
+def phase_of(steps):
+    return "post-pr" if steps[0] in POST_PR else "pre-pr"
+
+
+def kind_of(steps):
+    """報告の後の進み方を決める種類。impl: PR の前で implement で終わる / partial: PR の前で implement より前で終わる / post: PR の後"""
+    if phase_of(steps) == "post-pr":
+        return "post"
+    return "impl" if steps[-1] == "implement" else "partial"
+
+
+def check_worktree(path):
+    if not path or not os.path.isabs(path):
+        die(2, "引数: --worktree は絶対パスで渡す（{}）".format(path))
+    if UNSAFE_PATH.search(path):
+        # 段 P の依頼文の `--file {報告ファイルの絶対パス}` は引用されていないので、空白などで割れる
+        die(2, "引数: --worktree に空白・引用符などを含めない（{}）".format(path))
+    if not os.path.isdir(path):
+        die(4, "前提: --worktree のディレクトリが無い（{}）".format(path))
+    rc, out, err = git(path, "rev-parse", "--show-toplevel")
+    if rc != 0:
+        die(4, "前提: --worktree が git の worktree でない（{}: {}）".format(path, one_line(err)))
+    real = os.path.realpath(path)
+    if os.path.realpath(out.strip()) != real:
+        die(4, "前提: --worktree が worktree の root でない（root は {}）".format(out.strip()))
+    return real
+
+
+def refuse_existing(out):
+    if os.path.lexists(out):
+        die(3, "既にある: {}（起動時に固定するので上書きしない）".format(out))
+
+
+def check_new_out(out):
+    """書き出し先を検査して絶対パスを返す。既にあれば 3（起動時に固定する。上書きしない）"""
+    if not out:
+        die(2, "引数: --out が無い")
+    out = os.path.abspath(out)
+    refuse_existing(out)
+    if not os.path.isdir(os.path.dirname(out)):
+        die(4, "前提: 書き出し先のディレクトリが無い（{}）".format(os.path.dirname(out)))
+    return out
+
+
+def write_new(out, text):
+    d = os.path.dirname(out)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".worker-spec.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        # 検査から書くまでの間の競合は扱わない（呼ぶのは Kaka 1 人）。途中で落ちても半端なファイルを残さない
+        os.replace(tmp, out)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def templates_dir(a):
+    return os.path.expanduser(a.templates_dir or DEFAULT_TEMPLATES)
+
+
+def code_block(path, after=None):
+    """雛形のファイルの最初の ```markdown のコードブロックの中身（after があれば、その見出しより後）"""
+    if not os.path.isfile(path):
+        die(4, "前提: 雛形が無い（{}）".format(path))
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    if after is not None:
+        i = text.find("\n" + after + "\n")
+        if i < 0:
+            die(4, "前提: 雛形に {} が無い（{}）".format(after, path))
+        text = text[i:]
+    m = re.search(r"^```markdown\n(.*?)^```$", text, re.S | re.M)
+    if not m:
+        die(4, "前提: 雛形にコードブロックが無い（{}）".format(path))
+    return m.group(1)
+
+
+def fill(template, values):
+    """置換子を 1 回の走査で埋める（渡した値の中の `{…}` は置き換えない）。
+    雛形の置換子と渡した値の名前が 1 対 1 でなければ欠け（雛形の置換子の名前を変えたときに黙って素通りしない）"""
+    names = set(PLACEHOLDER.findall(template))
+    missing = sorted(names - set(values))
+    unused = sorted(set(values) - names)
+    if missing or unused:
+        die(1, "欠け: 雛形の置換子と埋める値が合わない（埋めていない: {} / 雛形に無い: {}）".format(
+            ", ".join(missing) or "なし", ", ".join(unused) or "なし"))
+    return PLACEHOLDER.sub(lambda m: values[m.group(1)], template)
+
+
+def yaml_value(value):
+    if NEEDS_QUOTE.search(value):
+        return "'%s'" % value.replace("'", "''")
+    return value
+
+
+def text_value(name, value):
+    v = (value or "").strip()
+    if not v or "\n" in v or "\r" in v:
+        die(2, "引数: {} が空か、改行を含む".format(name))
+    return v
+
+
+def er(*args):
+    return run([sys.executable, ER] + list(args))
+
+
+# ------------------------------------------------------------ context
+
+def cmd_context(a):
+    wt = check_worktree(a.worktree)
+    out = os.path.join(wt, "tmp", "context.md")
+    # 既にあるときの rc=3 は引数の検査より先に返す。tmp/ は検査が済んでから作る（不正な引数で残さない）
+    refuse_existing(out)
+    if not re.fullmatch(r"[a-z]+", a.mode or ""):
+        die(2, "引数: 知らないモード（{}）".format(a.mode))
+    mode_file = os.path.join(templates_dir(a), "modes", a.mode + ".md")
+    if not os.path.isfile(mode_file):
+        die(2, "引数: 知らないモード（{}。{} が無い）".format(a.mode, mode_file))
+    title = text_value("--title", a.title)
+    desc = text_value("--description", a.description)
+    fills = []
+    for f in a.fill or []:
+        head, sep, line = f.partition("=")
+        head, line = head.strip(), line.strip()
+        if not sep or not head or not line or "\n" in line or "\r" in line:
+            die(2, "引数: --fill は「見出し=行」で、行は空でない 1 行（{!r}）".format(f))
+        fills.append((head, line))
+    rc, head_sha, err = git(wt, "rev-parse", "HEAD")
+    if rc != 0:
+        die(4, "前提: HEAD が引けない（{}）".format(one_line(err)))
+
+    tpl = code_block(mode_file, after="## テンプレート")
+    fm_end = tpl.find("\n---\n", 4)
+    if not tpl.startswith("---\n") or fm_end < 0:
+        die(4, "前提: 雛形の frontmatter が読めない（{}）".format(mode_file))
+    front = fill(tpl[:fm_end + 5], {
+        "題材": yaml_value(title), "依頼の要約を 1 文": yaml_value(desc), "git rev-parse HEAD": head_sha.strip()})
+    body = fill(tpl[fm_end + 5:], {"題材": title})
+
+    lines = body.split("\n")
+    headings = [l[3:].strip() for l in lines if l.startswith("## ")]
+    for h, _ in fills:
+        if h not in headings:
+            die(2, "引数: 雛形に無い見出し（{}）。{} のどれか".format(h, ", ".join(headings)))
+    result = []
+    required = []
+    i = 0
+    while i < len(lines):
+        l = lines[i]
+        result.append(l)
+        i += 1
+        if not l.startswith("## "):
+            continue
+        h = l[3:].strip()
+        # 見出しの直下のコメントの行（記入の手がかり）の後に足す
+        while i < len(lines) and lines[i].startswith("<!--"):
+            if lines[i].startswith("<!-- 必須"):
+                required.append(h)
+            result.append(lines[i])
+            i += 1
+        result += ["- " + v for k, v in fills if k == h]
+    empty = [h for h in required if not any(k == h for k, _ in fills)]
+    if empty:
+        die(1, "欠け: 必須の欄が空（{}）。worker は聞き返せないので、空のまま起こさない".format(", ".join(empty)))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    write_new(out, front + "\n".join(result))
+    print(out)
+    return 0
+
+
+# ------------------------------------------------------------ spec
+
+def read_rules(path):
+    if not os.path.isfile(path):
+        die(4, "前提: 禁止事項のファイルが無い（{}）".format(path))
+    items = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if ODD_BULLET.match(line):
+                # 黙って落とすと、その禁止事項が指示書から消え、push の行の検査もすり抜ける
+                die(2, "引数: 禁止事項のファイルの行は 1 項目として読めない（{}: {!r}）。行頭を「- 」にする".format(path, line))
+            if line.startswith("- ") and line[2:].strip():
+                item = line[2:].strip()
+                if "push" in item.lower():
+                    # push は工程で出し分ける（PR の前は禁止・PR の後は PR のブランチだけ）。ファイルに書くと食い違う
+                    die(2, "引数: 禁止事項のファイルに push の行がある（{}: {}）。push は worker-spec.py が工程で出し分ける".format(path, item))
+                items.append(item)
+    return items
+
+
+def current_branch(wt):
+    rc, out, err = git(wt, "symbolic-ref", "--short", "-q", "HEAD")
+    if rc != 0 or not out.strip():
+        die(4, "前提: detached HEAD（worktree のブランチが無い）")
+    return out.strip()
+
+
+def check_start(wt, steps, a, branch):
+    """起動先の前提: 並びの先頭の工程が要る成果物（と PR の後ならブランチ・HEAD）が worktree にあるか"""
+    first = steps[0]
+    report = os.path.join(wt, "tmp", "report.md")
+    if first in ("ask", "design"):
+        if not os.path.isfile(os.path.join(wt, "tmp", "context.md")):
+            die(4, "前提: {} から始めるのに tmp/context.md が無い（先に worker-spec.py context を回す）".format(first))
+    elif first in ("plan-lgtm", "implement"):
+        plan = os.path.join(wt, "tmp", "plan.md")
+        if not os.path.isfile(plan):
+            die(4, "前提: {} から始めるのに tmp/plan.md が無い（前の工程を回した worktree で起こす）".format(first))
+        if first == "implement":
+            rc, out, err = er("verdict", "--skill", "plan-lgtm", "--plan", plan, "--file", report)
+            if rc != 0 or out.strip() != "LGTM":
+                die(4, "前提: implement から始めるのに、今の tmp/plan.md に plan-lgtm の LGTM が無い（verdict rc={}: {}）。"
+                       "implement を回し直すなら plan-lgtm から（--steps plan-lgtm,implement）".format(rc, one_line(out or err)))
+    else:
+        # ブランチは cmd_spec が 1 回だけ引いた値を使う（印の行の branch と食い違わないため）
+        if branch != a.pr_branch:
+            die(4, "前提: worktree のブランチ（{}）が PR のブランチ（{}）と違う".format(branch, a.pr_branch))
+        rc, out, err = git(wt, "rev-parse", "HEAD")
+        if rc != 0 or out.strip() != a.pr_head:
+            die(4, "前提: worktree の HEAD（{}）が PR の head（{}）と違う".format(out.strip()[:12], a.pr_head[:12]))
+
+
+def build_spec(steps, a, goals, dones, rules, mark):
+    kind = kind_of(steps)
+    done = ["- " + d for d in dones]
+    if kind in ("impl", "post"):
+        done.append("- 変更をコミットした（`git status --porcelain` が空。tmp/ は ignore）")
+    if kind == "post":
+        done.append("- PR のブランチ `{}` に push した".format(a.pr_branch))
+    done.append("- 各工程の skill が終わるたびに tmp/report.md に証拠の節を足した（Kaka が `worker-spec.py gate` で確かめる）")
+
+    arg = lambda s: STEP_ARG.get(s, a.pr)
+    proc = ["{}. `/{} {}`".format(i, s, arg(s)) for i, s in enumerate(steps, 1)]
+    proc.append("- 上の工程を、書いた順にすべて通す。省かない・別のやり方で代えない・順を入れ替えない")
+    if steps[0] in ("ask", "design"):
+        proc.append("- 既知と質問は tmp/context.md にある")
+    elif kind != "post":
+        proc.append("- 計画は tmp/plan.md にある（前の工程の成果物）")
+    proc.append("- 判断が要るときは、注入された指示にある質問の手段で聞いて返事を待つ。自分で仮決定しない")
+    if kind == "impl":
+        proc.append("- implement が終わったら止めて完了を報告する。PR は作らない（オーナーが /create-pr を打つ）。"
+                    "段 P（別の worker が回して PASS・FAIL を付ける）は Kaka が起こす")
+    elif kind == "partial":
+        proc.append("- 最後の工程が終わったら止めて完了を報告する。続きの工程は次の指示書で行う")
+    else:
+        proc.append("- PR #{}（ブランチ `{}`）に対して回す。直したらコミットして PR のブランチに push し、報告する".format(a.pr, a.pr_branch))
+
+    if kind == "post":
+        forbid = ["- push は PR のブランチ `{}` にだけ行う".format(a.pr_branch), "- force push をしない"]
+    else:
+        forbid = ["- push しない（PR の前の工程）", "- force push をしない"]
+    forbid += ["- " + x for x in rules]
+
+    tpl = code_block(os.path.join(templates_dir(a), "worker-request.md"))
+    return fill(tpl, {
+        "目標": "\n\n".join(goals),
+        "完了条件": "\n".join(done),
+        "工程": "\n".join(proc),
+        "禁止事項": "\n".join(forbid),
+        "工程の一覧": ",".join(steps),
+        "phase": phase_of(steps),
+        "since": str(mark["since"]),
+        "since_hash": mark["since_hash"],
+        "started": mark["started"],
+        "branch": mark["branch"],
+        "worktree": mark["worktree"],
+    })
+
+
+def check_outside(out, wt, what, why):
+    # wt は realpath 済み。out の親も realpath にしてから比べる（symlink 経由のパスで直下に書くのを見逃さない）
+    parent = os.path.realpath(os.path.dirname(out))
+    if parent == wt or parent.startswith(wt + os.sep):
+        die(2, "引数: {}を worktree の中に書かない（{}）: {}".format(what, why, out))
+
+
+def cmd_spec(a):
+    wt = check_worktree(a.worktree)
+    out = check_new_out(a.out)
+    check_outside(out, wt, "指示書", "worker が書き換えないため")
+    steps = check_steps(a.steps)
+    post = phase_of(steps) == "post-pr"
+    if not a.goal:
+        die(2, "引数: --goal が無い")
+    if not a.done:
+        die(2, "引数: --done が無い")
+    goals = [text_value("--goal", g) for g in a.goal]
+    dones = [text_value("--done", d) for d in a.done]
+    given = [n for n, v in (("--pr", a.pr), ("--pr-branch", a.pr_branch), ("--pr-head", a.pr_head)) if v is not None]
+    if post:
+        for n, v in (("--pr", a.pr), ("--pr-branch", a.pr_branch), ("--pr-head", a.pr_head)):
+            if v is None:
+                die(2, "引数: PR の後の工程には {} が要る".format(n))
+        if not re.fullmatch(r"[0-9]+", a.pr):
+            die(2, "引数: --pr は PR の番号（{}）".format(a.pr))
+        if not a.pr_branch.strip() or UNSAFE_PATH.search(a.pr_branch):
+            die(2, "引数: --pr-branch が空か、空白などを含む（{!r}）".format(a.pr_branch))
+        if not SHA40.fullmatch(a.pr_head):
+            die(2, "引数: --pr-head は 40 桁の SHA（{}）".format(a.pr_head))
+    elif given:
+        die(2, "引数: PR の前の工程に {} は渡さない".format(", ".join(given)))
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", a.repo or "") or a.repo.startswith("."):
+        die(2, "引数: --repo は repo の名前（{}）".format(a.repo))
+    if not a.rules_dir:
+        # 空のままだと os.path.join が cwd の common.md を読む
+        die(2, "引数: --rules-dir が無い")
+    rules_dir = os.path.expanduser(a.rules_dir)
+    common = read_rules(os.path.join(rules_dir, "common.md"))
+    repo_rules = read_rules(os.path.join(rules_dir, a.repo + ".md"))
+    if not common:
+        die(1, "欠け: 共通の禁止事項（{}）に項目が無い".format(os.path.join(rules_dir, "common.md")))
+
+    branch = current_branch(wt)
+    check_start(wt, steps, a, branch)
+    report = os.path.join(wt, "tmp", "report.md")
+    rc, o, err = er("range", "--file", report)
+    tok = o.split()
+    if rc != 0 or len(tok) != 2 or not re.fullmatch(r"[0-9]+", tok[0]) or not SHA64.fullmatch(tok[1]):
+        die(4, "前提: 報告ファイルの節の数が引けない（range rc={}: {}）".format(rc, one_line(err or o)))
+    # gate は、起動の後（節 since+1 以降・見出しが started 以降）の節だけで工程を数え、節 1〜since の
+    # hash で差し替えを見る。報告ファイルの無い起動で昔の報告ファイルを戻されても、started で数えない
+    mark = {"since": int(tok[0]), "since_hash": tok[1], "branch": branch, "worktree": wt,
+            "started": datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()}
+
+    write_new(out, build_spec(steps, a, goals, dones, common + repo_rules, mark))
+    print(out)
+    print("起動: orca orchestration worker-start --spec-file {} --worktree path:{} --agent <agent>".format(
+        shlex.quote(out), shlex.quote(wt)))
+    return 0
+
+
+# ------------------------------------------------------------ gate
+
+def cmd_gate(a):
+    if not a.spec or not os.path.isfile(a.spec):
+        die(4, "前提: 指示書が無い（{}）".format(a.spec))
+    with open(a.spec, encoding="utf-8") as f:
+        marks = MARK.findall(f.read())
+    if len(marks) != 1:
+        die(2, "引数: 指示書の印の行が {} 個（1 個のはず。worker-spec.py spec が書いた指示書を渡す）".format(len(marks)))
+    steps_text, phase, since, since_hash, started, branch, wt = marks[0]
+    steps = check_steps(steps_text)
+    if phase != phase_of(steps):
+        die(2, "引数: 印の phase（{}）が工程（{}）と合わない".format(phase, steps_text))
+    if not re.fullmatch(r"[0-9]+", since):
+        die(2, "引数: 印の since が整数でない（{}）".format(since))
+    if not SHA64.fullmatch(since_hash):
+        die(2, "引数: 印の since_hash が 64 桁の 16 進でない（{}）".format(since_hash))
+    try:
+        t = datetime.datetime.fromisoformat(started)
+    except ValueError:
+        die(2, "引数: 印の started を ISO 8601 として読めない（{}）".format(started))
+    if t.tzinfo is None:
+        die(2, "引数: 印の started に時差が無い（{}）".format(started))
+    if not branch:
+        die(2, "引数: 印の branch が空")
+    if not os.path.isabs(wt) or not os.path.isdir(wt):
+        die(4, "前提: 印の worktree が無い（{}）".format(wt))
+
+    def where():
+        rc, head, err = git(wt, "rev-parse", "HEAD")
+        return current_branch(wt), head.strip() if rc == 0 else ""
+
+    before = where()
+    if before[0] != branch:
+        die(4, "前提: worktree のブランチ（{}）が指示書の起動時（{}）と違う".format(before[0], branch))
+    kind = kind_of(steps)
+    args = ["check", "--require", ",".join(steps), "--since", since, "--since-hash", since_hash, "--after", started,
+            "--file", os.path.join(wt, "tmp", "report.md")]
+    # 節があるだけでは承認を意味しない（plan-lgtm は中断のときも節を書く）。判定と対象の計画も見る
+    for st, plan in (("plan-lgtm", "plan.md"), ("fix-lgtm-implement", "fix-plan.md")):
+        if st in steps:
+            args += ["--require-lgtm", "{}={}".format(st, os.path.join(wt, "tmp", plan))]
+    if kind == "post":
+        args.append("--remote")  # PR のブランチに push したか（ローカルの HEAD とリモートの head の一致）
+    rc, out, err = er(*args)
+    if where() != before:
+        die(4, "前提: 検査の間に worktree のブランチか HEAD が変わった（{} → {}）".format(before, where()))
+    if rc not in (0, 1):
+        sys.stdout.write(out)
+        sys.stderr.write(err)
+        return rc
+    problems = [l for l in out.splitlines() if l.strip()]
+    if rc == 1 and not problems:
+        # 欠けの行が無くても rc=1 は欠け（evidence-report の出力の形に頼って通さない）
+        problems.append("欠け: check が rc=1 を返した（欠けの行なし）: {}".format(one_line(err)))
+    if kind in ("impl", "post"):
+        grc, st, gerr = git(wt, "status", "--porcelain")
+        if grc != 0:
+            die(4, "前提: git status が失敗した（{}）".format(one_line(gerr)))
+        if st.strip():
+            problems.append("欠け: コミットしていない変更がある（{}）".format(one_line(st)))
+    if problems:
+        for p in problems:
+            print(p)
+        print("欠け: {} 件".format(len(problems)), file=sys.stderr)
+        return 1
+    if kind == "impl":
+        print(NEXT_IMPL)
+        print("  python3 ~/.claude/scripts/worker-spec.py verify-spec --worktree {} --out <依頼文のパス>".format(shlex.quote(wt)))
+    elif kind == "partial":
+        nxt = ORDER[ORDER.index(steps[-1]) + 1]
+        print(NEXT_PARTIAL)
+        print("  次の工程: {}（続きの指示書は --steps {} から始める）".format(nxt, nxt))
+    else:
+        print(NEXT_POST)
+    return 0
+
+
+# ------------------------------------------------------------ verify-spec
+
+def cmd_verify_spec(a):
+    wt = check_worktree(a.worktree)
+    out = check_new_out(a.out)
+    check_outside(out, wt, "依頼文", "未追跡のファイルになり、検証する版が固まらないため")
+    rc, branch, err = git(wt, "symbolic-ref", "--short", "-q", "HEAD")
+    if rc != 0 or not branch.strip():
+        die(4, "前提: detached HEAD（検証するブランチが無い）")
+    branch = branch.strip()
+    rc, head, err = git(wt, "rev-parse", "HEAD")
+    if rc != 0:
+        die(4, "前提: HEAD が引けない（{}）".format(one_line(err)))
+    head = head.strip()
+    report = os.path.join(wt, "tmp", "report.md")
+    if not os.path.isfile(report):
+        die(4, "前提: 報告ファイルが無い（{}）".format(report))
+    rc, st, err = git(wt, "status", "--porcelain")
+    if rc != 0:
+        die(4, "前提: git status が失敗した（{}）".format(one_line(err)))
+    if st.strip():
+        # 未追跡の新しいファイルも見る（新しいファイルだけの実装を、変更の前の HEAD で検証しないため）
+        die(4, "前提: 未コミット・未追跡の変更がある（検証する版が固まっていない）: {}".format(one_line(st)))
+    rc, common, err = git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if rc != 0:
+        die(4, "前提: git-common-dir が引けない（{}）".format(one_line(err)))
+    # orca の --repo は linked worktree のパスを受けない（repo_not_found）。メインチェックアウトのパスを渡す
+    main = os.path.dirname(os.path.realpath(common.strip()))
+
+    tpl = code_block(os.path.join(templates_dir(a), "verify-request.md"))
+    write_new(out, fill(tpl, {"ブランチ": branch, "HEAD の SHA": head, "報告ファイルの絶対パス": report}))
+    print(out)
+    print("起動（2 段）:")
+    print("  1. orca worktree create --repo path:{} --name verify-{} --base-branch {} --no-parent --json".format(
+        shlex.quote(main), head[:8], head))
+    print("  2. 応答の head が {} と一致することを確かめる（違えば起動しない）".format(head))
+    print("  3. orca orchestration worker-start --spec-file {} --worktree path:<1 で作った worktree> --agent claude".format(
+        shlex.quote(out)))
+    return 0
+
+
+# ------------------------------------------------------------ 入口
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        die(2, "引数: " + message)
+
+
+def main(argv):
+    ap = Parser(prog="worker-spec.py")
+    sub = ap.add_subparsers(dest="cmd")
+
+    def common(p):
+        p.add_argument("--templates-dir")
+
+    cp = sub.add_parser("context")
+    common(cp)
+    cp.add_argument("--worktree")
+    cp.add_argument("--mode")
+    cp.add_argument("--title")
+    cp.add_argument("--description")
+    cp.add_argument("--fill", action="append")
+
+    sp = sub.add_parser("spec")
+    common(sp)
+    sp.add_argument("--worktree")
+    sp.add_argument("--out")
+    sp.add_argument("--goal", action="append")
+    sp.add_argument("--done", action="append")
+    sp.add_argument("--steps")
+    sp.add_argument("--rules-dir")
+    sp.add_argument("--repo")
+    sp.add_argument("--pr")
+    sp.add_argument("--pr-branch")
+    sp.add_argument("--pr-head")
+
+    gp = sub.add_parser("gate")
+    common(gp)
+    gp.add_argument("--spec")
+
+    vp = sub.add_parser("verify-spec")
+    common(vp)
+    vp.add_argument("--worktree")
+    vp.add_argument("--out")
+
+    a = ap.parse_args(argv)
+    if a.cmd is None:
+        die(2, "引数: サブコマンドが無い（context・spec・gate・verify-spec）")
+    return {"context": cmd_context, "spec": cmd_spec, "gate": cmd_gate, "verify-spec": cmd_verify_spec}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Stop as e:
+        print(e.msg, file=sys.stderr)
+        sys.exit(e.rc)
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001 — 想定外は python の既定の rc=1（欠け）と取り違えないよう 5 にする
+        print("想定外: {}: {}".format(type(e).__name__, e), file=sys.stderr)
+        sys.exit(5)
