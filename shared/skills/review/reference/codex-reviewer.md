@@ -58,7 +58,7 @@ Codex 上で動いているときも同じように起動する。ラッパー�
 | `unavailable`・`usage` | 未実施（`reason` をそのまま書く） |
 | JSON が読めない・`status` が無い | 未実施（--out が読めない） |
 
-- Codex の指摘は統合ファイルを書く時点で取り込み、後から Codex の結果だけを追記しない。`/review-plan` は `plan-lgtm` が mtime で完了を判定するので、`plan-review.md` 自体も 1 回だけ書く
+- Codex の指摘は統合ファイルを書く時点で取り込み、後から Codex の結果だけを追記しない。`/review-plan` は `plan-review.md` 自体も 1 回だけ書く（人が読むレポートの途中の状態を見せないため。`plan-lgtm` の判定は `tmp/report.md` の review-plan の節で行う）
 - 未実施のときに、Claude で代わりのレビューを作らない。未実施であること自体を記録に残す
 - Codex の指摘は捨てずに全件写す（`/review-plan` でも同じ）。誤りだと根拠（`file_path:L{number}`）で示せる指摘は、区分を Info（`/review-plan` では Note）に下げ、本文に反証を 1 行足して写す。下げた指摘は総合判定に数えない
 - Codex の `verdict` だけで総合判定を決めない。写した指摘に、各 skill の既存の判定基準をそのまま当てる

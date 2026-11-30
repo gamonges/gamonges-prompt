@@ -177,7 +177,7 @@ diff_stats=$(git diff "origin/${base_branch}...HEAD" --stat)
 
 ### Phase 4.5: PR 本文の素材収集
 
-以下 4 つは PR 種別の判定ではなく **Phase 5（PR 本文生成）の前処理**であるため、Phase 4 から分けている。
+以下 5 つは PR 種別の判定ではなく **Phase 5（PR 本文生成）の前処理**であるため、Phase 4 から分けている。
 
 #### 4.5.1 `tmp/` の確定事項との照合
 
@@ -218,6 +218,15 @@ diff_stats=$(git diff "origin/${base_branch}...HEAD" --stat)
 - frontmatter の `head` が HEAD の祖先でなければ（`git merge-base --is-ancestor <head> HEAD` が失敗する。同じ worktree に別の PR のカードが残っている）、カードを使わず、Phase 8 に「カードが別の履歴のもの（<head>）なので使わなかった」と 1 行出す
 - `head` が祖先で `git rev-parse HEAD` と違うときは使い、Phase 8 に「カードが古い（<head> の時点）」と 1 行出す。確認は出さない（人がカードを見てから `/create-pr` を打つこと自体が門で、確認を重ねると中身を読まずに承認する習慣を育てる）
 
+#### 4.5.5 証拠の要約（`## Verification`）
+
+工程の証拠の報告ファイル（`./tmp/report.md`。書式と CLI は `../brief/reference/report.md`）から、PR 本文の `## Verification` を作る。`tmp/` は PR の diff に出ないので、レビュアーが証拠を見られるのは本文の要約だけになる。
+
+1. `./tmp/report.md` が無ければ、`## Verification` に「報告ファイルなし」と書いて進み、Phase 8 で 1 行知らせる（工程の skill を通さない作業もあるので止めない。CLI の有無も問わない）
+2. 在れば、CLI の存在を確かめる（`test -f ~/.claude/scripts/evidence-report.py`）。無ければ「`./setup.sh install` が要る」と報告して止める
+3. `python3 ~/.claude/scripts/evidence-report.py check --summary` を回し（報告ファイルに段 P の節（verify）があれば `--verify` も付ける）、出力をそのまま `## Verification` に入れる。必須の工程は指定しない（`--require` を付けない。オーナーが直接動かす作業では工程がそろうとは限らない。Kaka の worker の工程は Kaka が別に `--require` で確かめる）
+4. rc=1（欠け）なら、欠けを見せて止め、「欠けを `## Verification` に書いたまま作る／キャンセル」を確かめる。rc=3（別のブランチの報告ファイル。前の作業の残骸）なら、正典の「題材の鍵」の手順で「退避（`rotate`）して `## Verification` を作り直す／キャンセル」を確かめる（別のブランチの節を本文に載せない）。rc=2・4・5 は止めて報告する（rc の扱いは正典（`../brief/reference/report.md`）の終了コードの表に従う）
+
 ### Phase 5: Generate PR Description
 
 `.github/PULL_REQUEST_TEMPLATE.md`のフォーマットに従って PR 本文を生成します。
@@ -229,6 +238,7 @@ PR 本文の構成と Notion Page ID の挿入位置は `./reference/pr-descript
 - 目的（複数該当する場合はすべてチェック）
 - 変更点の概要（コミットメッセージと変更ファイルから生成）
 - Phase 4.5 で収集した `## grill 決定からの変更` と `## マージ後 TODO`、動作確認に写す `[マージ前]` の項目（該当時のみ）
+- Phase 4.5.5 の `## Verification`（報告ファイルが無ければ「報告ファイルなし」の 1 行）
 - 意味のカードがあれば（Phase 4.5.4）、「前提」の項目（`- **前提**:`）と、ケースから作る動作確認の項目
 - 単独の PR で処理の流れがある場合（Phase 4.5.3）、本文の先頭（ref 行があればその下）に `./reference/pr-description-template.md` の「全体像ブロック」の形で図を入れる（目印は付けない）。シリーズの PR では入れない
 - Notion Page IDが指定されていた場合、関連リンクにも記載する
@@ -236,6 +246,8 @@ PR 本文の構成と Notion Page ID の挿入位置は `./reference/pr-descript
 関連リンクは手動で追加する必要があることをユーザーに通知します。
 
 ### Phase 6: Create Pull Request
+
+`./tmp/report.md` があるときは、PR を作る前に `python3 ~/.claude/scripts/evidence-report.py check --remote` を回す。PR の中身はリモートのブランチの head で決まる（下の `--head <今のブランチ>`）ので、要約を作ったローカルの HEAD とずれていれば（push していない・別のコミットが載っている）、止めて「push してからやり直す／キャンセル」を確かめる。`check --remote` は節の検査も一緒に回すので、rc=1 のときは stdout の欠けの行を見て、「リモート」を含む行があればこの push のずれ、それ以外は 4.5.5 の手順 4 の rc=1 と同じ扱いにする。rc=3 は 4.5.5 の手順 4 の rc=3 と同じ扱い、rc=2・4・5（`git ls-remote` の失敗・時間切れを含む）は止めて報告する
 
 `gh pr create` は単独の Bash 呼び出しで流す。本文は前の呼び出しで `mktemp`（例: `mktemp -t pr-body`）で作ったファイルに、Phase 5 で組んだ内容を heredoc で書き、出たパスをリテラルで次の呼び出しに書き込んで `--body-file` で渡す（シェル変数は呼び出しをまたがないので、タイトル・ブランチも値を書き込む。対象の repo の作業ツリーには書かない。PR を作った後は消してよい）。push とも分ける（PR を作った後の検査の hook がコマンドを拾い、結果の URL も読みやすいため）。
 
@@ -286,6 +298,7 @@ gh pr view --web
   - シリーズの PR: 登録した段と同期の結果（`../series-sync/SKILL.md` の「同期の手順」の手順 7 の項目: 書いた PR・unchanged・skipped・mismatch・failed・error・plan の DIR）。キャンセルしたなら「後で `/series-sync` を実行すれば全体像が入る」
   - 登録しなかった・できなかった・series.md が無かった: その旨と、後から `/series-sync` で登録・同期する手順
 - 意味のカード（Phase 4.5.4）: 読んだか。`head` が今の HEAD と違えば「カードが古い（<head> の時点）」
+- 証拠の要約（Phase 4.5.5）: 報告ファイルが無かったなら「報告ファイルなし（`## Verification` にそう書いた）」の 1 行。欠けを書いたまま作ったなら、その件数
 - 次のステップ:
   - 関連リンクを追加する
   - 動作確認チェックリストを確認する
