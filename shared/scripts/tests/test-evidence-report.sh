@@ -59,6 +59,11 @@ assert_has() {  # $1=名前 $2=本文 $3=含むべき語
 assert_not_has() {  # $1=名前 $2=本文 $3=含まないはずの語
     if [[ "$2" != *"$3"* ]]; then pass "$1"; else fail "${1}（「${3}」がある）: ${2:0:400}"; fi
 }
+# count_outside_fence: コードフェンス（行頭の ```）の外で、行全体が $2 に一致する行の数を出す
+# （正典の見出しと、返す形の雛形の同じ見出しを見分けるため）
+count_outside_fence() {  # $1=ファイル $2=行
+    awk -v want="$2" '/^```/{f=!f;next} !f && $0==want{n++} END{print n+0}' "$1"
+}
 assert_same_file() {  # $1=名前 $2=前の写し $3=今のファイル
     if cmp -s "$2" "$3"; then pass "$1"; else fail "${1}（ファイルが変わった）"; fi
 }
@@ -895,8 +900,17 @@ wiring() {
         assert_has "$src が $ref を指す" "$(cat "$SK/$src")" "$ref"
         if [[ -f "$(dirname "$SK/$src")/$ref" ]]; then pass "$src から $ref が解ける"; else fail "$src から $ref が解けない"; fi
     done
-    assert_has "ask が 4 問の答えの節を書く" "$(cat "$SK/ask/SKILL.md")" "## プロならここまで"
-    assert_has "sharpen が 4 問の節を持つ" "$(cat "$SK/sharpen/SKILL.md")" "## 4 問"
+    # 見出しの語は手順の文と雛形にも出るので、行全体の一致で縛る（1 か所を消したら落ちるように）
+    if grep -q -x -F -e "## プロならここまで" "$SK/ask/SKILL.md"; then pass "ask が 4 問の答えの節を書く（雛形の行）"; else fail "ask の雛形に ## プロならここまで の行が無い"; fi
+    # sharpen の ## 4 問 は正典の見出しと、コードフェンスの中の返す形の雛形の 2 か所にある。ask が読むのは正典の見出し
+    if [[ "$(count_outside_fence "$SK/sharpen/SKILL.md" "## 4 問")" == 1 ]]; then pass "sharpen が 4 問の節を持つ（フェンスの外の見出し）"; else fail "sharpen のフェンスの外に ## 4 問 の見出しが 1 つでない"; fi
+    assert_has "ask が事実確認型にも毎回当てると書く" "$(cat "$SK/ask/SKILL.md")" "事実確認型の軽い問いにも毎回当てる"
+    assert_has "design が ask の 4 問の出典を書く" "$(cat "$SK/design/SKILL.md")" "（ask の 4 問から）"
+    # reframe は自身で試作せず、試作して確かめる候補を添える（/reframe は会話に返すだけ）。手順 4 の行で見る
+    local rf4; rf4="$(grep -F -e '4. **書き直し**' "$SK/reframe/SKILL.md")"
+    assert_has "reframe の手順 4 が試作の候補を添える" "$rf4" "試作して確かめる候補"
+    assert_not_has "reframe の手順 4 で自身が試作しない" "$rf4" "試作して推す（"
+    assert_has "grill が段 P のやり直しを書く" "$(cat "$SK/grill/SKILL.md")" "段 P をやり直す必要がある"
     # grill は証拠の節の rc≠0 で止めない（決定は grill.md にあり、明示中断は即終了の契約）。正典の表の下の例外と、grill の段落
     assert_has "report.md が grill の例外を書く" "$(cat "$SK/brief/reference/report.md")" "grill だけは、append の rc が 0 以外"
     assert_has "report.md の grill の例外は止めず問いも足さない" "$(cat "$SK/brief/reference/report.md")" "でも止めず、問いも足さない"

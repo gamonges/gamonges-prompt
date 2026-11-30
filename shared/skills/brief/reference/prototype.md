@@ -1,6 +1,6 @@
 # 試作して推すの正典
 
-ask・grill・design・`/sharpen`・`/reframe` と、Kaka の worker の指示書（工程の節の試作の行）が、このファイルをパスで読む。規則の本文はここだけに置き、読む側は再宣言しない（Codex の常時の指示を増やさないため。AGENTS.md・global-rules には書かない）。
+ask・grill・design と、Kaka の worker の指示書（工程の節の試作の行）が、試作の規則としてこのファイルをパスで読む。`/sharpen`・`/reframe` は自身では試作せず（出力は会話だけ）、書き直した依頼文・説明から試作の候補としてこのファイルを指す。規則の本文はここだけに置き、読む側は再宣言しない（Codex の常時の指示を増やさないため。AGENTS.md・global-rules には書かない）。
 
 ## 1. 既定
 

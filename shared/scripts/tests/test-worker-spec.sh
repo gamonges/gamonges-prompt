@@ -93,6 +93,12 @@ assert_proto_line() {  # $1=名前 $2=指示書の本文
     jl="$(printf '%s\n' "$2" | grep -n -F -e '自分で仮決定しない' | head -1 | cut -d: -f1)"
     if [[ -z "$pl" ]]; then fail "$1 試作の行が無い"; return; fi
     pass "$1 試作の行がある"
+    # 効果の測定は worker の完了報告の「試作 N 件」から数える（D-11）。同じ行に書く（別の行の語で通さない）
+    if printf '%s\n' "$2" | grep -F -e '試作の中の選択' | grep -F -e 'brief/reference/prototype.md' | grep -q -F -e '『試作 N 件・推した案』'; then
+        pass "$1 試作の行が試作 N 件の報告を求める"
+    else
+        fail "$1 試作の行が試作 N 件の報告を求めていない"
+    fi
     if [[ -n "$jl" && "$pl" -lt "$jl" ]]; then pass "$1 試作の行が判断の行より前"; else fail "$1 試作の行（${pl}）が判断の行（${jl:-無し}）より前でない"; fi
 }
 
@@ -1175,8 +1181,9 @@ wiring() {
     assert_has "worker-launch の禁止事項に push を書かない" "$T" "push の行を書かない"
     # 試作の行が指す正典（D-5・D-6）と、完了条件の 4 問目（D-10 K-c）
     if [[ -f "$TPL/prototype.md" ]]; then pass "prototype.md がある"; else fail "prototype.md が無い"; fi
-    assert_has "worker-launch が試作の正典を指す" "$T" "./prototype.md"
-    assert_has "worker-launch が完了条件の 4 問目を書く" "$T" "4 問目"
+    # 語は他の行にも出るので、行で縛る（1 か所を消したら落ちるように）
+    assert_has "worker-launch が試作の行の正典を指す" "$(printf '%s\n' "$T" | grep -F -e '工程の節には、試作の行が常に入る')" "./prototype.md"
+    if printf '%s\n' "$T" | grep -q -e '^- 完了条件の 4 問目:'; then pass "worker-launch が完了条件の 4 問目を書く"; else fail "worker-launch に - 完了条件の 4 問目: の行が無い"; fi
     assert_has "worker-request.md がある" "$(cat "$TPL/worker-request.md")" "<!-- worker-spec: steps={工程の一覧}"
     T="$(cat "$RP")"
     assert_has "report.md の段 P が verify-spec を指す" "$T" "worker-spec.py verify-spec"

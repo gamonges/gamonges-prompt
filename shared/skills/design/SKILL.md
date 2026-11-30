@@ -113,6 +113,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 
   > 詳細テンプレートと BAD/GOOD 例は `./reference/phase-details.md` の「構造的欠陥防止チェックリスト」を参照。軽微な計画 / 該当しない場合は各項目「該当なし」と明記して OK。
 - [ ] **試作して推す**: 実験で決められる設計の選択は試作・計測して推す案を決める（`../brief/reference/prototype.md`）。結果は「検討した代替案」と証拠の節の主張へ
+- [ ] **ask の 4 問の出典**: `tmp/research.md` の「プロならここまで」の答えを plan に入れたら、該当箇所に「（ask の 4 問から）」と書く（効果の測定で数える。`../brief/reference/prototype.md` の 8）
 - [ ] **確信度評価**（high / medium / low + low には検証ステップを必須記述）
 
 ### フェーズ 5: plan.md の出力

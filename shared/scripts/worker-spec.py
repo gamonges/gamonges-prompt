@@ -623,7 +623,8 @@ def build_spec(steps, a, goals, dones, rules, mark):
     proc.append("- 試作は既定。実験で決められる選択は、使い捨ての worktree の subagent で並行に試作・計測して、推す案を添えてよい"
                 "（3〜4 本まで・重い処理は heavy-lock の中。正典は skills の brief/reference/prototype.md"
                 "（Claude は ~/.claude/skills/、Codex は ~/.agents/skills/ の下））。"
-                "試作の中の選択（何をどう試すか・何本回すか）は判断に当たらないので聞かずに進めてよい")
+                "試作の中の選択（何をどう試すか・何本回すか）は判断に当たらないので聞かずに進めてよい。"
+                "完了報告に『試作 N 件・推した案』を書く（試作しなかったときも『試作 0 件』と書く）")
     proc.append("- 判断が要るときは、注入された指示にある質問の手段で聞いて返事を待つ。自分で仮決定しない")
     if kind == "impl":
         proc.append("- implement が終わったら止めて完了を報告する。PR は作らない（オーナーが /create-pr を打つ）。"
