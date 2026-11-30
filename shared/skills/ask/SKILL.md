@@ -172,3 +172,7 @@ status: stable
 - [ ] 具体的なファイルパスと行番号を付記する
 - [ ] 必要に応じてコードスニペットや例を含める
 - [ ] 確認できた事実と推測を照合度ラベルで区別する
+
+### フェーズ 5: 証拠の節
+
+`tmp/research.md` を書いたら、`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill ask --artifact tmp/research.md …` で `tmp/report.md` に節を足す。主張は research.md の照合度ラベルつきの主な主張から 1〜5 個、回したコマンド（rg・git など）は `--cmd`・`--rc` で（回していなければ `--no-cmd`）、未確認は research.md の「未確認事項」から写す。終了コードの扱いは正典の表に従う

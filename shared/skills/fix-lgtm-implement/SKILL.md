@@ -37,11 +37,13 @@ description: fix で修正計画を作成し、review-plan と revise を LGTM �
 
 ### フェーズ 3: 実装
 
-- `plan-lgtm` の完了報告に加え、`./tmp/plan-review.md` を Read ツールで読み「総合判定」フィールドが `LGTM` であることを直接確認する（`plan-lgtm` 内部の判定方式と同じく、完了報告の自然文だけに頼らない決定的な確認）
+- `plan-lgtm` の完了報告に加え、`python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan ./tmp/fix-plan.md` の出力が `LGTM` であることを直接確認する（`plan-lgtm` が抜けるときに書く節で、対象の計画の hash が今の fix-plan.md と一致するもの。書式は `../brief/reference/report.md`。完了報告の自然文にも、ファイルの更新時刻にも頼らない）。`./tmp/plan-review.md` の「総合判定」も読み、食い違えば `implement` へ進まず両方を報告する。スクリプトが無い（`test -f ~/.claude/scripts/evidence-report.py` が偽）なら「`./setup.sh install` が要る」と報告して止める
 - 上記が確認できた場合のみ、`Skill` ツールで `implement`（引数 `./tmp/fix-plan.md`）を呼び出す
 - `plan-lgtm` が反復上限到達・要再設計・ユーザー中断等で `LGTM` に至らず終了した場合は、**`implement` へは進まず**その時点の状態をそのままユーザーに報告して終了する
 
 ### フェーズ 4: 完了報告
+
+報告の前に、`python3 ~/.claude/scripts/evidence-report.py append --skill fix-lgtm-implement --artifact ./tmp/fix-plan.md --plan ./tmp/fix-plan.md --verdict <plan-lgtm の最終判定> …` で `tmp/report.md` に束ねの節を足す（内側の `implement`・`plan-lgtm` もそれぞれ自分の節を書く。ここは 3 つをまとめた結果）。コマンドは implement が最後に回したテストの要約、回していなければ `--no-cmd`。終了コードの扱いは正典の表に従う
 
 `fix`/`plan-lgtm`/`implement` それぞれの実施結果をまとめて報告する:
 

@@ -167,6 +167,8 @@ UI 変更がある場合は Phase 6 のレビュー観点に「WCAG 2.1 AA 準�
 - `./tmp/step-*` ファイルを削除する（一時的なエージェント出力）
 - `./tmp/plan.md` は保持する
 
+**証拠の節**: 報告の前に、`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill implement --artifact <変えた主なファイル> … --cmd <コマンド> --rc <終了コード> …` で `tmp/report.md` に節を足す。コマンドは、Phase 4 の最終検証と Phase 6 の修正の後に**最後に**回したテスト・lint と、その終了コード（途中で落ちて直したものは最後の結果だけ）。主張は受入条件ごとに、何で確かめたか。未確認は手動に委ねた検査（typecheck など）と残存課題から書く。終了コードの扱いは正典の表に従う
+
 **報告フォーマット**: 以下の項目を含む `## 実装完了報告` を出力する:
 
 - 実装サマリー（ステップ数、レビューサイクル回数（3.3 でセルフレビューを回したステップ数と各巡数・Phase 6 の巡数））

@@ -37,7 +37,7 @@ description: fix で修正計画を作成し、review-plan と revise を LGTM �
 
 ### フェーズ 3: 完了報告
 
-`plan-lgtm` の完了報告に加え、`./tmp/plan-review.md` を Read ツールで読み「総合判定」フィールドを直接確認する（`plan-lgtm` 内部の判定方式と同じく、完了報告の自然文だけに頼らない決定的な確認）。
+`plan-lgtm` の完了報告に加え、`python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan ./tmp/fix-plan.md` の出力で判定を直接確認する（`plan-lgtm` が抜けるときに `tmp/report.md` に書く節で、対象の計画の hash が今の fix-plan.md と一致するもの。書式は `../brief/reference/report.md`。完了報告の自然文にも、ファイルの更新時刻にも頼らない）。`./tmp/plan-review.md` の「総合判定」も読み、食い違えば両方を報告する。スクリプトが無い（`test -f ~/.claude/scripts/evidence-report.py` が偽）なら「`./setup.sh install` が要る」と報告する。
 
 その上で以下をまとめて報告する:
 

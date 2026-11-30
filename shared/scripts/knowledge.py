@@ -37,6 +37,8 @@ TYPES = [
     ("Research", "research.md"),
     ("Grill Session", "grill.md"),
     ("Business Scenario", "scenario.md"),
+    ("Evidence Report", "report.md"),
+    ("Evidence Report", "report-*.md"),
     ("ADR", "adr.md"),
     ("ADR Sources", "adr-sources.md"),
     # adr-*.md の glob にしない（tmp/adr-b.md など既存の名前を ADR Review と推定してしまう）
