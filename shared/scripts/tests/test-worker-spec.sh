@@ -86,6 +86,15 @@ assert_same_file() {  # $1=名前 $2=前の写し $3=今のファイル
 count_of() {  # $1=本文 $2=行
     printf '%s\n' "$1" | grep -c -x -F -e "$2"
 }
+# assert_proto_line: 工程の節に試作の行があり、判断の行（自分で仮決定しない）より前にある（D-6・D-9）
+assert_proto_line() {  # $1=名前 $2=指示書の本文
+    local pl jl
+    pl="$(printf '%s\n' "$2" | grep -n -F -e '試作の中の選択' | grep -F -e 'brief/reference/prototype.md' | head -1 | cut -d: -f1)"
+    jl="$(printf '%s\n' "$2" | grep -n -F -e '自分で仮決定しない' | head -1 | cut -d: -f1)"
+    if [[ -z "$pl" ]]; then fail "$1 試作の行が無い"; return; fi
+    pass "$1 試作の行がある"
+    if [[ -n "$jl" && "$pl" -lt "$jl" ]]; then pass "$1 試作の行が判断の行より前"; else fail "$1 試作の行（${pl}）が判断の行（${jl:-無し}）より前でない"; fi
+}
 
 N=0
 # new_repo: feat/x のブランチとコミット 1 つを持つ repo を作り、R にパスを置いて cd する。
@@ -207,6 +216,7 @@ run_all() {
     assert_has "spec 工程 すべて通す" "$T" "書いた順にすべて通す。省かない・別のやり方で代えない・順を入れ替えない"
     assert_has "spec 工程 既知" "$T" "既知と質問は tmp/context.md にある"
     assert_has "spec 工程 判断は聞く" "$T" "自分で仮決定しない"
+    assert_proto_line "spec impl" "$T"
     assert_has "spec 工程 implement の後に止める" "$T" "implement が終わったら止めて完了を報告する。PR は作らない"
     assert_has "spec 禁止 push しない" "$T" "- push しない（PR の前の工程）"
     assert_has "spec 禁止 force push" "$T" "- force push をしない"
@@ -242,6 +252,7 @@ run_all() {
     assert_not_has "spec 前で終わる コミットの行が無い" "$T" "変更をコミットした"
     assert_not_has "spec 前で終わる implement の行が無い" "$T" "implement が終わったら"
     assert_has "spec 前で終わる ask の引数" "$T" "1. \`/ask ./tmp/context.md\`"
+    assert_proto_line "spec partial" "$T"
 
     # 渡した値に置換子と同じ語があっても、置き換えの対象にしない
     spec_pre ask --goal "{禁止事項} という語を含む目標"
@@ -265,6 +276,8 @@ run_all() {
     assert_has "spec PR の後 コミットの行" "$T" "変更をコミットした"
     assert_has "spec PR の後 push の完了条件" "$T" "- PR のブランチ \`feat/x\` に push した"
     assert_has "spec PR の後 印" "$T" "phase=post-pr"
+    assert_proto_line "spec post" "$T"
+    assert_has "spec PR の後 判断は聞く" "$T" "自分で仮決定しない"
     # PR の後の引数の欠け（1 つずつ）
     local miss
     for miss in pr pr-branch pr-head; do
@@ -1160,6 +1173,10 @@ wiring() {
         assert_has "worker-launch の次の一手の表が gate の文と同じ: ${n:0:20}" "$T" "$n"
     done
     assert_has "worker-launch の禁止事項に push を書かない" "$T" "push の行を書かない"
+    # 試作の行が指す正典（D-5・D-6）と、完了条件の 4 問目（D-10 K-c）
+    if [[ -f "$TPL/prototype.md" ]]; then pass "prototype.md がある"; else fail "prototype.md が無い"; fi
+    assert_has "worker-launch が試作の正典を指す" "$T" "./prototype.md"
+    assert_has "worker-launch が完了条件の 4 問目を書く" "$T" "4 問目"
     assert_has "worker-request.md がある" "$(cat "$TPL/worker-request.md")" "<!-- worker-spec: steps={工程の一覧}"
     T="$(cat "$RP")"
     assert_has "report.md の段 P が verify-spec を指す" "$T" "worker-spec.py verify-spec"

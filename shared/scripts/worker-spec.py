@@ -618,6 +618,12 @@ def build_spec(steps, a, goals, dones, rules, mark):
         proc.append("- 既知と質問は tmp/context.md にある")
     elif kind != "post":
         proc.append("- 計画は tmp/plan.md にある（前の工程の成果物）")
+    # 判断の行の前に「判断に当たらない」範囲を定義する（判断の行は変えない）。worker の前置きは subagent を
+    # task が求めたときだけ許すので、この行が試作の subagent の許可を兼ねる。パスは ~/.claude と ~/.agents の両方の下にある
+    proc.append("- 試作は既定。実験で決められる選択は、使い捨ての worktree の subagent で並行に試作・計測して、推す案を添えてよい"
+                "（3〜4 本まで・重い処理は heavy-lock の中。正典は skills の brief/reference/prototype.md"
+                "（Claude は ~/.claude/skills/、Codex は ~/.agents/skills/ の下））。"
+                "試作の中の選択（何をどう試すか・何本回すか）は判断に当たらないので聞かずに進めてよい")
     proc.append("- 判断が要るときは、注入された指示にある質問の手段で聞いて返事を待つ。自分で仮決定しない")
     if kind == "impl":
         proc.append("- implement が終わったら止めて完了を報告する。PR は作らない（オーナーが /create-pr を打つ）。"

@@ -454,6 +454,9 @@ BADEOF
     # 知らない skill の節
     sed -e 's/^## implement — /## nosuch — /' "$BASE/ck.good" >tmp/report.md
     er check; assert_rc "check 知らない skill の節 rc=1" 1; assert_has "check 知らない skill 理由" "$OUT" "知らない skill"
+    # grill の節は知っている skill として数える（grill の証拠の節。KNOWN にだけ足す）
+    sed -e 's/^## implement — /## grill — /' "$BASE/ck.good" >tmp/report.md
+    er check; assert_rc "check grill の節 rc=0" 0; assert_not_has "check grill の節は知らない skill でない" "$OUT" "知らない skill"
     # 見出しの日時を読めない
     sed -E 's/^## implement — [^ ]+ — /## implement — きのう — /' "$BASE/ck.good" >tmp/report.md
     er check; assert_rc "check 見出しの日時を読めない rc=1" 1; assert_has "check 日時 理由" "$OUT" "日時を読めない"
@@ -531,6 +534,10 @@ BADEOF
     cp "$BASE/vp.good" tmp/report.md
     ok_append review
     er check --verify; assert_rc "check --verify PASS の後に節を足した rc=1" 1; assert_has "check --verify 後の節 理由" "$OUT" "段 P の後"
+    # 段 P の後に grill を回しても同じ（grill の節も段 P のやり直しを求める）
+    cp "$BASE/vp.good" tmp/report.md
+    ok_append grill
+    er check --verify; assert_rc "check --verify PASS の後に grill を足した rc=1" 1; assert_has "check --verify 後の grill 理由" "$OUT" "段 P の後に証拠の節が足された（grill）"
     # PASS の後にコミットする（HEAD が変わる）
     cp "$BASE/vp.good" tmp/report.md
     echo c >c.txt; git add c.txt; git commit -q -m c
@@ -592,6 +599,12 @@ for _ in range(100):
     assert_has "summary 工程の節の有無" "$OUT" "implement"
     assert_has "summary コマンドと終了コード" "$OUT" "echo ok"
     assert_has "summary 全文の場所" "$OUT" "tmp/report.md"
+    # grill は append でき、要約の工程の表（STANDARD）には出ない
+    er append --skill grill --artifact a.txt --no-cmd --claim "[Read] 試作 2 本を回した（tmp/proto/x-a-1.sh、rc=0）" --unverified なし
+    assert_rc "append grill rc=0" 0
+    er check --summary
+    assert_rc "summary grill の節があっても rc=0" 0
+    assert_not_has "summary 工程の表に grill の行が無い" "$OUT" "| grill |"
     sed -e 's/ → 終了コード 0$//' tmp/report.md >"$BASE/sm.tmp" && cp "$BASE/sm.tmp" tmp/report.md
     er check --summary
     assert_rc "summary 欠けがあると rc=1" 1
@@ -857,7 +870,7 @@ PYEOF
 wiring() {
     LABEL="配線 "
     local f
-    for f in ask design review-plan implement review plan-lgtm fix-lgtm-implement; do
+    for f in ask design review-plan implement review plan-lgtm fix-lgtm-implement grill; do
         local t; t="$(cat "$SK/$f/SKILL.md")"
         assert_has "$f が CLI を呼ぶ" "$t" "evidence-report.py"
         assert_has "$f が正典を参照する" "$t" "brief/reference/report.md"
@@ -872,6 +885,22 @@ wiring() {
     assert_not_has "stage-type の plan-lgtm の行に旧判定が残っていない" "$(grep '^| plan-lgtm |' "$SK/series-run/reference/stage-type.md")" "plan.md より新しい"
     assert_has "create-pr が check --summary を回す" "$(cat "$SK/create-pr/SKILL.md")" "check --summary"
     assert_has "create-pr が check --remote を回す" "$(cat "$SK/create-pr/SKILL.md")" "check --remote"
+    # 試作の正典・4 問・reframe への参照（D-5・D-7・D-8）。参照元のディレクトリから解いたパスが実在する（壊れても何も失敗しない配線）
+    local pair src ref
+    for pair in "ask/SKILL.md|../brief/reference/prototype.md" "grill/SKILL.md|../brief/reference/prototype.md" \
+        "design/SKILL.md|../brief/reference/prototype.md" "sharpen/SKILL.md|../brief/reference/prototype.md" \
+        "reframe/SKILL.md|../brief/reference/prototype.md" "ask/SKILL.md|../sharpen/SKILL.md" \
+        "brief/reference/modes/concept.md|../../../reframe/SKILL.md"; do
+        src="${pair%%|*}"; ref="${pair#*|}"
+        assert_has "$src が $ref を指す" "$(cat "$SK/$src")" "$ref"
+        if [[ -f "$(dirname "$SK/$src")/$ref" ]]; then pass "$src から $ref が解ける"; else fail "$src から $ref が解けない"; fi
+    done
+    assert_has "ask が 4 問の答えの節を書く" "$(cat "$SK/ask/SKILL.md")" "## プロならここまで"
+    assert_has "sharpen が 4 問の節を持つ" "$(cat "$SK/sharpen/SKILL.md")" "## 4 問"
+    # grill は証拠の節の rc≠0 で止めない（決定は grill.md にあり、明示中断は即終了の契約）。正典の表の下の例外と、grill の段落
+    assert_has "report.md が grill の例外を書く" "$(cat "$SK/brief/reference/report.md")" "grill だけは、append の rc が 0 以外"
+    assert_has "report.md の grill の例外は止めず問いも足さない" "$(cat "$SK/brief/reference/report.md")" "でも止めず、問いも足さない"
+    assert_has "grill が rc≠0 でも止めず問いも足さない" "$(cat "$SK/grill/SKILL.md")" "でも止めず問いも足さず、「証拠の節を書けなかった"
     assert_has "create-pr の雛形に Verification" "$(cat "$SK/create-pr/reference/pr-description-template.md")" "## Verification"
     assert_has "正典がスクリプトの存在の確認を書く" "$(cat "$SK/brief/reference/report.md")" "test -f ~/.claude/scripts/evidence-report.py"
     # CLI を呼ぶすべての skill が、呼ぶ前の存在の確認と、正典の終了コードの表を書く
