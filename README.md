@@ -260,7 +260,7 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 - **動いたかの確かめ方**: 成功は無音なので、`tail -n 2 ~/.claude/logs/pr-local-checks.jsonl` で直近の回を見る（設定のファイル名の大文字小文字・origin の不一致で発火していないときは、行が増えない）
 - **止める**: `mkdir -p ~/.local/state/pr-local-checks && touch ~/.local/state/pr-local-checks/disabled`
 - **ベースでは流さない**。型エラーには、PR の差分のファイルかどうかの印だけを付ける（差分の外のエラーはベースから来ていることがある）
-- **拾わない形**: `bash -c`・`eval` の中、読めない `cd`（変数・置換・`-`・`~user`・サブシェルやパイプの中の cd など）の後、heredoc の本文の中、`cd` のあるコマンドの `$(...)` の中。create-pr・stack-pr-submit は `gh pr create` / `gh stack submit` を単独の Bash 呼び出しで流す
+- **拾わない形**: `bash -c`・`eval` の中、読めない `cd`（変数・置換・`-`・`~user`・サブシェル・パイプ・バックグラウンドの中の cd、`pushd`・`popd` など）の後、heredoc の本文とコメントの中、`cd` のあるコマンドの `$(...)` の中、`env`・`nohup` などのラッパーの後（`{`・`if`・`then`・`do`・`!`・`time`・`command` などの先頭語は外して読む）。create-pr・stack-pr-submit は `gh pr create` / `gh stack submit` を単独の Bash 呼び出しで流す
 - **既知の誤発火**: 実行されたかは判定しないので、実行されなかった `gh pr create` の後に同じ repo の PR の URL が出ると発火する（`false && gh pr create; gh pr view` など）。URL・origin・設定の 3 判定に任せている
 - **ロックの前提**: ロックは検査対象のブランチの版で走る。ロックが環境変数（CI など）でロックをやめる作りなら、その変数を持ったセッションでは同時に 1 組の保証が外れる
 - **設定の値の注意**: 値の中の ` #` 以降はコメントとして落ちる（コマンドに ` #` を含めない）

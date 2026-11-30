@@ -315,7 +315,7 @@ run_hook "$(pr_input 'gh pr  create --fill')"
 assert_eq "T2-P13 空白 2 つの gh pr  create を拾う" "create" "$(jq_end .trigger)"
 new_case
 run_hook "$(pr_input "$(printf 'gh\tpr\tcreate --fill')")"
-assert_eq "T2-P13 タブで区切った gh pr create を拾う" "create" "$(jq_end .trigger)"
+assert_eq "T2-P14 タブで区切った gh pr create を拾う" "create" "$(jq_end .trigger)"
 
 # 本文を置換の中の heredoc で渡す形（旧判定が拾っていた形。置換の中の本文を除いた後に区切りを読み違えない）
 new_case
@@ -331,7 +331,7 @@ run_hook "$(pr_input "B=\"\$(cat <<'EOF'
 本文 (x) ; y)
 EOF
 )\" && gh pr create --title t --body \"\$B\"")"
-assert_eq "T2-P15b 置換の中の heredoc の後ろの gh pr create を拾う" "create" "$(jq_end .trigger)"
+assert_eq "T2-P16 置換の中の heredoc の後ろの gh pr create を拾う" "create" "$(jq_end .trigger)"
 new_case
 add_wt2
 run_hook "$(input_json "cd wt2 && gh pr create --fill" 'https://github.com/o/r/pull/12' "$C")"
@@ -339,23 +339,61 @@ assert_eq "T2-P17 相対パスの cd は今の場所から解決する" "other" 
 new_case
 add_wt2
 run_hook "$(pr_input "cd ~/../wt2 && gh pr create --fill")"
-assert_eq "T2-P17 ~/ の cd は HOME から解決する" "other" "$(jq_end .branch)"
+assert_eq "T2-P18 ~/ の cd は HOME から解決する" "other" "$(jq_end .branch)"
 new_case
 add_wt2
 run_hook "$(pr_input "cd $C/wt2 >/dev/null 2>&1 && gh pr create --fill")"
-assert_eq "T2-P18 リダイレクトの & は区切りにしない（cd を読める）" "other" "$(jq_end .branch)"
+assert_eq "T2-P19 リダイレクトの & は区切りにしない（cd を読める）" "other" "$(jq_end .branch)"
 new_case
 add_wt2
 run_hook "$(pr_input "cd $C/wt2 && gh pr create --fill; cd $C_REPO && gh pr create --fill")"
-assert_eq "T2-P19 両方の候補が合うときは最初の候補を採る" "other" "$(jq_end .branch)"
+assert_eq "T2-P20 両方の候補が合うときは最初の候補を採る" "other" "$(jq_end .branch)"
 new_case
 run_hook "$(pr_input "x=\$(cd /tmp && pwd); gh pr create --fill")"
-assert_eq "T2-P16 置換の中の cd は外の場所を変えない" "create" "$(jq_end .trigger)"
+assert_eq "T2-P21 置換の中の cd は外の場所を変えない" "create" "$(jq_end .trigger)"
+
+# pos_create: 新しい fixture で流し、trigger=create を確かめる（$1=名前 $2=command）
+pos_create() {
+    new_case
+    run_hook "$(pr_input "$2")"
+    assert_eq "$1" "create" "$(jq_end .trigger)"
+}
+# シェルのコメント: 語の先頭の # から行末は読まない（中の ' や << を引用・heredoc と読まない）
+pos_create "T2-P22 コメントの ' の後ろの行の gh pr create を拾う" "# don't do this
+gh pr create --fill"
+pos_create "T2-P23 空白の直後のコメントを読み飛ばす" "echo x # it's
+gh pr create --fill"
+pos_create "T2-P24 改行の直後のコメントを読み飛ばす" "echo x
+# it's
+gh pr create --fill"
+pos_create "T2-P25 コメントの中の << を heredoc と読まない" "# see <<EOF
+gh pr create --fill"
+pos_create "T2-P26 ; の直後のコメントを読み飛ばす" "echo x;# it's
+gh pr create --fill"
+pos_create "T2-P27 語の途中の # はコメントでない" 'echo a#b; gh pr create --fill'
+pos_create "T2-P28 \$# はコメントでない" 'echo $#; gh pr create --fill'
+pos_create "T2-P29 引用の中の # はコメントでない" "echo '# x'; gh pr create --fill"
+# 複合コマンドの先頭語・builtin・command・time は外す
+pos_create "T2-P30 { } の中の gh pr create を拾う" '{ gh pr create --fill; }'
+pos_create "T2-P31 if の then の後の gh pr create を拾う" 'if true; then gh pr create --fill; fi'
+pos_create "T2-P32 while の do の後の gh pr create を拾う" 'while true; do gh pr create --fill; done'
+pos_create "T2-P33 ! の後の gh pr create を拾う" '! gh pr create --fill'
+pos_create "T2-P34 time の後の gh pr create を拾う" 'time gh pr create --fill'
+pos_create "T2-P35 command の後の gh pr create を拾う" 'command gh pr create --fill'
+pos_create "T2-P36 builtin の後の gh pr create を拾う" 'builtin gh pr create --fill'
+pos_create "T2-P37 elif の then の後の gh pr create を拾う" 'if false; then :; elif gh pr create --fill; then :; fi'
+pos_create "T2-P38 else の後の gh pr create を拾う" 'if false; then :; else gh pr create --fill; fi'
+pos_create "T2-P39 until の後の gh pr create を拾う" 'until gh pr create --fill; do :; done'
+pos_create "T2-P40 VAR= の後の time の後の gh pr create を拾う" 'FOO=1 time gh pr create --fill'
+new_case
+add_wt2
+run_hook "$(pr_input "{ cd $C/wt2 && gh pr create --fill; }")"
+assert_eq "T2-P41 { } の中の cd は外に効く" "other" "$(jq_end .branch)"
 
 # 3 判定（URL・origin・設定）に任せた既知の誤発火: 実行されなかった create の後に同じ repo の URL が出ると発火する
 new_case
 run_hook "$(pr_input 'false && gh pr create --fill; gh pr view')"
-assert_eq "T2-P14 実行されなかった create の後に同じ repo の URL が出ると発火する（既知の誤発火）" "create" "$(jq_end .trigger)"
+assert_eq "T2-P42 実行されなかった create の後に同じ repo の URL が出ると発火する（既知の誤発火）" "create" "$(jq_end .trigger)"
 
 # --- T2-N（続き）: 拾わない形 ---
 new_case; neg "heredoc の本文だけ" "$(pr_input "cat > f <<'EOF'
@@ -368,6 +406,11 @@ new_case; add_wt2; neg "サブシェルの cd" "$(pr_input "(cd $C/wt2); gh pr c
 new_case; add_wt2; neg "パイプの中の cd" "$(pr_input "cd $C/wt2 | true; gh pr create --fill")"
 new_case; neg "読めない cd の後に読める cd が来ても拾わない" "$(pr_input "cd - && cd $C_REPO && gh pr create --fill")"
 new_case; add_wt2; neg "バックグラウンドの cd" "$(pr_input "cd $C/wt2 & gh pr create --fill")"
+new_case; neg "コメントの中だけ" "$(pr_input "# gh pr create --fill
+gh pr view")"
+new_case; add_wt2; neg "pushd は読めない cd" "$(pr_input "pushd $C/wt2 && gh pr create --fill")"
+new_case; neg "popd は読めない cd" "$(pr_input 'popd && gh pr create --fill')"
+new_case; neg "nohup の後は拾わない" "$(pr_input 'nohup gh pr create --fill')"
 new_case; add_wt2; neg "置換の中の候補と外の cd" "$(pr_input "cd $C/wt2 && url=\$(gh pr create --fill)")"
 # python3 が使えないときは、最初のセグメントだけを見る（stderr を出さない）
 for py in /nonexistent/python3 false; do
@@ -377,10 +420,10 @@ for py in /nonexistent/python3 false; do
     assert_eq "T2-N python3 が使えない（${py}）: stderr 空" "" "$ERR"
     new_case
     run_hook "$(pr_input 'gh pr create --fill')" PR_LOCAL_CHECKS_PYTHON="$py"
-    assert_eq "T2-P python3 が使えない（${py}）: 素の gh pr create は拾う" "create" "$(jq_end .trigger)"
+    assert_eq "T2-P43 python3 が使えない（${py}）: 素の gh pr create は拾う" "create" "$(jq_end .trigger)"
     new_case
     run_hook "$(pr_input 'gh pr  create --fill')" PR_LOCAL_CHECKS_PYTHON="$py"
-    assert_eq "T2-P python3 が使えない（${py}）: 空白 2 つも拾う" "create" "$(jq_end .trigger)"
+    assert_eq "T2-P44 python3 が使えない（${py}）: 空白 2 つも拾う" "create" "$(jq_end .trigger)"
 done
 
 # gh を含む（早期の抜けを通る）が対象でないコマンドで、trigger の判定より先に git・gh を起こさない

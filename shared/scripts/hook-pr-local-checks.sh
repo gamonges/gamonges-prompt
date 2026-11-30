@@ -652,6 +652,8 @@ read -r -d '' FIND_TRIGGER <<'PY' || true
 import os, re, shlex
 
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# { } と if・while の中は今のシェルで走るので、外した後の cd は外に効く
+PREFIX = {"{", "!", "if", "then", "else", "elif", "do", "while", "until", "time", "builtin", "command"}
 REDIR = re.compile(r"(\d+|&)?(>>|>&|<&|>\||<>|<<<|<<-?|>|<)(.*)", re.S)
 KINDS = {("gh", "pr", "create"): "create", ("gh", "stack", "submit"): "stack"}
 
@@ -691,6 +693,7 @@ def walk(s, i=0, stop=False, dq=False):
     ヒアドキュメントの本文を除き、コマンド置換の中身を取り出す。
     戻り値: (読み終えた位置, 本文を除いた文字列, 置換の中身の並び, 引用無しの本文の並び)。
     複製で直した点: 区切り語を引用の中の空白を含めて読む（heredoc_word）。
+    語の先頭の # から行末をコメントとして読み飛ばす。
     $(...) の中身は本文を除く前の文字列で返す（読む側で walk し直す。
     本文を除いた後の文字列を walk し直すと、残った << の印が後ろの行を本文として食べる）"""
     out, subs, bodies, pending = [], [], [], []
@@ -740,6 +743,11 @@ def walk(s, i=0, stop=False, dq=False):
             quote = "'"
             out.append(c)
             i += 1
+            continue
+        if c == "#" and (i == 0 or s[i - 1] in " \t\n;|&()"):
+            # 語の先頭の # から行末はコメント（中の ' や << を引用・heredoc と読まない）
+            e = s.find("\n", i)
+            i = n if e < 0 else e
             continue
         if s.startswith("<<", i) and not s.startswith("<<<", i):
             j = i + 2
@@ -903,7 +911,7 @@ def words(seg):
             skip = m.group(3) == ""
             continue
         w.append(t)
-    while w and ASSIGN.match(w[0]):
+    while w and (w[0] in PREFIX or ASSIGN.match(w[0])):
         w.pop(0)
     return w
 
@@ -929,12 +937,16 @@ def resolve(args, here):
 
 def scan(s, here, allow_cd):
     """戻り値: (候補の並び, cd があったか, 置換の中身の並び)。読めない cd の後の候補は出さない"""
-    _, body, subs, _ = walk(s)
+    # 引用無しの heredoc の本文の中の置換は読まない（拾わない形）
+    _, body, subs, unquoted_bodies = walk(s)
     out, saw_cd = [], False
     for seg, depth, prev, nxt in split(body):
         w = words(seg)
         if not w:
             continue
+        if w[0] in ("pushd", "popd"):
+            saw_cd = True
+            break
         if w[0] == "cd":
             saw_cd = True
             piped = "|" in (prev, nxt) or "&" in (prev, nxt)
@@ -962,7 +974,9 @@ def find(s, here):
 
 
 for kind, where in find(os.environ.get("PRLC_CMD", ""), os.environ.get("PRLC_CWD", "")):
-    print(kind + "\t" + where)
+    # 出力の区切り（タブ・改行）を含む場所は出さない（拾わない側に倒す）
+    if "\t" not in where and "\n" not in where:
+        print(kind + "\t" + where)
 PY
 
 INPUT="$(cat)"
