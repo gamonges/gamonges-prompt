@@ -104,6 +104,7 @@ bash shared/scripts/tests/test-knowledge.sh      # knowledge.py の規則・目�
 bash shared/scripts/tests/test-series-inbox.sh   # series-run の横断の受信箱の挙動（SERIES_RUN_STATE_DIR。python3 と /usr/bin/python3）。series_inbox.py を編集したら
 bash shared/scripts/tests/test-review-to-atlas-notes.sh  # review-to-atlas-notes.py の挙動（偽の gh・偽の atlas-notes。python3 と /usr/bin/python3）。スクリプトを編集したら
 bash shared/scripts/tests/test-disk-cleanup.sh   # disk-cleanup.sh の挙動（偽のコマンド。/bin/bash 3.2 でも）。disk-cleanup.sh を編集したら
+bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル検査の hook（偽の gh・実物と同じ構成の偽のロック。/bin/bash 3.2）。hook-pr-local-checks.sh を編集したら
 bash shared/scripts/tests/test-pr-explain-overview.sh  # pr-explain の図解の流し込み（埋め込みのエスケープ・データの検証。python3 と /usr/bin/python3）。render_overview.py か図解の雛形を編集したら
 bash shared/scripts/tests/test-release-video.sh  # release-video の補助スクリプト（偽の ffmpeg・ffprobe・say・VOICEVOX。python3 と /usr/bin/python3）。scripts か雛形を編集したら
 bash shared/scripts/tests/test-review-adr-scripts.sh  # review-adr のスクリプト（観点の選択・Notion の本文の取り出し・入力のガード。python3 と /usr/bin/python3）。shared/skills/review-adr/scripts/ を編集したら
@@ -224,6 +225,46 @@ AI が付けた記号（案 B・P-2・X-7 など）の意味を忘れ、長い�
 - **手動で流す**: `DISK_CLEANUP_FORCE=1 ~/.claude/scripts/disk-cleanup.sh`（時間帯と「今日は実行済み」を無視する。止めるファイルは無視しない）。入れた直後に 1 回流し、通知が出ることを確かめる（通知は「スクリプトエディタ」の名義で出るので、その通知がオフだと出ない。結果はログの `notify` の行で分かる）
 - **止める・再開する**: `mkdir -p ~/.local/state/disk-cleanup && touch ~/.local/state/disk-cleanup/disabled` で止まる（install し直しても止まったまま）。ファイルを消せば再開する。登録ごと外すなら `./setup.sh uninstall`
 - **launchctl への登録は HOME が本物のホーム（`dscl` で引く）のときだけ**。setup のテストは HOME を差し替えて install を流すので、登録まですると偽の HOME を指すジョブが残る。plist が変わらず登録済みなら登録し直さない（走っているジョブを打ち切らないため）
+
+### PR 作成後のローカル検査（型検査・起動スモーク）
+
+draft の PR では CI が skip されるので、段に固有の型エラー・DI のエラーが Ready の後に初めて見つかる。`hook-pr-local-checks.sh`（PostToolUse・matcher `Bash`・`asyncRewake: true`・`timeout: 1800`）が、PR を作った直後にその worktree で型検査と起動スモークを 1 組流し、結果を PR を作ったセッションに返す。
+
+- **動くとき**: コマンドの最初のセグメントが `gh pr create` / `gh stack submit`（先頭の `VAR=value` は許す）で、stdout の `https://github.com/<owner>/<repo>/pull/<n>` が cwd の origin と一致し、設定ファイルがあるときだけ。`cd x && gh pr create` は拾わない。PR の番号と head は checkout 中のブランチの `gh pr view` から引き直す（スタックは checkout 中のレイヤーの PR だけを検査する）
+- **設定ファイル**: `~/.config/gamonges-prompt/pr-local-checks/<owner>__<repo>.conf`（owner・repo は小文字。repo の外に置き、コミットしない）。`KEY=VALUE` で、source しない。無ければ何もしない
+
+  ```
+  WORKDIR=<worktree のルートからの相対パス>          # 既定 .。.. と絶対パスは拒否
+  LOCK=bash scripts/<ロックのスクリプト>             # 必須。<LOCK…> /bin/bash <hook> --inner <run_dir> で起動する
+  TYPECHECK=<ロックを外す環境変数>=0 pnpm run typecheck   # ロックの中で走るので、内側で同じロックを取らない形にする
+  TYPECHECK_PRECHECK=test -d node_modules            # 任意。ロックを取った後、型検査の直前
+  SMOKE=pnpm exec vitest run --config <SQL テストの設定> <起動スモークの spec>
+  SMOKE_PRECHECK=<その worktree の SQL テストの接続先に繋がり、未適用の migration が無いことを確かめるコマンド>
+  TIMEOUT=1200                                       # ロックを取りに行く直前から内側が終わるまで（上限 1500）
+  FRESHNESS=<スキーマのディレクトリ> -> <生成物のディレクトリ>   # 任意・複数行。worktree のルートからの相対パス
+  FRESHNESS=pnpm-lock.yaml -> node_modules/.pnpm/lock.yaml
+  ```
+
+  `FRESHNESS` の組ごとに、生成物の一番古いファイルが元の一番新しいファイルより古い（または生成物が無い）と、検査を流さず `skipped-prereq` にして `skip_reason` に古い組を残す。worktree は書き換えない（生成し直さない）。ブランチを行き来して時刻だけ新しくなった元も「古い」とみなす（流して誤検出するより飛ばす側に倒す）。生成物は**生成されるファイルだけ**を指す（手で書いた git 管理のファイルが混ざるディレクトリは checkout の時刻のままなので、毎回「古い」と誤判定する）。古い生成物のまま流すと、PR と関係の無い型エラー・起動の失敗が大量に出る（実機で、差分の外の 127 件と列挙型の undefined として出た）
+
+  ロックは「渡したコマンドを子として走らせ、子と孫が終わるまで枠を持ち、TERM を子へ転送する」ものを前提にする。時間切れのときは、内側のプロセスグループ（検査を含む）を TERM → KILL で止めてからロックを止める（逆にすると枠が先に外れて次の回と重なる）。前提の確認はテストと同じ接続先と migrate の状態を見る（固定のポートの応答だけでは、別の DB を見て通る）
+- **結果の届き方**: 成功は記録だけ（セッションを起こさない。記録を書けなかった回だけは成功でも知らせる）。成功以外（`failed`・`timeout`・`skipped-prereq`・`skipped-moved`・`lock-error`・`inner-error`（内側が途中で終わった。強制終了・メモリ不足など）・`no-pr`・`gh-error`・`config-error`）は stderr に結果を書いて exit 2 で起こす。Orca の supervised worker（`ORCA_TERMINAL_HANDLE` が `structworker_` で始まる）には「coordinator に知らせる」行を足す。オーナーのセッションには足さない
+- **typecheck をローカルで流さない決まり**（implement の L-2「typecheck は自動実行しない」。`shared/skills/implement/SKILL.md`）**の例外**は、この hook と `--run` だけ（同時に 1 組・プロジェクトのロックの中）。確かめ直すときは `~/.claude/scripts/hook-pr-local-checks.sh --run [<dir>]` を `run_in_background` で 1 回だけ流す（結果は stdout。push する前に流すと `skipped-moved`）
+- **記録**（外の automation が読む。キーを変えるときはここと hook の冒頭のコメントを直す）: `~/.claude/logs/pr-local-checks.jsonl` に 1 回 2 行（`event: start` / `end`）。end が無い start は途中で殺された回。end の 1 行の例:
+
+  ```json
+  {"schema":1,"event":"end","run_id":"20261201-101500-4242","trigger":"create","repo":"<owner>/<repo>","branch":"feat-x","head":"<sha>","pr":12,"session_kind":"orca-worker","started_at":"2026-12-01T01:15:00Z","lock_acquired_at":"2026-12-01T01:15:12Z","ended_at":"2026-12-01T01:18:11Z","lock_wait_s":12,"total_s":191,"timeout_s":1200,"dirty":false,"lock_rc":0,"typecheck":{"status":"failed","duration_s":48,"errors":3,"errors_in_diff":2},"smoke":{"status":"passed","duration_s":131},"outcome":"failed","phase":null,"skip_reason":null}
+  ```
+
+  `trigger` は create / stack / manual、`status` は passed / failed / skipped-prereq / not-configured / not-run、`errors_in_diff` は型エラーが 0 件のとき・差分を取れなかったとき null、`duration_s` は検査が走らなかったとき null、`pr` は PR を引けなかったとき null、`lock_acquired_at` はロックを取れなかったとき null、`lock_wait_s` はロックを取りに行ってから取れるまでの秒数（取れなかった回は諦めるまで。時間切れは止め始めるまで。ロックまで行かなかった回は null）、`skip_reason` は飛ばした回の理由（生成物・依存が古い組、または前提の確認の失敗。流した回は null）、`phase` は timeout のときだけ lock-wait / typecheck-precheck / typecheck / smoke-precheck / smoke / unknown（段を特定できなかったとき）で、それ以外は null。各回の出力は `~/.claude/logs/pr-local-checks/<run_id>/`（完了した回を新しい方から 30 回分）
+- **動いたかの確かめ方**: 成功は無音なので、`tail -n 2 ~/.claude/logs/pr-local-checks.jsonl` で直近の回を見る（設定のファイル名の大文字小文字・origin の不一致で発火していないときは、行が増えない）
+- **止める**: `mkdir -p ~/.local/state/pr-local-checks && touch ~/.local/state/pr-local-checks/disabled`
+- **ベースでは流さない**。型エラーには、PR の差分のファイルかどうかの印だけを付ける（差分の外のエラーはベースから来ていることがある）
+- **拾わない形**: 最初のセグメントが `gh` でないもの（`cd x && gh pr create`・`git push && gh pr create` など）。実行されなかった `gh pr create` の後に別のコマンドが PR の URL を出して誤って発火するのを防ぐため、最初のセグメントだけを見る
+- **ロックの前提**: ロックは検査対象のブランチの版で走る。ロックが環境変数（CI など）でロックをやめる作りなら、その変数を持ったセッションでは同時に 1 組の保証が外れる
+- **設定の値の注意**: 値の中の ` #` 以降はコメントとして落ちる（コマンドに ` #` を含めない）
+- **既知の制限**: `-p`（print）のセッションでは hook が終わるまでツールの結果が返らない（実測。対話のセッションと `--input-format stream-json` の Orca の worker はすぐ返る）。Codex は async の hook を同期で走らせるので、入力に `turn_id` があれば何もしない。Orca のプロファイルの settings.json（通常のファイル）への反映は install の後
+- **入れたら**: Codex の hooks.json の PostToolUse の自前グループに 1 本増える（グループの数は変わらない）。Codex では何もしない hook なので、`/hooks` で信頼しなくてもよい（未信頼の hook はスキップされるだけで、動いても入力に `turn_id` があれば即 exit 0 する）
 
 ## 📚 Skills 一覧
 

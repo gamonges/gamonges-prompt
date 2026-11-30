@@ -1,0 +1,914 @@
+#!/usr/bin/env bash
+# hook-pr-local-checks.sh（PR を作った後の型検査・起動スモーク）の挙動テスト。
+#
+# 守りたいのは次の 3 つ。どれも壊れても PR の作成は普通に通るので、普段の操作では気づけない:
+#   - 対象外の Bash では何もしない（全 Bash で走る hook が無関係なコマンドで重い処理を起こさない）
+#   - プロジェクトのロックの中で 1 組ずつ流し、時間切れでも子孫を残さずに枠を返す（PC が固まらない）
+#   - 結果と計測の記録（JSONL）を、外の automation が読める形で残す
+#
+# 実物の型検査・DB・GitHub には触れない。gh・ロック・検査のコマンドはすべて偽物を使う。
+# 偽のロックは対象プロジェクトの実物と同じ構成（子を別のプロセスグループで起動し、TERM を転送し、
+# 子と孫が終わるまで枠を持つ）にする。停止順の不具合はこの構成でしか起きないため。
+#
+# 起動: bash shared/scripts/tests/test-pr-local-checks.sh
+
+# set -e は使わない。1 件目の失敗で残りが走らなくなると、Red で全件の失敗を確かめられない
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+HOOK="$REPO_ROOT/shared/scripts/hook-pr-local-checks.sh"
+SETTINGS="$REPO_ROOT/claude/settings.json"
+
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+NC='\033[0m'
+pass_count=0
+fail_count=0
+pass() { echo -e "${GREEN}PASS${NC} $1"; pass_count=$((pass_count + 1)); }
+fail() { echo -e "${RED}FAIL${NC} $1"; [ -n "${2:-}" ] && echo "     $2"; fail_count=$((fail_count + 1)); }
+assert_eq() {  # $1=名前 $2=期待 $3=実際
+    if [ "$2" = "$3" ]; then pass "$1"; else fail "$1" "期待: [$2] 実際: [$3]"; fi
+}
+assert_contains() {  # $1=名前 $2=対象 $3=含むべき文字列
+    case "$2" in *"$3"*) pass "$1" ;; *) fail "$1" "[$3] を含まない: $(printf '%s' "$2" | head -c 600)" ;; esac
+}
+assert_not_contains() {
+    case "$2" in *"$3"*) fail "$1" "[$3] を含む: $(printf '%s' "$2" | head -c 600)" ;; *) pass "$1" ;; esac
+}
+
+# 実パスに解決する（macOS の一時ディレクトリは /var → /private/var の symlink で、hook は pwd -P で比べるため）
+WORK="$(cd "$(mktemp -d)" && pwd -P)"
+cleanup() {
+    # 残った偽のプロセス（テストの失敗で残りうる）を止める
+    pkill -f "pr-local-checks-test-marker-$$" 2>/dev/null || true
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+REAL_GIT="$(command -v git)"
+REAL_JQ="$(command -v jq)"
+[ -x "$REAL_GIT" ] || { echo "git が要る" >&2; exit 1; }
+[ -x "$REAL_JQ" ] || { echo "jq が要る" >&2; exit 1; }
+command -v lockf >/dev/null 2>&1 || { echo "lockf が要る（macOS 標準）" >&2; exit 1; }
+
+BIN="$WORK/bin"
+mkdir -p "$BIN"
+CALLS="$WORK/calls.log"
+MARK="pr-local-checks-test-marker-$$"
+
+# 偽の gh: 呼ばれた引数を記録し、環境変数で振る舞いを変える
+cat >"$BIN/gh" <<'EOF'
+#!/bin/bash
+echo "gh $*" >>"${FAKE_CALLS:?}"
+case "$1 $2" in
+  "pr view")
+    [ -n "${FAKE_GH_VIEW_SLEEP:-}" ] && sleep "$FAKE_GH_VIEW_SLEEP"
+    case "${FAKE_GH_VIEW:-ok}" in
+      fail) echo "HTTP 502" >&2; exit 1 ;;
+      nopr) echo 'no pull requests found for branch "feat"' >&2; exit 1 ;;
+    esac
+    head="${FAKE_GH_HEAD:-$(git rev-parse HEAD)}"
+    printf '{"number":%s,"headRefOid":"%s","headRefName":"feat","url":"https://github.com/o/r/pull/%s"}\n' \
+      "${FAKE_GH_NUMBER:-12}" "$head" "${FAKE_GH_NUMBER:-12}"
+    ;;
+  "pr diff")
+    [ -n "${FAKE_GH_DIFF_SLEEP:-}" ] && sleep "$FAKE_GH_DIFF_SLEEP"
+    [ "${FAKE_GH_DIFF:-}" = fail ] && { echo "boom" >&2; exit 1; }
+    printf '%s\n' ${FAKE_GH_DIFF:-}
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+# 偽の git: 呼ばれたことだけ記録して本物へ渡す（「無関係な Bash で外部コマンドを起こさない」を見るため）
+cat >"$BIN/git" <<EOF
+#!/bin/bash
+echo "git \$*" >>"\${FAKE_CALLS:?}"
+exec "$REAL_GIT" "\$@"
+EOF
+# 偽の検査: 開始・終了を時系列のファイルに書き、環境変数で秒数・出力・終了コードを変える
+cat >"$BIN/fake-check.sh" <<'EOF'
+#!/bin/bash
+name="$1"
+up=$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')
+eval "secs=\${FAKE_SLEEP_${up}:-0}; rc=\${FAKE_RC_${up}:-0}; out=\${FAKE_OUT_${up}:-}"
+echo "start $name $(date +%s)" >>"${FAKE_TIMELINE:?}"
+# 時間切れの後に走った回が、前の回の子孫を見ていないか（TERM を無視する子孫が残っていれば数える）
+[ -n "${FAKE_CHECK_PGREP:-}" ] && echo "seen $(pgrep -f "$FAKE_CHECK_PGREP" | wc -l | tr -d ' ')" >>"$FAKE_TIMELINE"
+# TERM を無視する子孫を起こしてから長く眠る（時間切れの停止順を確かめる）
+if [ -n "${FAKE_STUBBORN:-}" ]; then
+  bash -c 'trap "" TERM; while :; do sleep 1; done' "$FAKE_STUBBORN" &
+  sleep 30
+fi
+[ -n "$out" ] && printf '%b\n' "$out"
+echo "$name ran in $(pwd)"
+sleep "$secs"
+echo "end $name $(date +%s)" >>"$FAKE_TIMELINE"
+exit "$rc"
+EOF
+# 偽のロック: 対象プロジェクトの実物と同じ構成（lockf で 1 枠・子は別のプロセスグループ・TERM を転送・孫まで待つ）
+cat >"$BIN/fake-lock.sh" <<'EOF'
+#!/bin/bash
+lockfile="${FAKE_LOCK_FILE:?}"
+[ -n "${FAKE_LOCK_ARGS:-}" ] && echo "$*" >>"$FAKE_LOCK_ARGS"
+[ -n "${FAKE_LOCK_EXIT:-}" ] && { echo "[fake-lock] 枠が空かないので中止します" >&2; exit "$FAKE_LOCK_EXIT"; }
+while :; do
+  exec 9>>"$lockfile"
+  if lockf -s -t 0 9; then break; fi
+  exec 9>&-
+  sleep 0.2
+done
+set -m
+"$@" 9>&- </dev/null &
+child=$!
+set +m
+trap 'kill -TERM -- "-$child" 2>/dev/null' TERM HUP
+status=0
+wait "$child" || status=$?
+while kill -0 "$child" 2>/dev/null; do status=0; wait "$child" || status=$?; done
+while kill -0 -- "-$child" 2>/dev/null; do sleep 0.2; done
+exit "$status"
+EOF
+chmod +x "$BIN"/*
+
+# --- fixture ---
+# new_case: 1 ケース分の HOME・記録・設定・偽 repo を作り、変数 C_* に入れる
+case_n=0
+new_case() {  # $1=origin の URL（既定 git@github.com:o/r.git）
+    case_n=$((case_n + 1))
+    C="$WORK/c$case_n"
+    mkdir -p "$C/home" "$C/config" "$C/logs" "$C/state" "$C/repo/v2"
+    C_REPO="$C/repo"
+    C_LOG="$C/logs"
+    C_JSONL="$C/logs/pr-local-checks.jsonl"
+    C_TIMELINE="$C/timeline"
+    : >"$C_TIMELINE"
+    : >"$CALLS"
+    (
+        cd "$C_REPO" || exit 1
+        "$REAL_GIT" init -q -b feat
+        "$REAL_GIT" config user.email t@example.com
+        "$REAL_GIT" config user.name t
+        echo a >v2/a.txt
+        "$REAL_GIT" add v2/a.txt
+        "$REAL_GIT" commit -qm init
+        "$REAL_GIT" remote add origin "${1:-git@github.com:o/r.git}"
+    )
+    C_LOCKFILE="$C/slot.lock"
+    conf_base | write_conf o__r
+}
+conf_base() {  # 既定の設定の本文（WORKDIR・LOCK・TYPECHECK・SMOKE）。差分の行は呼び出し側で足す
+    cat <<EOF
+WORKDIR=v2
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+SMOKE=fake-check.sh smoke
+EOF
+}
+write_conf() {  # $1=ファイル名の幹（<owner>__<repo>）。本文は stdin
+    cat >"$C/config/$1.conf"
+}
+
+input_json() {  # $1=command $2=stdout $3=cwd [$4=turn_id]
+    if [ -n "${4:-}" ]; then
+        "$REAL_JQ" -cn --arg c "$1" --arg o "$2" --arg d "$3" --arg t "$4" \
+            '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$c},tool_response:{stdout:$o,stderr:""},cwd:$d,session_id:"s",turn_id:$t}'
+    else
+        "$REAL_JQ" -cn --arg c "$1" --arg o "$2" --arg d "$3" \
+            '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$c},tool_response:{stdout:$o,stderr:""},cwd:$d,session_id:"s"}'
+    fi
+}
+
+# hook_env: hook を走らせる環境。env -i で外の環境（ORCA_* など）を持ち込まない
+hook_env() {
+    env -i PATH="$BIN:/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$REAL_JQ")" HOME="$C/home" \
+        PR_LOCAL_CHECKS_CONFIG_DIR="$C/config" PR_LOCAL_CHECKS_LOG_DIR="$C_LOG" PR_LOCAL_CHECKS_STATE_DIR="$C/state" \
+        FAKE_CALLS="$CALLS" FAKE_TIMELINE="$C_TIMELINE" FAKE_LOCK_FILE="$C_LOCKFILE" \
+        TEST_MARKER="$MARK" "$@"
+}
+
+# run_hook: 入力を渡して hook を走らせる。結果は RC・OUT・ERR に入る。追加の環境変数は引数で渡す
+run_hook() {  # $1=入力の JSON、以降 KEY=VALUE
+    local input="$1"
+    shift
+    printf '%s' "$input" | hook_env "$@" bash "$HOOK" >"$C/out" 2>"$C/err"
+    RC=$?
+    OUT="$(cat "$C/out")"
+    ERR="$(cat "$C/err")"
+}
+pr_input() {  # $1=command（既定 gh pr create）$2=stdout（既定 PR の URL）
+    input_json "${1:-gh pr create --title t --body b --draft}" "${2:-https://github.com/o/r/pull/12}" "$C_REPO"
+}
+end_record() { grep '"event":"end"' "$C_JSONL" 2>/dev/null | tail -1; }
+jq_end() { end_record | "$REAL_JQ" -r "$1"; }
+
+# ============================================================
+# 入力の検査・発火の判定・PR の特定・設定の読み込み
+# ============================================================
+
+# --- IN: オブジェクトでない入力は exit 2、{} と tool_input: null は exit 0（既存の hook と同じ）---
+new_case
+for inp in '[]' '{"tool_input":false}'; do
+    run_hook "$inp"
+    assert_eq "IN-1 ${inp} は exit 2（素通しにしない）" "2" "$RC"
+done
+for inp in '{}' '{"tool_input":null}'; do
+    run_hook "$inp"
+    assert_eq "IN-2 ${inp} は exit 0" "0" "$RC"
+done
+
+# --- T2-P: 陽性。PR の URL を出した gh pr create / gh stack submit で検査が走る ---
+new_case
+run_hook "$(pr_input)"
+assert_eq "T2-P1 gh pr create で検査が走り、成功は exit 0" "0" "$RC"
+assert_eq "T2-P1 trigger=create" "create" "$(jq_end .trigger)"
+assert_eq "T2-P1 PR 番号は gh pr view から（12）" "12" "$(jq_end .pr)"
+
+new_case
+run_hook "$(pr_input 'GH_PROMPT_DISABLED=1 gh pr create --fill')"
+assert_eq "T2-P2 先頭の環境変数の代入は許す" "create" "$(jq_end .trigger)"
+
+new_case
+run_hook "$(pr_input 'gh stack submit --auto' "$(printf 'Created https://github.com/o/r/pull/12\nCreated https://github.com/o/r/pull/13')")" FAKE_GH_NUMBER=11
+assert_eq "T2-P3 gh stack submit は trigger=stack" "stack" "$(jq_end .trigger)"
+assert_eq "T2-P3 stack の PR は stdout の最後の URL（13）ではなく checkout 中のブランチ（11）" "11" "$(jq_end .pr)"
+
+# --- T2-N: 陰性。何もしない（exit 0・stderr 空・記録なし）---
+# 陰性のケースはそれぞれ新しい fixture で流す（記録は累積するので、共有すると 1 件の誤りが後のケースに連鎖する）
+neg() {  # $1=名前 $2=入力
+    run_hook "$2"
+    assert_eq "T2-N $1: exit 0" "0" "$RC"
+    assert_eq "T2-N $1: stderr 空" "" "$ERR"
+    assert_eq "T2-N $1: 記録なし" "no" "$([ -s "$C_JSONL" ] && echo yes || echo no)"
+}
+new_case; neg "gh pr view（URL を出す）" "$(pr_input 'gh pr view 12')"
+new_case; neg "実行されなかった gh pr create" "$(pr_input 'false && gh pr create --fill; gh pr view')"
+new_case; neg "cd した先の gh pr create" "$(pr_input 'cd /tmp && gh pr create --fill')"
+new_case; neg "echo gh pr create" "$(pr_input 'echo gh pr create')"
+new_case; neg "stdout に URL が無い" "$(pr_input 'gh pr create --fill' 'some error')"
+new_case; neg "URL が別の repo" "$(pr_input 'gh pr create --fill' 'https://github.com/o/other/pull/12')"
+new_case; neg "Codex の入力（turn_id あり）" "$(input_json 'gh pr create --fill' 'https://github.com/o/r/pull/12' "$C_REPO" turn-1)"
+new_case; : >"$C/state/disabled"; neg "disabled のファイルがある" "$(pr_input)"
+new_case; neg "cwd が git でない" "$(input_json 'gh pr create --fill' 'https://github.com/o/r/pull/12' "$WORK")"
+new_case; rm -f "$C/config/o__r.conf"; neg "設定ファイルが無い" "$(pr_input)"
+# セグメントの区切りの直前で終わる gh pr create は拾う（区切りで切ってから語に分けるため）
+new_case
+run_hook "$(pr_input 'gh pr create&&echo done')"
+assert_eq "T2-P4 区切りが詰まっていても gh pr create を拾う" "create" "$(jq_end .trigger)"
+
+# gh を含む（早期の抜けを通る）が対象でないコマンドで、trigger の判定より先に git・gh を起こさない
+new_case
+: >"$CALLS"
+run_hook "$(pr_input 'gh pr view 12')"
+assert_eq "T2-N 対象でない gh のコマンドは git も gh も起こさない" "" "$(cat "$CALLS")"
+new_case
+: >"$CALLS"
+run_hook "$(input_json 'ls -la' '' "$C_REPO")"
+assert_eq "T2-N gh を含まないコマンドも git・gh を起こさない" "" "$(cat "$CALLS")"
+
+# --- T2-G: PR を引けない ---
+new_case
+run_hook "$(pr_input)" FAKE_GH_VIEW=fail
+assert_eq "T2-G1 gh pr view の失敗は exit 2" "2" "$RC"
+assert_contains "T2-G1 gh-error と知らせる" "$ERR" "gh-error"
+assert_eq "T2-G1 gh-error を記録する" "gh-error" "$(jq_end .outcome)"
+new_case
+run_hook "$(pr_input)" FAKE_GH_VIEW=nopr
+assert_eq "T2-G2 PR が無いのは exit 2" "2" "$RC"
+assert_contains "T2-G2 no-pr と知らせる" "$ERR" "no-pr"
+
+# --- T2-C: 設定の不正は config-error（exit 2）---
+conf_err() {  # $1=名前。設定の本文は stdin
+    new_case
+    write_conf o__r
+    run_hook "$(pr_input)"
+    assert_eq "T2-C $1: exit 2" "2" "$RC"
+    assert_contains "T2-C $1: config-error と知らせる" "$ERR" "config-error"
+    assert_eq "T2-C $1: 検査は流れない" "" "$(cat "$C_TIMELINE")"
+}
+conf_err "LOCK が無い" <<EOF
+TYPECHECK=fake-check.sh typecheck
+EOF
+conf_err "TYPECHECK も SMOKE も無い" <<EOF
+LOCK=bash $BIN/fake-lock.sh
+EOF
+conf_err "WORKDIR=../x" <<EOF
+WORKDIR=../x
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+EOF
+conf_err "WORKDIR=v2/../../x" <<EOF
+WORKDIR=v2/../../x
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+EOF
+conf_err "WORKDIR が絶対パス" <<EOF
+WORKDIR=/tmp
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+EOF
+conf_err "WORKDIR が無いディレクトリ（値は source しない）" <<EOF
+WORKDIR=\$(touch $WORK/pwned)
+UNKNOWN=\$(touch $WORK/pwned2)
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+EOF
+assert_eq "T2-C 設定の値は実行されない（source しない）" "no" "$([ -e "$WORK/pwned" ] || [ -e "$WORK/pwned2" ] && echo yes || echo no)"
+
+# --- T2-O: origin の https 形・ssh:// 形・大文字小文字も同じ設定ファイル ---
+new_case "ssh://git@github.com/o/r.git"
+run_hook "$(pr_input)"
+assert_eq "T2-O ssh:// の origin でも o__r.conf を使う" "passed" "$(jq_end .outcome)"
+new_case "https://github.com/O/R.git"
+run_hook "$(pr_input 'gh pr create --fill' 'https://github.com/O/R/pull/12')"
+assert_eq "T2-O https の origin・大文字でも o__r.conf を使う" "passed" "$(jq_end .outcome)"
+
+# ============================================================
+# ロックの中での直列の実行と記録
+# ============================================================
+
+new_case
+run_hook "$(pr_input)"
+assert_eq "T3-1 passed は exit 0" "0" "$RC"
+assert_eq "T3-1 passed は stderr 空（セッションを起こさない）" "" "$ERR"
+assert_eq "T3-1 passed は stdout 空" "" "$OUT"
+assert_eq "T3-1 記録は start と end の 2 行" "2" "$(wc -l <"$C_JSONL" | tr -d ' ')"
+assert_eq "T3-1 outcome=passed" "passed" "$(jq_end .outcome)"
+assert_eq "T3-1 typecheck.status=passed" "passed" "$(jq_end .typecheck.status)"
+assert_eq "T3-1 smoke.status=passed" "passed" "$(jq_end .smoke.status)"
+assert_eq "T3-1 schema=1" "1" "$(jq_end .schema)"
+assert_eq "T3-1 lock_wait_s は数値" "number" "$(jq_end '.lock_wait_s | type')"
+assert_eq "T3-1 total_s >= lock_wait_s" "true" "$(jq_end '.total_s >= .lock_wait_s')"
+assert_eq "T3-1 session_kind=other（ORCA_TERMINAL_HANDLE なし）" "other" "$(jq_end .session_kind)"
+assert_eq "T3-1 repo・branch・head を記録する" "o/r feat $(git -C "$C_REPO" rev-parse HEAD)" "$(jq_end '"\(.repo) \(.branch) \(.head)"')"
+assert_eq "T3-1 started_at・ended_at は ISO 8601（UTC）" "true" "$(jq_end '(.started_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$")) and (.ended_at | test("Z$"))')"
+assert_eq "T3-1 未コミットの変更が無ければ dirty=false" "false" "$(jq_end .dirty)"
+assert_eq "T3-1 timeout_s は既定の 1200" "1200" "$(jq_end .timeout_s)"
+assert_eq "T3-1 キーの集合が README の例と同じ" "$(sed -n 's/^  {"schema":1,"event":"end"/{"schema":1,"event":"end"/p' "$REPO_ROOT/README.md" | "$REAL_JQ" -c 'keys')" "$(jq_end 'keys | tostring')"
+assert_eq "T3-1 start の行に run_id" "true" "$(grep '"event":"start"' "$C_JSONL" | "$REAL_JQ" -r '.run_id | length > 0')"
+assert_contains "T3-1 検査は WORKDIR で走る" "$(cat "$C_LOG"/pr-local-checks/*/typecheck.log)" "ran in $C_REPO/v2"
+assert_eq "T3-1 型検査 → スモークの順" "typecheck smoke" "$(awk '$1=="start"{printf "%s%s", s, $2; s=" "}' "$C_TIMELINE")"
+
+# --- ロック待ちを測る ---
+new_case
+lockf -k "$C_LOCKFILE" sleep 4 &
+holder=$!
+sleep 0.5
+run_hook "$(pr_input)"
+wait "$holder" 2>/dev/null
+assert_eq "T3-2 ロック待ちが測れる（2 秒以上）" "true" "$(jq_end '.lock_wait_s >= 2')"
+assert_eq "T3-2 lock_acquired_at がある" "true" "$(jq_end '.lock_acquired_at | length > 0')"
+
+# --- 2 本を同時に起動しても重ならない ---
+new_case
+for i in 1 2; do
+    printf '%s' "$(pr_input)" | hook_env FAKE_SLEEP_TYPECHECK=1 FAKE_SLEEP_SMOKE=1 bash "$HOOK" >/dev/null 2>&1 &
+done
+wait
+overlap=$(awk '
+  $1=="start" { if (open) bad=1; open=1 }
+  $1=="end"   { open=0 }
+  END { print (bad ? "yes" : "no") }' "$C_TIMELINE")
+assert_eq "T3-3 2 本の検査の区間が交わらない" "no" "$overlap"
+assert_eq "T3-3 4 つの検査がすべて走った" "4" "$(grep -c '^start' "$C_TIMELINE")"
+
+# --- 型検査が失敗してもスモークは流す ---
+new_case
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1
+assert_eq "T3-4 型検査の失敗は exit 2" "2" "$RC"
+assert_eq "T3-4 outcome=failed" "failed" "$(jq_end .outcome)"
+assert_eq "T3-4 スモークも流れた" "passed" "$(jq_end .smoke.status)"
+assert_contains "T3-4 1 行目に PR と outcome" "$(printf '%s\n' "$ERR" | head -1)" "PR #12"
+assert_contains "T3-4 1 行目に failed" "$(printf '%s\n' "$ERR" | head -1)" "failed"
+
+# --- 片方だけ設定 ---
+new_case
+write_conf o__r <<EOF
+WORKDIR=v2
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+EOF
+run_hook "$(pr_input)"
+assert_eq "T3-5 SMOKE が無ければ not-configured" "not-configured" "$(jq_end .smoke.status)"
+assert_eq "T3-5 型検査だけで passed" "passed" "$(jq_end .outcome)"
+
+# --- ロックが内側を起動しない ---
+new_case
+run_hook "$(pr_input)" FAKE_LOCK_EXIT=75
+assert_eq "T3-6 lock-error は exit 2" "2" "$RC"
+assert_eq "T3-6 outcome=lock-error" "lock-error" "$(jq_end .outcome)"
+assert_eq "T3-6 ロックの終了コードを記録する" "75" "$(jq_end .lock_rc)"
+assert_eq "T3-6 検査は流れない" "" "$(cat "$C_TIMELINE")"
+
+# --- 出力のログと掃除 ---
+new_case
+base="$C_LOG/pr-local-checks"
+mkdir -p "$base"
+for i in $(seq -w 1 30); do mkdir -p "$base/20000101-0000$i-1"; : >"$base/20000101-0000$i-1/done"; done
+mkdir -p "$base/20000101-000000-dead" "$base/20000101-000000-alive"
+echo 999999 >"$base/20000101-000000-dead/inner.pgid"
+echo "$(ps -o pgid= -p $$ | tr -d ' ')" >"$base/20000101-000000-alive/inner.pgid"
+touch -t 202001010000 "$base/20000101-000000-dead" "$base/20000101-000000-alive"
+run_hook "$(pr_input)" FAKE_OUT_TYPECHECK='hello-typecheck-out'
+assert_contains "T3-7 型検査の出力が run_dir に残る" "$(cat "$base"/2*-*[0-9]/typecheck.log 2>/dev/null)" "hello-typecheck-out"
+assert_eq "T3-7 done のある dir は 30 個に保つ" "30" "$(ls -d "$base"/*/done 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "T3-7 一番古い done の dir が消える" "no" "$([ -d "$base/20000101-000001-1" ] && echo yes || echo no)"
+assert_eq "T3-7 内側が死んだ古い未完了の dir は消える" "no" "$([ -d "$base/20000101-000000-dead" ] && echo yes || echo no)"
+assert_eq "T3-7 内側が生きている未完了の dir は残る" "yes" "$([ -d "$base/20000101-000000-alive" ] && echo yes || echo no)"
+
+# --- 2 プロジェクトから同時に書いても全行が JSON ---
+new_case
+C1="$C"
+for i in 1 2 3; do
+    printf '%s' "$(pr_input)" | hook_env bash "$HOOK" >/dev/null 2>&1 &
+done
+new_case "git@github.com:o/s.git"
+cp "$C/config/o__r.conf" "$C/config/o__s.conf"
+C_LOG="$C1/logs"; C_JSONL="$C1/logs/pr-local-checks.jsonl"
+for i in 1 2 3; do
+    printf '%s' "$(input_json 'gh pr create --fill' 'https://github.com/o/s/pull/12' "$C_REPO")" | hook_env bash "$HOOK" >/dev/null 2>&1 &
+done
+wait
+assert_eq "T3-8 6 回分の 12 行" "12" "$(wc -l <"$C_JSONL" | tr -d ' ')"
+assert_eq "T3-8 全行が JSON として読める" "12" "$("$REAL_JQ" -c . "$C_JSONL" 2>/dev/null | wc -l | tr -d ' ')"
+
+# ============================================================
+# 時間切れの停止順（検査の子孫が消えるまで枠を外さない）
+# ============================================================
+fast_kill=(PR_LOCAL_CHECKS_KILL_GRACE=1 PR_LOCAL_CHECKS_LOCK_GRACE=1)
+conf_timeout() {  # $1=TIMEOUT
+    { conf_base; echo "TIMEOUT=$1"; } | write_conf o__r
+}
+
+# --- TERM を無視する子孫がいても残さない ---
+new_case
+conf_timeout 3
+t0=$(date +%s)
+run_hook "$(pr_input)" "${fast_kill[@]}" FAKE_STUBBORN="$MARK-stubborn1"
+t1=$(date +%s)
+assert_eq "T4-1 時間切れは exit 2" "2" "$RC"
+assert_eq "T4-1 outcome=timeout" "timeout" "$(jq_end .outcome)"
+assert_eq "T4-1 phase=typecheck" "typecheck" "$(jq_end .phase)"
+assert_eq "T4-1 20 秒以内に終わる（検査の sleep 30 を待たない）" "true" "$([ $((t1 - t0)) -lt 20 ] && echo true || echo false)"
+assert_eq "T4-1 TERM を無視する子孫が残っていない" "0" "$(pgrep -f "$MARK-stubborn1" | wc -l | tr -d ' ')"
+assert_contains "T4-1 時間切れを知らせる" "$ERR" "timeout"
+
+# --- 子孫が消えるまで次の回は始まらない ---
+new_case
+conf_timeout 3
+printf '%s' "$(pr_input)" | hook_env "${fast_kill[@]}" FAKE_STUBBORN="$MARK-stubborn2" bash "$HOOK" >/dev/null 2>&1 &
+a_pid=$!
+# 1 本目が型検査に入ってから 2 本目を起こす
+for _ in $(seq 1 50); do grep -q '^start typecheck' "$C_TIMELINE" && break; sleep 0.1; done
+# 2 本目は待つ側なので上限を延ばす（1 本目は設定を読み終えている）。同じ上限だとロック待ちの間に 2 本目も切れる
+conf_timeout 60
+printf '%s' "$(pr_input)" | hook_env FAKE_CHECK_PGREP="$MARK-stubborn2" bash "$HOOK" >/dev/null 2>&1 &
+b_pid=$!
+wait "$a_pid" "$b_pid"
+assert_eq "T4-2 2 本目の検査が始まった時点で、1 本目の子孫は残っていない" "seen 0" "$(grep '^seen' "$C_TIMELINE" | head -1)"
+assert_eq "T4-2 2 本目の検査は走った" "true" "$([ "$(grep -c '^seen' "$C_TIMELINE")" -ge 1 ] && echo true || echo false)"
+
+# --- ロック待ちの間に切れる ---
+new_case
+conf_timeout 2
+lockf -k "$C_LOCKFILE" sleep 8 &
+holder=$!
+sleep 0.5
+t0=$(date +%s)
+run_hook "$(pr_input)" "${fast_kill[@]}"
+t1=$(date +%s)
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+assert_eq "T4-3 ロック待ちの時間切れは outcome=timeout" "timeout" "$(jq_end .outcome)"
+assert_eq "T4-3 phase=lock-wait" "lock-wait" "$(jq_end .phase)"
+assert_eq "T4-3 lock_acquired_at は null" "null" "$(jq_end .lock_acquired_at)"
+assert_eq "T4-3 ロックの持ち主を待たずに終わる" "true" "$([ $((t1 - t0)) -lt 7 ] && echo true || echo false)"
+assert_eq "T4-3 検査は流れない" "" "$(cat "$C_TIMELINE")"
+
+# --- 途中で殺された回は start だけが残る ---
+new_case
+# hook_env は関数なので、パイプラインの $! は hook ではなく関数のサブシェルを指す。hook 自身に pid を書かせる
+printf '%s' "$(pr_input)" | hook_env FAKE_SLEEP_TYPECHECK=3 bash -c 'echo $$ >"$0"; exec bash "$1"' "$C/hook.pid" "$HOOK" >/dev/null 2>&1 &
+bg=$!
+for _ in $(seq 1 50); do grep -q '^start typecheck' "$C_TIMELINE" && break; sleep 0.1; done
+kill -KILL "$(cat "$C/hook.pid")" 2>/dev/null
+wait "$bg" 2>/dev/null
+# ロックと内側は別のグループで走り切る。内側の最後の印を待つ（上限 15 秒）
+for _ in $(seq 1 150); do ls "$C_LOG"/pr-local-checks/*/inner_outcome >/dev/null 2>&1 && break; sleep 0.1; done
+assert_eq "T4-4 殺された回は start だけ" "1 0" "$(grep -c '"event":"start"' "$C_JSONL") $(grep -c '"event":"end"' "$C_JSONL")"
+
+# ============================================================
+# 結果の通知（成功は黙る・成功以外は起こす・worker には知らせる行）
+# ============================================================
+new_case
+run_hook "$(pr_input)" FAKE_RC_SMOKE=1
+assert_contains "T5-1 failed は次にすることを書く" "$ERR" "次にすること:"
+assert_contains "T5-1 失敗したスモークの出力の末尾を載せる" "$ERR" "smoke ran in"
+assert_eq "T5-1 成功以外も stdout は空" "" "$OUT"
+assert_not_contains "T5-1 worker でなければ coordinator の行は無い" "$ERR" "coordinator"
+new_case
+run_hook "$(pr_input)" FAKE_RC_SMOKE=1 ORCA_TERMINAL_HANDLE=structworker_abc
+assert_contains "T5-2 Orca の worker には coordinator に知らせる行を足す" "$ERR" "coordinator に orca orchestration send で知らせる"
+assert_eq "T5-2 session_kind=orca-worker" "orca-worker" "$(jq_end .session_kind)"
+new_case
+run_hook "$(pr_input)" FAKE_RC_SMOKE=1 ORCA_TERMINAL_HANDLE=term_1
+assert_not_contains "T5-3 Orca の worker でないハンドルには足さない" "$ERR" "coordinator"
+assert_eq "T5-3 session_kind=other" "other" "$(jq_end .session_kind)"
+new_case
+run_hook "$(pr_input)" ORCA_TERMINAL_HANDLE=structworker_abc
+assert_eq "T5-4 worker でも成功は exit 0" "0" "$RC"
+assert_eq "T5-4 worker でも成功は stderr 空" "" "$ERR"
+for oc in lock-error gh-error; do
+    new_case
+    case "$oc" in
+        lock-error) run_hook "$(pr_input)" FAKE_LOCK_EXIT=75 ORCA_TERMINAL_HANDLE=structworker_abc ;;
+        gh-error) run_hook "$(pr_input)" FAKE_GH_VIEW=fail ORCA_TERMINAL_HANDLE=structworker_abc ;;
+    esac
+    assert_contains "T5-5 ${oc} も次にすることを書く" "$ERR" "次にすること:"
+    assert_contains "T5-5 ${oc} も worker なら coordinator に知らせる" "$ERR" "coordinator"
+done
+new_case
+run_hook "$(pr_input)" FAKE_GH_VIEW=nopr
+assert_contains "T5-6 PR が分からない回は PR（不明）" "$(printf '%s\n' "$ERR" | head -1)" "PR（不明）"
+
+# ============================================================
+# 前提の確認と HEAD の確認
+# ============================================================
+conf_pre() {  # $1=TYPECHECK_PRECHECK $2=SMOKE_PRECHECK
+    { conf_base; echo "TYPECHECK_PRECHECK=$1"; echo "SMOKE_PRECHECK=$2"; } | write_conf o__r
+}
+new_case
+conf_pre "true" "false"
+run_hook "$(pr_input)"
+assert_eq "T6-1 SMOKE_PRECHECK が失敗したらスモークは skipped-prereq" "skipped-prereq" "$(jq_end .smoke.status)"
+assert_eq "T6-1 型検査は流れる" "passed" "$(jq_end .typecheck.status)"
+assert_eq "T6-1 outcome=skipped-prereq（成功ではないので起こす）" "skipped-prereq 2" "$(jq_end .outcome) $RC"
+assert_eq "T6-1 スモークは走っていない" "typecheck" "$(awk '$1=="start"{printf "%s", $2}' "$C_TIMELINE")"
+new_case
+conf_pre "false" "true"
+run_hook "$(pr_input)"
+assert_eq "T6-2 TYPECHECK_PRECHECK も対称" "skipped-prereq passed" "$(jq_end .typecheck.status) $(jq_end .smoke.status)"
+new_case
+conf_pre "test -e $C/released" ""
+lockf -k "$C_LOCKFILE" bash -c "sleep 2; touch $C/released" &
+holder=$!
+sleep 0.5
+run_hook "$(pr_input)"
+wait "$holder"
+assert_eq "T6-3 前提の確認はロックを取った後に流れる" "passed" "$(jq_end .typecheck.status)"
+new_case
+conf_pre "sleep 10" ""
+t0=$(date +%s)
+run_hook "$(pr_input)" PR_LOCAL_CHECKS_PRECHECK_TIMEOUT=1
+t1=$(date +%s)
+assert_eq "T6-4 前提の確認の上限を超えたら skipped-prereq" "skipped-prereq" "$(jq_end .typecheck.status)"
+assert_eq "T6-4 上限で止める" "true" "$([ $((t1 - t0)) -lt 8 ] && echo true || echo false)"
+# 上限が前提の確認の途中で切れても、確認のプロセスを残さない（内側のグループの外に出さない）
+new_case
+write_conf o__r <<EOF
+WORKDIR=v2
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+TYPECHECK_PRECHECK=sleep 30; : $MARK-pre
+TIMEOUT=2
+EOF
+run_hook "$(pr_input)" "${fast_kill[@]}"
+assert_eq "T6-7 前提の確認の途中の時間切れは timeout" "timeout" "$(jq_end .outcome)"
+assert_eq "T6-7 phase=typecheck-precheck" "typecheck-precheck" "$(jq_end .phase)"
+assert_eq "T6-7 前提の確認のプロセスが残っていない" "0" "$(pgrep -f "$MARK-pre" | wc -l | tr -d ' ')"
+new_case
+run_hook "$(pr_input)" FAKE_GH_HEAD=0123456789abcdef0123456789abcdef01234567
+assert_eq "T6-5 HEAD が PR の head と違えば skipped-moved" "skipped-moved" "$(jq_end .outcome)"
+assert_eq "T6-5 検査は流れない" "" "$(cat "$C_TIMELINE")"
+assert_contains "T6-5 push してから流し直すと書く" "$ERR" "push してから"
+new_case
+echo x >"$C_REPO/v2/untracked.txt"
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1
+assert_eq "T6-6 未コミットの変更は dirty=true" "true" "$(jq_end .dirty)"
+assert_contains "T6-6 未コミットの変更を知らせる" "$ERR" "未コミットの変更あり"
+
+# ============================================================
+# 型エラーの抜き出し・差分の印・手動の再実行
+# ============================================================
+TS_OUT='src/a.ts(3,5): error TS2322: msg one\nsrc/b.ts:7:1 - error TS2345: msg two\n\x1b[31msrc/c.ts(1,1): error TS1005: colored\x1b[0m\nFound 3 errors.'
+new_case
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1 FAKE_OUT_TYPECHECK="$TS_OUT" FAKE_GH_DIFF="v2/src/a.ts v2/src/c.ts"
+assert_contains "T7-1 tsc の (line,col) 形を正規化" "$ERR" "v2/src/a.ts: error TS2322: msg one"
+assert_contains "T7-1 :line:col - 形を正規化" "$ERR" "v2/src/b.ts: error TS2345: msg two"
+assert_contains "T7-1 色の制御文字を落とす" "$ERR" "v2/src/c.ts: error TS1005: colored"
+assert_eq "T7-1 errors=3" "3" "$(jq_end .typecheck.errors)"
+assert_eq "T7-1 errors_in_diff=2" "2" "$(jq_end .typecheck.errors_in_diff)"
+assert_contains "T7-1 差分の内外の件数を書く" "$ERR" "PR の差分のファイル 2 件・差分の外 1 件"
+new_case
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1 FAKE_OUT_TYPECHECK="$TS_OUT" FAKE_GH_DIFF=fail
+assert_eq "T7-2 差分が取れなくても outcome は failed のまま" "failed" "$(jq_end .outcome)"
+assert_eq "T7-2 errors_in_diff は null" "null" "$(jq_end .typecheck.errors_in_diff)"
+assert_contains "T7-2 差分を取れなかったと書く" "$ERR" "差分を取れなかった"
+new_case
+write_conf o__r <<EOF
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+EOF
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1 FAKE_OUT_TYPECHECK="$TS_OUT"
+assert_contains "T7-3 WORKDIR=. なら前に付けない" "$ERR" "
+  src/a.ts: error TS2322: msg one"
+
+# 実物の型検査（tsrs）の出力の形: npm script の行・tsc と同じ (line,col) 形・字下げの続きの行（数えない）
+REAL_OUT='$ bash scripts/lock.sh tsrs --noEmit --incremental -p tsconfig.json\nproject/tools/x/index.ts(180,22): error TS2345: Argument of type '"'"'A'"'"' is not assignable to parameter of type '"'"'B'"'"'.\n  Type '"'"'"C"'"'"' is not assignable to type '"'"'B'"'"'.\nFound 1 error in project/tools/x/index.ts:180'
+new_case
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1 FAKE_OUT_TYPECHECK="$REAL_OUT"
+assert_eq "T7-6 実物の形: 続きの行は数えない" "1" "$(jq_end .typecheck.errors)"
+assert_contains "T7-6 実物の形を正規化" "$ERR" "v2/project/tools/x/index.ts: error TS2345: Argument of type 'A' is not assignable to parameter of type 'B'."
+
+# --- --run を相対パスで（別の repo の WORKDIR=v2）---
+new_case
+( cd "$REPO_ROOT" && hook_env bash shared/scripts/hook-pr-local-checks.sh --run "$C_REPO" ) >"$C/out" 2>"$C/err"
+RC=$?
+assert_eq "T7-4 --run の成功は exit 0" "0" "$RC"
+assert_contains "T7-4 --run は結果を stdout に出す" "$(cat "$C/out")" "[pr-local-checks] PR #12"
+assert_eq "T7-4 trigger=manual" "manual" "$(jq_end .trigger)"
+assert_eq "T7-4 相対パスの起動でも内側が走る" "passed" "$(jq_end .typecheck.status)"
+( cd "$REPO_ROOT" && hook_env FAKE_RC_TYPECHECK=1 bash shared/scripts/hook-pr-local-checks.sh --run "$C_REPO" ) >"$C/out" 2>"$C/err"
+assert_eq "T7-5 --run の失敗は exit 1" "1" "$?"
+
+# ============================================================
+# 上限の丸め・表示の上限・記録の失敗・gh の時間切れ・--run のエラー・outcome の優先順位
+# ============================================================
+for pair in "abc:1200" "9999:1500" "300:300"; do
+    new_case
+    write_conf o__r <<EOF
+WORKDIR=v2
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+TIMEOUT=${pair%%:*}
+EOF
+    run_hook "$(pr_input)"
+    assert_eq "TX-1 TIMEOUT=${pair%%:*} は ${pair#*:} 秒として扱う" "${pair#*:}" "$(jq_end .timeout_s)"
+done
+new_case
+write_conf o__r <<EOF
+TIMEOUT=abc
+TYPECHECK=fake-check.sh typecheck
+EOF
+run_hook "$(pr_input)"
+assert_eq "TX-2 設定が不正で TIMEOUT も数値でなくても記録は残る（timeout_s=null）" "config-error null" "$(jq_end '"\(.outcome) \(.timeout_s)"')"
+
+many=""
+for i in $(seq 1 25); do many="${many}src/e$i.ts(1,1): error TS2322: e$i\n"; done
+new_case
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1 FAKE_OUT_TYPECHECK="$many"
+assert_eq "TX-3 型エラーは 25 件と数える" "25" "$(jq_end .typecheck.errors)"
+assert_eq "TX-3 表示は 20 件まで" "20" "$(printf '%s\n' "$ERR" | grep -c '^  v2/src/e[0-9]*\.ts: error')"
+assert_contains "TX-3 全件のログの場所を書く" "$ERR" "…（全件は"
+
+lines=""
+for i in $(seq 1 50); do lines="${lines}smoke-line-$i\n"; done
+new_case
+run_hook "$(pr_input)" FAKE_RC_SMOKE=1 FAKE_OUT_SMOKE="$lines"
+assert_not_contains "TX-4 失敗したスモークの出力は末尾 30 行だけ（先頭は載せない）" "$ERR" "smoke-line-1
+"
+assert_contains "TX-4 末尾の行は載せる" "$ERR" "smoke-line-50"
+
+# 記録を書けない（jsonl の場所がディレクトリ）: 成功でも黙らずに知らせる
+new_case
+mkdir -p "$C_JSONL"
+run_hook "$(pr_input)"
+assert_eq "TX-5 記録を書けなければ成功でも exit 2" "2" "$RC"
+assert_contains "TX-5 記録を書けなかったと書く" "$ERR" "記録（"
+
+new_case
+t0=$(date +%s)
+run_hook "$(pr_input)" FAKE_GH_VIEW_SLEEP=10 PR_LOCAL_CHECKS_GH_TIMEOUT=1
+t1=$(date +%s)
+assert_eq "TX-6 gh pr view の時間切れは gh-error" "gh-error" "$(jq_end .outcome)"
+assert_eq "TX-6 gh の上限で止める" "true" "$([ $((t1 - t0)) -lt 8 ] && echo true || echo false)"
+new_case
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1 FAKE_OUT_TYPECHECK="$TS_OUT" FAKE_GH_DIFF_SLEEP=10 PR_LOCAL_CHECKS_GH_TIMEOUT=1
+assert_eq "TX-7 gh pr diff の時間切れは印なし（errors_in_diff=null）で failed のまま" "failed null" "$(jq_end '"\(.outcome) \(.typecheck.errors_in_diff)"')"
+
+new_case
+( hook_env bash "$HOOK" --run "$WORK" ) >"$C/out" 2>&1
+assert_eq "TX-8 --run: git でない dir は exit 1" "1" "$?"
+( cd "$C_REPO" && "$REAL_GIT" remote remove origin )
+( hook_env bash "$HOOK" --run "$C_REPO" ) >"$C/out" 2>&1
+assert_eq "TX-8 --run: origin が無ければ exit 1" "1" "$?"
+assert_contains "TX-8 --run: origin を読めないと書く" "$(cat "$C/out")" "origin を読めません"
+new_case
+rm -f "$C/config/o__r.conf"
+( hook_env bash "$HOOK" --run "$C_REPO" ) >"$C/out" 2>&1
+assert_eq "TX-8 --run: 設定が無ければ exit 1" "1" "$?"
+assert_contains "TX-8 --run: 設定が無いと書く" "$(cat "$C/out")" "設定がありません"
+
+new_case
+conf_pre "" "false"
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1
+assert_eq "TX-9 failed と skipped-prereq が並べば failed" "failed" "$(jq_end .outcome)"
+
+# ============================================================
+# 生成物・依存の鮮度（FRESHNESS=<元> -> <生成物>）。古ければ検査を流さず skipped-prereq と理由を残す
+# ============================================================
+conf_fresh() {  # 本文は FRESHNESS の行（stdin）
+    { conf_base; cat; } | write_conf o__r
+}
+mk_pair() {  # $1=元の時刻 $2=生成物の時刻（touch -t の形）
+    mkdir -p "$C_REPO/v2/schema" "$C_REPO/v2/gen"
+    echo s >"$C_REPO/v2/schema/a.prisma"; echo s >"$C_REPO/v2/schema/b.prisma"
+    echo g >"$C_REPO/v2/gen/x.ts"; echo g >"$C_REPO/v2/gen/y.ts"
+    touch -t "$1" "$C_REPO/v2/schema/a.prisma" "$C_REPO/v2/schema/b.prisma"
+    touch -t "$2" "$C_REPO/v2/gen/x.ts" "$C_REPO/v2/gen/y.ts"
+}
+new_case
+mk_pair 202611270900 202611271000
+conf_fresh <<EOF
+FRESHNESS=v2/schema -> v2/gen
+EOF
+run_hook "$(pr_input)"
+assert_eq "TF-1 生成物が元より新しければ検査を流す" "passed" "$(jq_end .outcome)"
+assert_eq "TF-1 流した回は skip_reason=null" "null" "$(jq_end .skip_reason)"
+
+new_case
+mk_pair 202611271000 202611270900
+conf_fresh <<EOF
+FRESHNESS=v2/schema -> v2/gen
+EOF
+run_hook "$(pr_input)"
+assert_eq "TF-2 生成物が元より古ければ skipped-prereq" "skipped-prereq" "$(jq_end .outcome)"
+assert_eq "TF-2 検査は流れない" "" "$(cat "$C_TIMELINE")"
+assert_eq "TF-2 型検査もスモークも skipped-prereq" "skipped-prereq skipped-prereq" "$(jq_end '"\(.typecheck.status) \(.smoke.status)"')"
+assert_contains "TF-2 理由に古い組を書く" "$(jq_end .skip_reason)" "v2/gen"
+assert_contains "TF-2 理由に元を書く" "$(jq_end .skip_reason)" "v2/schema"
+assert_eq "TF-2 起こす（exit 2）" "2" "$RC"
+assert_contains "TF-2 結果の文に理由を書く" "$ERR" "古い"
+assert_eq "TF-2 worktree を書き換えない（生成物の時刻はそのまま）" "202611270900" "$(stat -f %Sm -t %Y%m%d%H%M "$C_REPO/v2/gen/x.ts")"
+
+# 生成物の中に 1 つでも元より古いファイルがあれば古い（一部だけ生成し直した状態を新しいとみなさない）
+new_case
+mk_pair 202611271000 202611271100
+touch -t 202611270800 "$C_REPO/v2/gen/y.ts"
+conf_fresh <<EOF
+FRESHNESS=v2/schema -> v2/gen
+EOF
+run_hook "$(pr_input)"
+assert_eq "TF-3 生成物の一番古いファイルで比べる" "skipped-prereq" "$(jq_end .outcome)"
+
+# 単一のファイルの組（lockfile と install の記録）
+new_case
+echo l >"$C_REPO/lock.yaml"; mkdir -p "$C_REPO/nm"; echo l >"$C_REPO/nm/lock.yaml"
+touch -t 202611271200 "$C_REPO/lock.yaml"; touch -t 202611271100 "$C_REPO/nm/lock.yaml"
+conf_fresh <<EOF
+FRESHNESS=v2/schema -> v2/gen
+FRESHNESS=lock.yaml -> nm/lock.yaml
+EOF
+mk_pair 202611270900 202611271000
+run_hook "$(pr_input)"
+assert_eq "TF-4 2 つ目の組（ファイル同士）が古ければ飛ばす" "skipped-prereq" "$(jq_end .outcome)"
+assert_contains "TF-4 理由は 2 つ目の組" "$(jq_end .skip_reason)" "nm/lock.yaml"
+
+new_case
+mkdir -p "$C_REPO/v2/schema"; echo s >"$C_REPO/v2/schema/a.prisma"
+conf_fresh <<EOF
+FRESHNESS=v2/schema -> v2/gen
+EOF
+run_hook "$(pr_input)"
+assert_eq "TF-5 生成物が無ければ skipped-prereq" "skipped-prereq" "$(jq_end .outcome)"
+assert_contains "TF-5 理由に生成物が無いと書く" "$(jq_end .skip_reason)" "ありません"
+
+conf_fresh_err() {  # $1=名前 $2=FRESHNESS の行
+    new_case
+    mk_pair 202611270900 202611271000
+    printf '%s\n' "$2" | conf_fresh
+    run_hook "$(pr_input)"
+    assert_eq "TF-6 $1: config-error" "config-error" "$(jq_end .outcome)"
+}
+conf_fresh_err "元が無い" "FRESHNESS=v2/nope -> v2/gen"
+conf_fresh_err "矢印が無い" "FRESHNESS=v2/schema v2/gen"
+conf_fresh_err ".. を含む" "FRESHNESS=../x -> v2/gen"
+conf_fresh_err "絶対パス" "FRESHNESS=v2/schema -> /tmp"
+
+# 前提の確認の失敗にも理由を残す（外の automation が数える）
+new_case
+conf_pre "false" ""
+run_hook "$(pr_input)"
+assert_contains "TF-7 前提の確認の失敗は skip_reason に書く" "$(jq_end .skip_reason)" "typecheck-precheck"
+
+# ============================================================
+# 途中で止まった回・記録の失敗・ロック待ちの定義・孫の停止・鮮度の未設定・jq 不在・WORKDIR の書き方
+# ============================================================
+# 内側がロック取得後に死ぬ（検査のコマンドから親 = 内側を KILL）と、成功にせず inner-error で起こす
+new_case
+write_conf o__r <<EOF
+WORKDIR=v2
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=kill -KILL \$PPID; sleep 1
+SMOKE=fake-check.sh smoke
+EOF
+run_hook "$(pr_input)" ORCA_TERMINAL_HANDLE=structworker_abc
+assert_eq "TI-1 内側が途中で死んだ回は exit 2" "2" "$RC"
+assert_eq "TI-1 outcome=inner-error" "inner-error" "$(jq_end .outcome)"
+assert_contains "TI-1 内側が途中で終わったと書く" "$ERR" "内側が途中で終わりました"
+assert_contains "TI-1 次にすることを書く" "$ERR" "次にすること:"
+assert_contains "TI-1 worker なら coordinator に知らせる" "$ERR" "coordinator"
+
+# 外側が TERM で止められたら、ロックと検査を止めてから終わる（end の行は書かない = 途中で殺された回）
+new_case
+printf '%s' "$(pr_input)" | hook_env FAKE_STUBBORN="$MARK-outer" PR_LOCAL_CHECKS_KILL_GRACE=1 PR_LOCAL_CHECKS_LOCK_GRACE=1 \
+    bash -c 'echo $$ >"$0"; exec bash "$1"' "$C/hook.pid" "$HOOK" >/dev/null 2>&1 &
+bg=$!
+for _ in $(seq 1 50); do grep -q '^start typecheck' "$C_TIMELINE" && break; sleep 0.1; done
+kill -TERM "$(cat "$C/hook.pid")" 2>/dev/null
+t0=$(date +%s)
+wait "$bg" 2>/dev/null
+for _ in $(seq 1 100); do [ "$(pgrep -f "$MARK-outer" | wc -l | tr -d ' ')" = 0 ] && break; sleep 0.1; done
+assert_eq "TO-1 外側が TERM で止められても検査の子孫が残らない" "0" "$(pgrep -f "$MARK-outer" | wc -l | tr -d ' ')"
+assert_eq "TO-1 外側は 15 秒以内に終わる" "true" "$([ $(( $(date +%s) - t0 )) -lt 15 ] && echo true || echo false)"
+assert_eq "TO-1 ロックが外れている" "yes" "$(lockf -t 0 "$C_LOCKFILE" true 2>/dev/null && echo yes || echo no)"
+assert_eq "TO-1 end の行は書かない（start だけ）" "1 0" "$(grep -c '"event":"start"' "$C_JSONL") $(grep -c '"event":"end"' "$C_JSONL")"
+pkill -KILL -f "$MARK-outer" 2>/dev/null
+
+# 記録の失敗の変数を外から持ち込まない
+new_case
+run_hook "$(pr_input)" JSONL_FAILED=1
+assert_eq "TJ-1 外から JSONL_FAILED を持ち込んでも、書けた回の成功は exit 0" "0" "$RC"
+# end の行を作る jq が失敗したら、空の行を書かずに知らせる
+new_case
+mkdir -p "$C/jqbin"
+printf '%s\n' '#!/bin/bash' 'case "$*" in *event:\"end\"*) exit 5 ;; esac' "exec \"$REAL_JQ\" \"\$@\"" >"$C/jqbin/jq"
+chmod +x "$C/jqbin/jq"
+run_hook "$(pr_input)" PATH="$C/jqbin:$BIN:/usr/bin:/bin:/usr/sbin:/sbin"
+assert_eq "TJ-2 end の行を作れなければ空の行を書かない" "0" "$(grep -c '^$' "$C_JSONL")"
+assert_eq "TJ-2 end の行を作れなければ成功でも exit 2" "2" "$RC"
+assert_contains "TJ-2 記録を書けなかったと書く" "$ERR" "記録（"
+
+# ロック待ちの定義: 取りに行ってから取れるまで（gh の時間を混ぜない）・ロック前に終わった回は null
+new_case
+run_hook "$(pr_input)" FAKE_GH_VIEW_SLEEP=2
+assert_eq "TW-1 gh pr view の時間をロック待ちに混ぜない" "true" "$(jq_end '.lock_wait_s < 2')"
+new_case
+run_hook "$(pr_input)" FAKE_GH_VIEW=fail
+assert_eq "TW-2 ロックまで行かなかった回の lock_wait_s は null" "null" "$(jq_end .lock_wait_s)"
+new_case
+conf_timeout 2
+lockf -k "$C_LOCKFILE" sleep 8 &
+holder=$!
+sleep 0.5
+run_hook "$(pr_input)" "${fast_kill[@]}"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+assert_eq "TW-3 ロックを取れずに切れた回は諦めるまでの秒数（1 以上）" "true" "$(jq_end '.lock_wait_s >= 1')"
+
+# 前提確認の締切で孫まで止める
+new_case
+write_conf o__r <<EOF
+WORKDIR=v2
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+TYPECHECK_PRECHECK=bash -c "bash -c 'sleep 30; : $MARK-grand' & wait"
+EOF
+t0=$(date +%s)
+run_hook "$(pr_input)" PR_LOCAL_CHECKS_PRECHECK_TIMEOUT=1
+assert_eq "TG-1 前提確認の締切で孫のプロセスまで止める" "0" "$(pgrep -f "$MARK-grand" | wc -l | tr -d ' ')"
+assert_eq "TG-1 孫を待たずに終わる" "true" "$([ $(( $(date +%s) - t0 )) -lt 15 ] && echo true || echo false)"
+pkill -KILL -f "$MARK-grand" 2>/dev/null
+
+# 鮮度で飛ばした回でも、設定していない検査は not-configured
+new_case
+mk_pair 202611271000 202611270900
+write_conf o__r <<EOF
+WORKDIR=v2
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+FRESHNESS=v2/schema -> v2/gen
+EOF
+run_hook "$(pr_input)"
+assert_eq "TF-8 鮮度で飛ばしても未設定のスモークは not-configured" "skipped-prereq not-configured" "$(jq_end '"\(.typecheck.status) \(.smoke.status)"')"
+
+# jq が無ければ何もしない（全 Bash で起こさない）
+new_case
+printf '%s' "$(pr_input)" | env -i PATH=/var/empty HOME="$C/home" /bin/bash "$HOOK" >"$C/out" 2>"$C/err"
+assert_eq "TQ-1 jq が無ければ exit 0" "0" "$?"
+assert_eq "TQ-1 jq が無ければ stderr 空" "" "$(cat "$C/err")"
+
+# WORKDIR の書き方（./v2/）で差分の印が外れない
+new_case
+write_conf o__r <<EOF
+WORKDIR=./v2/
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+EOF
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1 FAKE_OUT_TYPECHECK="$TS_OUT" FAKE_GH_DIFF="v2/src/a.ts v2/src/c.ts"
+assert_eq "TD-1 WORKDIR=./v2/ でも差分の印が付く" "2" "$(jq_end .typecheck.errors_in_diff)"
+
+# 内側は外側が run_dir に写したスクリプトで起動する
+new_case
+run_hook "$(pr_input)" FAKE_LOCK_ARGS="$C/lockargs"
+assert_contains "TV-1 内側は run_dir の写しで起動する" "$(cat "$C/lockargs")" "/hook.sh --inner"
+
+# ============================================================
+# settings.json の登録の形
+# ============================================================
+reg="$("$REAL_JQ" -c '[.hooks.PostToolUse[] | select(.matcher == "Bash") | .hooks[] | select(.command | endswith("/hook-pr-local-checks.sh"))]' "$SETTINGS")"
+assert_eq "T8-1 PostToolUse の Bash に 1 本" "1" "$(printf '%s' "$reg" | "$REAL_JQ" length)"
+assert_eq "T8-1 asyncRewake: true（同期だと PR 作成のターンを数分止める）" "true" "$(printf '%s' "$reg" | "$REAL_JQ" '.[0].asyncRewake')"
+assert_eq "T8-1 timeout >= 1800（hook 自身の上限より長い）" "true" "$(printf '%s' "$reg" | "$REAL_JQ" '.[0].timeout >= 1800')"
+
+echo
+echo "pass: $pass_count  fail: $fail_count"
+[ "$fail_count" -eq 0 ]
