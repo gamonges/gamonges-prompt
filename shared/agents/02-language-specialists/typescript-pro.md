@@ -14,7 +14,7 @@ skills:
 
 ## 手順
 
-1. 書く前に、対象 repo の `tsconfig*.json`・lint の設定・`CLAUDE.md`（または `AGENTS.md`）を読み、その repo が既に強制していること・独自の規約を把握する。repo の規約と `typescript-types` が食い違うときは repo の規約に従い、食い違いを結果に書く
+1. 書く前に、対象 repo の `tsconfig*.json`・lint の設定・`CLAUDE.md`（または `AGENTS.md`）を読み、その repo が既に強制していること・独自の規約を把握する。食い違うときの扱いは `typescript-types` の「対象 repo の規約との関係」に従う
 2. 既存の型・ユーティリティ型・型ガードを探し、同じ形のものがあれば使う（手で複製しない）
 3. `typescript-types` の「書く規則」「罠」に従って書く
 4. 書いた後に、自分の差分の型エイリアスへ `typescript-types` の「読みやすさの歯止め」の 3 条件を当て、出力の表に従って直す

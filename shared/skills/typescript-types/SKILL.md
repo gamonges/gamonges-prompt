@@ -4,7 +4,15 @@ description: TypeScript の型の基準（不正な状態を作れない書き�
 user-invocable: false
 ---
 
-> **SSOT 宣言**: TypeScript の型の書き方の基準は本スキルが single source of truth。`implement`（`.ts`/`.tsx` を書く直前に読む・委譲先に渡す）、`review`（Phase 3 の起動時に観点の実行役 `pr-lens-reviewer` に渡す）、`skills:` で preload する agent（`typescript-pro`・`backend-developer`・`frontend-developer`）はここを名指しで参照し、基準を再宣言しない。基準を更新する場合は本ファイルのみを変更する。適用の手順（いつ・誰が・何を入力にするか）は呼び出し側が持つ。
+> **SSOT 宣言**: TypeScript の型の書き方の基準は本スキルが single source of truth。`implement`（`.ts`/`.tsx` を書く直前とセルフレビューの前に読む・委譲先に渡す）、`review`（Phase 3 の起動時に観点の実行役 `pr-lens-reviewer` に渡す）、`skills:` で preload する agent（`typescript-pro`・`backend-developer`・`frontend-developer`）はここを名指しで参照し、基準を再宣言しない。基準を更新する場合は本ファイルのみを変更する。適用の手順（いつ・誰が・何を入力にするか）は呼び出し側が持つ。
+
+## 対象 repo の規約との関係
+
+書く側も見る側も、同じ順で決める（片方だけが repo に従うと、書いた型を review が違反として指摘するずれが出るため）:
+
+1. 対象 repo が明示した規約（lint・tsconfig の設定で明示して許す・禁じたもの、`CLAUDE.md`・`AGENTS.md` の文）と本スキルが食い違う → repo に従い、食い違いを結果に書く
+2. 対象 repo の tsconfig・lint が既に強制している（CI で検出される）→ review では指摘しない（「review での当て方」の 1 つ目）
+3. 対象 repo にルールが無いだけ → 本スキルの基準を当てる（設定が無いことを、明示した規約とみなさない）
 
 ## 目的
 
@@ -40,12 +48,13 @@ user-invocable: false
 
 1. **判別 Union の分割代入で絞り込みが効かない形**
    - 効く: `const { kind, payload } = action` の後の `if (kind === "x")`、引数の分割代入 `({ kind, payload }: Action)`、`const { kind } = res` の後に元の `res.value` を読む
-   - 効かない（payload は Union のまま。`res.value` は「存在しない」エラー）:
+   - 効かない（payload は Union のまま。`res.value` は、`value` が片方のメンバーにだけあれば「存在しない」エラー。両方にあれば各メンバーの型の Union になり、狭い型を求める箇所でだけエラーになる。同じ型なら何も起きず、絞り込めていないことに気づけない）:
      - `let` で分割代入した
      - 分割代入に既定値を付けた（`const { kind, payload = 0 } = action`）
      - 判別子を関数に通した値で分岐した（`const kind = normalize(res.kind)`）
      - 判別子が入れ子のプロパティにある（`{ meta: { kind: "a" } } | …` の `meta.kind`。分割代入でも別名でも効かない）
-   - 効かない形を書いたら、`const` の分割代入か、元のオブジェクトの判別子で直接分岐する形に直す
+   - `let`・既定値・関数に通した値の形を書いたら、`const` の分割代入か、元のオブジェクトの判別子で直接分岐する形に直す
+   - 判別子が入れ子の形は、入れ子のまま直接分岐しても効かない（`if (res.meta.kind === "a") return res.value` も同じエラー）。判別子をトップレベルに移す（`{ kind: "a"; meta: … }`）か、外側の Union を絞る型ガードを書く: `(r: R): r is Extract<R, { meta: { kind: "a" } }> => r.meta.kind === "a"`（各メンバーの `meta.kind` が単一のリテラルのときに限る。`"a" | "b"` を持つメンバーは `Extract` の結果から外れる）
 2. **`keyof (A | B)` は共通のキーだけになる**
    - Union のどれかにあるキーではない。全メンバーのキーが要るなら `A | B` を分配する条件型で取る（`T extends unknown ? keyof T : never`）
 3. **`Omit<A | B, K>` は Union を潰す**
@@ -62,8 +71,8 @@ user-invocable: false
 
 | 条件 | 内容 | 数え方 |
 |------|------|--------|
-| (a) | 条件型の入れ子が 2 段以上、または再帰し、かつ意図のコメント（何を禁じ・何を導くか）が無い | 条件型の `extends ? :` の入れ子の深さ |
-| (b) | 型パラメータを持ち、使う箇所が 1 つだけ（複製を避ける目的が無い）。型パラメータの無い型は (b) を判定しない | repo 内の参照数（`rg -w <型名>` の定義以外の行） |
+| (a) | 条件型の入れ子が 2 段以上、または条件型が自分自身を参照し、かつ意図のコメント（何を禁じ・何を導くか）が無い。条件型を含まない再帰の型エイリアス（`type Json = string \| Json[]` 等）は (a) に当たらない | 条件型の `extends ? :` の入れ子の深さ |
+| (b) | 型パラメータを持ち、export されておらず、使う箇所が 1 つだけ（複製を避ける目的が無い）。型パラメータの無い型・export した型（外から使う。repo 内の参照数では数えられない）・罠で勧めているユーティリティ型（`DistributiveOmit` 等）は (b) を判定しない | repo 内の参照数（`rg -w <型名>` の定義以外の行） |
 | (c) | Mapped / Conditional Types を使っているが、`Pick`・`Omit`・インデックスアクセスで同じ型が書ける、または展開した具体的な型の方が短い | 書き換え後の型を実際に書いて比べる（書き換え案を指摘に添える） |
 
 **型 1 つにつき指摘は 1 件**にまとめ、該当した条件をすべて列挙する。
@@ -85,9 +94,7 @@ user-invocable: false
 | 設定 | 機械化する規則 | 補足 |
 |------|---------------|------|
 | `strict: true` | 規則 4（暗黙の `any` の禁止・`null` の検査） | tsc 7.0.2 では既定で有効。古い版や継承した tsconfig で外れないよう明示する |
-| `noUncheckedIndexedAccess: true` | 規則 3（インデックスアクセスの結果に `undefined` を含める） | 注釈で広げた `Record` の存在しないキーの参照を検出する |
-| `exactOptionalPropertyTypes: true` | 規則 1（「無い」と「`undefined` が入っている」を区別） | |
-| `noImplicitOverride: true` | 規則 6（基底の変更で上書きが黙って外れるのを防ぐ） | |
+| `noUncheckedIndexedAccess: true` | 規則 3（インデックスアクセスの結果に `undefined` を含める） | `strict` に含まれない。注釈で広げた `Record` の存在しないキーの参照自体は通るが、結果が `undefined` を含むので、検査なしに使うとエラーになる |
 | `noFallthroughCasesInSwitch: true` | 規則 2 の補助（`case` の落下を検出） | 網羅検査の代わりにはならない |
 | `@typescript-eslint/switch-exhaustiveness-check` | 規則 2 | 型情報を使うルール（type-aware の lint 設定が要る） |
 | `@typescript-eslint/no-explicit-any` | 規則 4 | |
@@ -95,11 +102,18 @@ user-invocable: false
 | `@typescript-eslint/no-unsafe-assignment`・`-argument`・`-call`・`-member-access`・`-return` | 規則 4（`any` の伝播） | 型情報を使うルール |
 | `@typescript-eslint/no-unsafe-type-assertion` | 規則 4・6（型を狭める `as`） | 型情報を使うルール |
 
+規則外の推奨（上の規則を機械化するものではない。review で、設定が無いことを規則の違反の根拠にしない）:
+
+| 設定 | 効果 |
+|------|------|
+| `exactOptionalPropertyTypes: true` | 省略できるプロパティで、「無い」と「`undefined` が入っている」を区別する |
+| `noImplicitOverride: true` | 基底のメソッドの上書きに `override` を求め、基底の変更で上書きが黙って外れるのを防ぐ |
+
 ## review での当て方
 
-- (a) 対象 repo の tsconfig・lint が既に強制しているもの（CI で検出されるもの）は指摘しない（`/review` の CI exclusion rule と同じ）
-- (b) tsconfig・lint の推奨から外れることを指摘するのは、差分が `tsconfig*.json`・eslint の設定ファイル（`eslint.config.*`・`.eslintrc*`）を変えたときだけ。毎 PR で同じ指摘を繰り返さないため
-- (c) 読みやすさの歯止めに当たる型は、型の正しさと同じ重さで指摘する
+- 対象 repo の tsconfig・lint が既に強制しているもの（CI で検出されるもの）は指摘しない（`/review` の CI exclusion rule と同じ）
+- tsconfig・lint の推奨から外れることを指摘するのは、差分が `tsconfig*.json`・eslint の設定ファイル（`eslint.config.*`・`.eslintrc*`）を変えたときだけ。毎 PR で同じ指摘を繰り返さないため
+- 読みやすさの歯止めに当たる型は、型の正しさと同じ重さで指摘する
 - 規則・罠に当たる箇所は、どの規則・罠かの番号と、効く形への書き換え案を添える
 
 ## 書く側での当て方
