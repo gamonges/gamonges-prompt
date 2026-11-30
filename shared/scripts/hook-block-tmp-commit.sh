@@ -77,12 +77,14 @@ EOF
   exit 0
 fi
 
-# (2) git commit の時点の検査。前段は正規表現で「git … commit」を含むかだけを見て、判定は python に任せる。
+# (2) git commit の時点の検査。判定は python に任せる。
 #     python の失敗は deny に倒す（tmp/ の commit 禁止は確認ではなく規則なので、読めないときは書き直してもらう）。
 #     プログラムはコマンド置換の外で読む（bash 3.2 は $(...) の中のヒアドキュメントのバッククォートで構文エラーになる）。
 #     python のソースの行に長い日本語を書かない（macOS の python 3.9 が偽の UTF-8 エラーを出す）
-GIT_COMMIT_RE="(^|[^A-Za-z0-9_./-])[[:space:]]*git[[:space:]]+(${GIT_GLOBAL_OPT}[[:space:]]+)*commit([[:space:]]|[;&|)\`]|\$)"
-if ! matches "$COMMAND" "$GIT_COMMIT_RE"; then
+#     前段は緩く取る（引用符・バックスラッシュ・改行を除いて git と commit の語を含むか）。正規表現で絞ると、
+#     /usr/bin/git commit・"git" commit・git -p commit が python に届かない。除くのは tr で行い、失敗したら python に回す
+COMMIT_PROBE=$(printf '%s' "$COMMAND" | tr -d '\n"\\'"'") || COMMIT_PROBE="git commit"
+if [[ "$COMMIT_PROBE" != *git* || "$COMMIT_PROBE" != *commit* ]]; then
   exit 0
 fi
 read -r -d '' CLASSIFY_COMMIT <<'PY' || true
@@ -269,10 +271,6 @@ def shell_script(args):
     return None
 
 
-def plain(w):
-    return w.replace("\\", "").replace('"', "").replace("'", "")
-
-
 def literal_vars(cmd):
     # コマンド中でちょうど 1 回、単独の代入（NAME=値・export NAME=値）で値に $ やバッククォートを含まないものだけ。
     # for・read・select で回す名前と、+= で足す名前は展開しない（実行時の値が代入と違いうる）
@@ -330,13 +328,39 @@ def move(here, target, keep):
 
 
 
+# cd を確定とみなさない制御の語（中の cd は実行されないことがある）
+CONTROL = {"if", "then", "elif", "else", "while", "until", "for", "case", "do", "{"}
+
+
+def segments_seps(cmd):
+    # segments() と同じ分け方で、各セグメントの直前の区切り（先頭は None。改行は ;）も返す
+    cmd = cmd.replace("\\\n", "").replace("\n", " ; ")
+    cmd = re.sub(r"(?:(?<=[\s;&|()])|^)\d+(?=[<>])", "", cmd)
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    segs, cur, skip, sep = [], [], False, None
+    for t in lex:
+        if skip:
+            skip = False
+        elif re.fullmatch(r"[<>&]*[<>][<>&]*", t):
+            skip = True
+        elif t in SEPARATORS or set(t) <= set(";&|()"):
+            segs.append((sep, cur))
+            cur, sep = [], t
+        else:
+            cur.append(t)
+    segs.append((sep, cur))
+    return segs
+
+
 def is_tmp(rel):
     return rel == "tmp" or rel.startswith("tmp/")
 
 
 def commit_paths(args):
-    # git commit のパス指定（無ければ None）。読めない形（$・glob・ファイルからの指定）は "?" を返す
-    paths, i = [], 0
+    # 戻り値: (--include の有無, パス指定)。パス指定は無ければ None、読めない形（$・glob・ファイルからの指定）は "?"
+    paths, i, include = [], 0, False
     while i < len(args):
         a = args[i]
         if a == "--":
@@ -345,12 +369,14 @@ def commit_paths(args):
         if a.startswith("--"):
             name = a.partition("=")[0]
             if name == "--pathspec-from-file":
-                return "?"
+                return include, "?"
+            include = include or name == "--include"
             if name in COMMIT_VALUE_OPTS and "=" not in a:
                 i += 1
         elif a.startswith("-") and len(a) > 1:
             # -am x・-mx のまとめ書き。値を取る文字の後ろが空なら次の語が値
             for j, ch in enumerate(a[1:], start=1):
+                include = include or ch == "i"
                 if "-" + ch in COMMIT_VALUE_OPTS:
                     if j == len(a) - 1:
                         i += 1
@@ -359,34 +385,46 @@ def commit_paths(args):
             paths.append(a)
         i += 1
     if not paths:
-        return None
+        return include, None
     if any(re.search(r"[$`*?\[]", p) for p in paths):
-        return "?"
-    return paths
+        return include, "?"
+    return include, paths
 
 
 def check_commit(where, args):
     # 実行先が不明な commit は見ない（確定できないことでは止めない）
     if not where:
         return
-    paths = commit_paths(args)
+    include, paths = commit_paths(args)
     for c in sorted(where):
-        if isinstance(paths, list):
-            hit = next((p for p in paths if is_tmp(os.path.normpath(p))), None)
-            if hit:
-                raise Block(f"TMP:{hit}")
-            continue
         rc, top = git(c, "rev-parse", "--show-toplevel")
         if rc != 0 or not top.strip():
             continue
+        top = top.strip()
         rc, prefix = git(c, "rev-parse", "--show-prefix")
         prefix = prefix.strip() if rc == 0 else ""
-        rc, names = git(top.strip(), "diff", "--cached", "--name-only", "-z")
+        if isinstance(paths, list):
+            # パスは実行先から repo のルート相対に直し、ルート直下と実行先の直下の両方で照合する
+            for p in paths:
+                # realpath で揃える（macOS の /var と /private/var のような symlink の違いで、ルートの外と読まない）
+                rel = os.path.relpath(os.path.realpath(os.path.join(c, p)), os.path.realpath(top))
+                if not rel.startswith(".."):
+                    hit_tmp(rel, prefix)
+            # --include は指定したパスに加えて staged も commit する。パス指定だけなら staged の他のファイルは入らない
+            if not include:
+                continue
+        rc, names = git(top, "diff", "--cached", "--name-only", "-z")
         if rc != 0:
             raise Block("FAIL:git diff --cached")
         for name in names.split("\0"):
-            if name and (is_tmp(name) or (prefix and is_tmp(name[len(prefix):]) and name.startswith(prefix))):
-                raise Block(f"TMP:{name}")
+            if name:
+                hit_tmp(name, prefix)
+
+
+def hit_tmp(name, prefix):
+    # name は repo のルート相対。ルート直下の tmp/ と、commit したディレクトリ（prefix）の直下の tmp/ を止める
+    if is_tmp(name) or (prefix and name.startswith(prefix) and is_tmp(name[len(prefix):])):
+        raise Block(f"TMP:{name}")
 
 
 def git_args(seg, k):
@@ -417,7 +455,10 @@ def scan(cmd, depth=0, here=None):
             o, c = scan(sub, depth + 1, here)
             opaque, commits = opaque or o, commits + c
     keep = bool(re.search(r"[()]|(?<![|&>])[|&](?![|&>])", stripped))
-    for seg in segments(stripped):
+    pairs = segments_seps(stripped)
+    # cd を確定とみなすのは、列の先頭か ; の後の cd で、制御の語と || が無いときだけ（destructive-git と同じ規則）
+    control = any(sep == "||" for sep, _ in pairs) or any(t in CONTROL for _, seg in pairs for t in seg)
+    for sep, seg in pairs:
         k = 0
         while k < len(seg) and (assignment(seg[k]) or seg[k] in SHELL_KEYWORDS
                                 or (seg[k] in PREFIXES and k + 1 < len(seg) and not seg[k + 1].startswith("-"))):
@@ -426,7 +467,8 @@ def scan(cmd, depth=0, here=None):
             continue
         head, rest = os.path.basename(seg[k]), seg[k + 1:]
         if head in ("cd", "pushd", "popd"):
-            here = None if head == "popd" else move(here, rest[0] if rest else None, keep)
+            sure = sep in (None, ";") and not control and not keep
+            here = None if head == "popd" else move(here, rest[0] if rest else None, not sure)
             continue
         if head in SHELLS or head == "eval":
             script = shell_script(rest) if head in SHELLS else " ".join(rest)
@@ -467,7 +509,9 @@ def scan(cmd, depth=0, here=None):
 try:
     CMD, CWD, CODEX = os.environ["CMD"], os.environ.get("CWD", ""), os.environ.get("IS_CODEX") == "1"
     VARS = literal_vars(CMD)
-    opaque, commits = scan(CMD, here=None if (CODEX or not CWD) else frozenset({os.path.normpath(CWD)}))
+    # Codex の workdir は見えないが、commit の検査は cwd の repo も見る（見る repo が増えても通すものは増えない）。
+    # push の判定（hook-confirm-destructive-git.sh）は通す側なので、Codex の初期値は None のまま
+    opaque, commits = scan(CMD, here=None if not CWD else frozenset({os.path.normpath(CWD)}))
     if commits and opaque:
         raise Block(f"OPAQUE:{opaque}")
     for where, args in commits:

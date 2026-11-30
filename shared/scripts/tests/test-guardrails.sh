@@ -401,11 +401,37 @@ assert_hook_contains "CL-4 別のセグメントの ALLOW_LOCAL_LINK=1 は抜け
     "$(run_hook 'ALLOW_LOCAL_LINK=1 true; git commit -m x' "$g3")" '"permissionDecision": "deny"'
 assert_hook_contains "CL-4b 改行で区切った前の行の ALLOW_LOCAL_LINK=1 も抜け道にならない" \
     "$(run_hook "$(printf 'ALLOW_LOCAL_LINK=1 true\ngit commit -m x')" "$g3")" '"permissionDecision": "deny"'
+assert_hook_contains "CL-4c 単純コマンドの途中の ALLOW_LOCAL_LINK=1（echo の引数）は抜け道にならない" \
+    "$(run_hook 'echo ALLOW_LOCAL_LINK=1 git commit -m x' "$g3")" '"permissionDecision": "deny"'
+assert_hook_contains "CL-4d 別の代入の引用された値の中の ALLOW_LOCAL_LINK=1 は抜け道にならない" \
+    "$(run_hook 'A="x ALLOW_LOCAL_LINK=1" git commit -m x' "$g3")" '"permissionDecision": "deny"'
+assert_hook_contains "CL-4e 1 本目の commit の抜け道を、同じ形の 2 本目の commit に引き継がない" \
+    "$(run_hook 'ALLOW_LOCAL_LINK=1 git commit -m a && true && git commit -m b' "$g3")" '"permissionDecision": "deny"'
+# 一致の文字列が同じ（どちらも " git commit "）になる形。最初の出現で手前を切ると、2 本目が 1 本目の代入を拾う
+assert_hook_contains "CL-4e 一致の文字列が同じ 2 本目の commit にも、1 本目の抜け道を引き継がない" \
+    "$(run_hook "$(printf 'ALLOW_LOCAL_LINK=1 git commit -m a\n git commit -m b')" "$g3")" '"permissionDecision": "deny"'
+assert_hook_empty "CL-4f 先頭の代入の並びの中の ALLOW_LOCAL_LINK=1 は通す" \
+    "$(run_hook 'A=1 ALLOW_LOCAL_LINK=1 git commit -m x' "$g3")"
 assert_hook_empty "CL-5 パス指定の commit は、指定していない staged の package.json で止めない" \
     "$(run_hook 'git commit -m x -- src/a.ts' "$g3")"
 assert_hook_contains "CL-6 パス指定に package.json を含む commit は止める" \
     "$(run_hook 'git commit -m "x" -- apps/web/package.json' "$g3")" '"permissionDecision": "deny"'
 out="$(jq -nc --arg w "$g3" '{tool_input:{command:"git commit -m x"},cwd:$w,turn_id:"t"}' | bash "$HOOK" 2>/dev/null)"
+# --include は指定パスの作業ツリーの変更も commit する（staged でない link: を見落とさない）
+cl_wt="$WORK/cl-wt"
+git_init "$cl_wt"
+mkdir -p "$cl_wt/apps/web" "$cl_wt/src"
+touch "$cl_wt/pnpm-lock.yaml"
+echo '{"dependencies":{"@x/contract":"1.0.0"}}' > "$cl_wt/apps/web/package.json"
+echo a > "$cl_wt/src/a.ts"
+git -C "$cl_wt" add pnpm-lock.yaml apps/web/package.json src/a.ts
+git -C "$cl_wt" commit -qm init
+echo '{"dependencies":{"@x/contract":"link:../../../contract"}}' > "$cl_wt/apps/web/package.json"
+echo b > "$cl_wt/src/a.ts"
+assert_hook_contains "CL-9 --include で作業ツリーにだけある link: を指定すると止める" \
+    "$(run_hook 'git commit -i -m x -- apps/web/package.json' "$cl_wt")" '"permissionDecision": "deny"'
+assert_hook_empty "CL-9 パス指定で link: の無いファイルだけを commit するなら止めない（上と対）" \
+    "$(run_hook 'git commit -m x -- src/a.ts' "$cl_wt")"
 # decision_of・reason_of は後ろで定義するので、ここでは jq で直接読む
 assert_contains "CL-7 検出の deny は Codex でも deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "deny"
 assert_not_contains "CL-7 検出の deny の理由に [要確認] を付けない" "$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out")" "[要確認]"
@@ -2512,7 +2538,25 @@ tc "pass: 非 git ディレクトリ" pass 'git commit -m x' "$t_dir"
 tc "pass: パス指定に tmp/ を含まない（staged の tmp/ は commit されない）" pass 'git commit -m x -- src/a.ts' "$TC_TMP"
 tc "pass: 別の repo の commit（cwd の staged の tmp/ は見ない）" pass "git -C $TC_CLEAN commit -m x" "$TC_TMP"
 tc "pass: 直接の引数の add と commit（読める add）" pass 'git add src/a.ts && git commit -m x' "$TC_CLEAN"
-tc "pass: Codex で -C が無い（実行先が見えないので止めない）" pass 'git commit -m x' "$TC_TMP" codex
+tc "deny: Codex で -C が無くても cwd の repo の staged の tmp/ を見る（旧は止めなかった）" deny 'git commit -m x' "$TC_TMP" codex
+# Codex でも cwd の repo を見る（workdir は見えないが、見る repo が増えても通すものは増えない）。-C の絶対パスがあればそちらを見る
+tc "pass: Codex でも、-C の絶対パスの repo がきれいなら cwd の staged の tmp/ は見ない" pass "git -C $TC_CLEAN commit -m x" "$TC_TMP" codex
+# パス指定の commit: --include は staged も commit する。パスは実行先から repo のルート相対に直し、ルート直下と実行先の直下で照合する
+tc "deny: -i のパス指定でも staged の tmp/ を見る" deny 'git commit -i -m x -- src/a.ts' "$TC_TMP"
+tc "deny: --include のパス指定でも staged の tmp/ を見る" deny 'git commit --include -m x src/a.ts' "$TC_TMP"
+tc "deny: -im のまとめ書き" deny 'git commit -im x -- src/a.ts' "$TC_TMP"
+tc "deny: パス指定の絶対パスの tmp/" deny "git commit -m x -- $TC_CLEAN/tmp/x.md" "$TC_CLEAN"
+tc "deny: サブディレクトリから ../tmp/ のパス指定" deny 'git commit -m x -- ../tmp/x.md' "$TC_CLEAN/v2"
+tc "deny: サブディレクトリの直下の tmp/ のパス指定" deny 'git commit -m x -- tmp/y.md' "$TC_CLEAN/v2"
+tc "pass: サブディレクトリから ../src/ のパス指定" pass 'git commit -m x -- ../src/a.ts' "$TC_CLEAN/v2"
+tc "deny: -i で作業ツリーにだけある tmp/ を指定" deny 'git commit -i -m x -- tmp/x.md' "$TC_CLEAN"
+# 前段は git と commit の語だけを見て python に任せる（フルパス・引用・グローバルオプションの git を落とさない）
+tc "deny: /usr/bin/git commit" deny '/usr/bin/git commit -m x' "$TC_TMP"
+tc "deny: 引用した git" deny '"git" commit -m x' "$TC_TMP"
+tc "deny: git -p commit" deny 'git -p commit -m x' "$TC_TMP"
+# cd を確定とみなすのは列の先頭か ; の後だけ（&& の後の cd は実行されず、commit が cwd で走ることがある）
+tc "deny: && の後の cd（実行されなければ cwd の staged の tmp/ を commit する）" deny "false && cd $TC_CLEAN; git commit -m x" "$TC_TMP"
+tc "pass: 先頭の cd は確定（cd 先はきれい）" pass "cd $TC_CLEAN && git commit -m x" "$TC_TMP"
 TC_MSG="$(i=0; while [[ $i -lt 300 ]]; do printf 'これは長い日本語のコミットメッセージの行です。'; i=$((i + 1)); done)"
 # 判定に失敗したら deny に倒す（tmp/ の commit 禁止は規則なので、読めないときは書き直してもらう）
 TC_FAKE="$WORK/tc-fake-python"

@@ -164,7 +164,7 @@ GIT_C_RE="git[[:space:]]+-C[[:space:]]+$PATH_ARG"
 check_commit() {  # $1=git commit の一致文字列
   local matched="$1"
   local prefix base base_resolved GIT_C_MATCHES CD_MATCHES extracted resolved toplevel
-  local COMMIT_ARGS scope_label changed pkg_diff lock_diff commit_dir
+  local COMMIT_ARGS scope_label changed pkg_diff lock_diff ws_diff commit_dir
   local -a DIFF_SCOPE
 
   # 2-3. 基点を決める。既定は .cwd で、コマンドから静的に抽出できれば上書きする。
@@ -174,7 +174,9 @@ check_commit() {  # $1=git commit の一致文字列
 
   # リテラルの最初の出現で切るため、同じ文字列が手前にあると prefix が短くなる。
   # その場合の結果は「基点を上書きしない」= 安全側
-  prefix="${COMMAND%%"$matched"*}"
+  # 手前と後ろは、一致のループが読み進めた位置から取る（MATCH_PREFIX・MATCH_REST）。最初の出現で切ると、同じ
+  # 一致文字列の 2 本目が 1 本目の手前（代入・cd）を拾う
+  prefix="$MATCH_PREFIX"
 
   GIT_C_MATCHES=$(echo "$matched" | grep -oE "$GIT_C_RE" || true)
   CD_MATCHES=$(echo "$prefix" | grep -oE "$CD_RE" || true)
@@ -238,10 +240,13 @@ check_commit() {  # $1=git commit の一致文字列
 
   # 抜け道: 一致した git commit と同じ単純コマンドの先頭の代入に ALLOW_LOCAL_LINK=1 がある
   # 一致は先頭の境界の 1 文字（; や改行）から始まりうるので、それも含めて区切る
+  # git の前が「引用・$・バッククォートを含まない単純な代入の並び」で、その中に ALLOW_LOCAL_LINK=1 があるときだけ。
+  # echo の引数や、別の代入の引用された値の中の文字列を抜け道にしない
   local simple="${prefix}${matched:0:1}"
   simple="${simple##*[;&|(]}"
   simple="${simple##*$'\n'}"
-  if [[ " $simple " == *" ALLOW_LOCAL_LINK=1 "* ]]; then
+  local allow_re='^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]"'"'"'`$]*[[:space:]]+)*ALLOW_LOCAL_LINK=1[[:space:]]+([A-Za-z_][A-Za-z0-9_]*=[^[:space:]"'"'"'`$]*[[:space:]]+)*$'
+  if [[ "$simple " =~ $allow_re ]]; then
     trace "matched=false reason=allow-local-link"
     return 0
   fi
@@ -255,7 +260,7 @@ check_commit() {  # $1=git commit の一致文字列
   #    なり、`cd ~/repos/commit-abc && git commit` のようにパス中の commit で切れてスコープが化ける。
   #    さらにメッセージ本文で打ち切る。本文まで読むと `git commit -m "fix -a flag"` の -a に
   #    誤爆して diff HEAD に広がり、staged していない link: で ask が出る（過剰検知）
-  COMMIT_ARGS="${COMMAND#*"$matched"}"
+  COMMIT_ARGS="$MATCH_REST"
   COMMIT_ARGS="${COMMIT_ARGS%%[\"\']*}"
   if matches "$COMMIT_ARGS" '(^|[[:space:]])(--all([[:space:]]|=|$)|-[A-Za-z]*a[A-Za-z]*([[:space:]]|$))'; then
     DIFF_SCOPE=(diff HEAD)
@@ -264,13 +269,21 @@ check_commit() {  # $1=git commit の一致文字列
     DIFF_SCOPE=(diff --cached)
     scope_label=diff-cached
   fi
+  # --include（-i）は指定したパスの作業ツリーの変更に加えて staged も commit する。指定パスに絞らず、作業ツリーと
+  # HEAD の差分の全体を見る（-a と同じ。指定パスの外の未ステージも見る分だけ広いが、止める側に広いだけ）
+  local include=0
+  if matches "$COMMIT_ARGS" '(^|[[:space:]])(--include([[:space:]]|=|$)|-[A-Za-z]*i[A-Za-z]*([[:space:]]|$))'; then
+    include=1
+    DIFF_SCOPE=(diff HEAD)
+    scope_label=include
+  fi
   # パスを指定した commit（git commit … -- <paths>）は、指定したパスの作業ツリーの内容だけを commit する。
   # index の他の staged を理由に止めない。読めない形（$・バッククォート・glob・引用）なら全体のまま（安全側）
   local -a PATHSPEC=()
-  local commit_rest="${COMMAND#*"$matched"}"
+  local commit_rest="$MATCH_REST"
   commit_rest="${commit_rest%%[;&|]*}"
   commit_rest="${commit_rest%%$'\n'*}"
-  if [[ " $commit_rest " == *" -- "* ]]; then
+  if [[ "$include" -eq 0 && " $commit_rest " == *" -- "* ]]; then
     local spec_text="${commit_rest#* -- }"
     if [[ "$spec_text" != *[\$\`*?\[\"\']* && -n "${spec_text// /}" ]]; then
       read -r -a PATHSPEC <<<"$spec_text"
@@ -333,7 +346,7 @@ check_commit() {  # $1=git commit の一致文字列
   fi
 
   trace "matched=false reason=no-local-link base=$base"
-    return 0
+  return 0
 }
 
 # 種類ごとの差分。パス指定の commit では、指定したパスの中で変わったファイルのうち、その種類のものだけを見る
@@ -361,8 +374,20 @@ scope_diff() {  # $1=pathspec の glob, $2=ファイル名の正規表現。呼�
 # 同じ機序は grep -q でも起きる（早期終了するのが head か grep かの違いでしかない）ため、
 # 真偽を返す照合はすべて matches() を通す。この原理を head -1 についてだけ書いて隣の行の
 # grep -q に適用し損ねていたことが、5 箇所の fail-open を残した直接の原因だった
+# 一致は出現順に並ぶので、読み進めた位置（CONSUMED・REMAINING）から各一致の手前と後ろを取る
+CONSUMED=""
+REMAINING="$COMMAND"
 while IFS= read -r one_match; do
   [[ -z "$one_match" ]] && continue
+  if [[ "$REMAINING" == *"$one_match"* ]]; then
+    MATCH_PREFIX="${CONSUMED}${REMAINING%%"$one_match"*}"
+    MATCH_REST="${REMAINING#*"$one_match"}"
+    CONSUMED="${MATCH_PREFIX}${one_match}"
+    REMAINING="$MATCH_REST"
+  else
+    MATCH_PREFIX="${COMMAND%%"$one_match"*}"
+    MATCH_REST="${COMMAND#*"$one_match"}"
+  fi
   # deny を出したら打ち切る。同じ commit 群に複数の該当があっても、止めるのは 1 回で足りる
   check_commit "$one_match" || exit 0
 done < <(printf '%s\n' "$COMMAND" | grep -oE "$GIT_COMMIT_RE" || true)
