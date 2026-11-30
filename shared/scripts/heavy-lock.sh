@@ -179,16 +179,21 @@ wait_file="$lock_dir/wait-$$.info"
 #   （親だけが終わると、別グループの子が枠の外に残る）
 # - 子が先に終わっても孫が残っていれば、枠を持ったまま全員の終了を待つ
 run_holding_lock() {
-    local slot=$1 child status pending=""
+    local slot=$1 child status pending="" cmdline
     shift
     trap 'pending=TERM' TERM HUP
     trap 'pending=INT' INT
+    # owner は 1 行の形で読むので、コマンドの改行は空白にする。子の起動の前に書く（前の持ち主の行が残っていると、
+    # 取った直後の --status が「heavy-lock 以外」と出る）。子の PID は起動の後に書き直す
+    cmdline="$*"
+    cmdline="${cmdline//$'\n'/ }"
+    printf '%s pid=- lock=%s cwd=%s cmd=%s\n' "$(date '+%H:%M:%S')" "$$" "$PWD" "$cmdline" >"$lock_dir/slot-$slot.owner"
     exec 3<&0
     set -m
     env HEAVY_LOCK_HELD=1 ${child_env[@]+"${child_env[@]}"} "$@" <&3 3<&- 9>&- &
     child=$!
     set +m
-    printf '%s pid=%s lock=%s cwd=%s cmd=%s\n' "$(date '+%H:%M:%S')" "$child" "$$" "$PWD" "$*" >"$lock_dir/slot-$slot.owner"
+    printf '%s pid=%s lock=%s cwd=%s cmd=%s\n' "$(date '+%H:%M:%S')" "$child" "$$" "$PWD" "$cmdline" >"$lock_dir/slot-$slot.owner"
     if [ -n "${HEAVY_LOCK_TEST_SPAWN_DELAY:-}" ]; then
         # テスト専用: 差し替えの前の隙間を広げ、そこに居ることを目印で知らせる
         touch "$HEAVY_LOCK_TEST_SPAWN_DELAY"
@@ -211,7 +216,9 @@ run_holding_lock() {
     exit "$status"
 }
 
+sleep_pid=""
 on_wait_signal() {
+    [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
     rm -f "$wait_file"
     exit "$1"
 }
@@ -254,5 +261,7 @@ while :; do
     fi
     # 前景の sleep の間は trap が遅れるので、バックグラウンドにして wait で待つ（TERM ですぐ戻る）
     sleep 2 &
-    wait $!
+    sleep_pid=$!
+    wait "$sleep_pid"
+    sleep_pid=""
 done

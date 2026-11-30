@@ -23,7 +23,7 @@
 # 自動で包まない（updatedInput）: Codex は permissionDecision: allow と updatedInput に未対応で、挙動が分かれる。
 # 案内は前置き（代入・timeout など）を組み直さない（shlex で組み直すと代入の引用と展開が壊れる）。前置きがあるときは文で指示する。
 # python3 が落ちたときは素通し。重い処理の枠であって安全のガードではないので、全 Bash を止めるより開く側に倒す。
-# 既知の制限: 変数で組んだコマンド名・xargs・スクリプトファイルの中身・case の中は見ない。
+# 既知の制限: 変数で組んだコマンド名・xargs・スクリプトファイルの中身・case の中・引用で語を割った形は見ない。
 # 抜け道: セグメントの先頭（env の中を含む）に HEAVY_LOCK_SKIP=1（ユーザーに確認して許可を得たときだけ）。
 
 set -uo pipefail
@@ -42,7 +42,8 @@ LOCK_SCRIPT="$SELF_DIR/heavy-lock.sh"
 CONFIG_DIR="${HEAVY_LOCK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-prompt/heavy-lock}"
 
 # 足切り: 規則の先頭の語も heavy-lock.sh も文字列に無ければ、python を起動しない（全 Bash で走るため）。
-# 正規化は語を外す・選ぶだけなので、一致する規則の先頭の語は必ず文字列のどこかにある。
+# 正規化は語を外す・選ぶだけなので、普通に書いたコマンドでは一致する規則の先頭の語が文字列のどこかにある
+# （v''itest のように引用で語を割った形は拾わない。抜けようとする書き方までは防がない）。
 # 先頭の語が glob の規則があるときは、文字列で探せないので足切りしない。行の読み方（空白・\r・コメント）は python と揃える
 needed=0
 [[ "$COMMAND" == *heavy-lock.sh* ]] && needed=1
@@ -195,22 +196,27 @@ def walk(s, i=0, stop=False, dq=False):
     return n, "".join(out), subs, bodies
 
 
+HERESTRINGS = []
+
+
 def tokens(cmd):
-    """区切り（; & | 改行）と括弧を記号にした語の並び。リダイレクトの記号と対象の語は捨てる。
-    場所は和集合で判定するので、括弧（サブシェル）とプロセス置換は区切りとして扱う"""
+    """区切り（; & | 改行）と括弧を記号にした語の並び。リダイレクトの記号と対象の語は捨てる（ヒア文字列の中身は
+    HERESTRINGS に取っておく）。場所は和集合で判定するので、括弧（サブシェル）とプロセス置換は区切りとして扱う"""
     cmd = cmd.replace("\\\n", "").replace("\n", " ; ")
     cmd = re.sub(r"(?:(?<=[\s;&|()])|^)\d+(?=[<>])", "", cmd)
     lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     lex.commenters = ""
-    out, skip = [], False
+    out, skip = [], None
     for t in lex:
         if skip:
-            skip = False
+            if skip == "<<<":
+                HERESTRINGS.append(t)
+            skip = None
         elif re.fullmatch(r"[<>]\(", t) or set(t) <= set(";&|()"):
             out.append(None)
         elif re.fullmatch(r"[<>&]*[<>][<>&]*", t):
-            skip = True
+            skip = t
         else:
             out.append(t)
     return out
@@ -424,8 +430,15 @@ class Deny(Exception):
         self.payload = payload
 
 
+def stdin_shell(rest):
+    """標準入力からスクリプトを読むシェル（-c もスクリプトのパスも無い bash・sh -s など）か"""
+    return (bool(rest) and os.path.basename(rest[0]) in SHELLS and lock_args(rest) is None
+            and all(a.startswith(("-", "+")) for a in rest[1:]) and shell_script(rest[1:]) is None)
+
+
 def texts(cmd, depth=0):
-    """実行されるコマンドの文字列を並べる（本体・コマンド置換の中身・引用しないヒアドキュメントの本文の置換・bash -c の中身）"""
+    """実行されるコマンドの文字列を並べる（本体・コマンド置換の中身・引用しないヒアドキュメントの本文の置換・
+    bash -c の中身・eval の引数。標準入力から読むシェルがあれば、コマンドの全行とヒア文字列もスクリプトとして読む）"""
     if depth > 3:
         return []
     _, text, subs, bodies = walk(cmd)
@@ -447,6 +460,15 @@ def texts(cmd, depth=0):
             script = shell_script(rest[1:])
             if script:
                 out.extend(texts(script, depth + 1))
+        if rest and rest[0] == "eval" and len(rest) > 1:
+            out.extend(texts(" ".join(rest[1:]), depth + 1))
+        if stdin_shell(rest):
+            # ヒアドキュメント（引用の有無によらない）・ヒア文字列の中身はスクリプトとして実行されるので、
+            # どの行が本文かを追わずに、元のコマンドの全行とヒア文字列を読む（誤検出を許す）
+            for line in CMD.splitlines():
+                out.extend(texts(line, depth + 1))
+            for hs in list(HERESTRINGS):
+                out.extend(texts(hs, depth + 1))
     return out
 
 
@@ -512,8 +534,17 @@ try:
     print(json.dumps({"kind": "pass"}))
 except Deny as e:
     print(json.dumps(e.payload, ensure_ascii=False))
-except ValueError as e:
-    print(json.dumps({"kind": "parse", "error": str(e)}))
+except ValueError:
+    # shlex が解析を諦める引用（$'a\'b' など。bash は受け付ける）でも素通しにしない。
+    # 文字列を語に割り、起点の場所の規則の並びがどこかに現れれば止める
+    words = re.findall(r"[^\s;&|()<>'\"`]+", CMD)
+    hit = None
+    for p in sorted({os.path.normpath(CWD)} | ({resolve(CWD, WORKDIR)} if WORKDIR else set())):
+        for rule in rules_for(p):
+            for i in range(len(words)):
+                if matches(rule, words[i:]):
+                    hit = hit or {"kind": "heavy", "rule": " ".join(rule), "prefix": "", "cmd": " ".join(words[i:i + len(rule)])}
+    print(json.dumps(hit or {"kind": "parse"}, ensure_ascii=False))
 PY
 
 verdict=$(CMD="$COMMAND" CWD="$CWD" WORKDIR="$WORKDIR" CONFIG_DIR="$CONFIG_DIR" python3 -c "$CLASSIFY" 2>/dev/null) || verdict=""

@@ -3206,6 +3206,8 @@ out="$(run_hook_on "$FLH" 'bash ~/.claude/scripts/heavy-lock.sh FOO=1 pnpm run l
 assert_hook_contains "FL-HL2 ロックの直後の代入の後の全件 lint → deny" "$out" '"permissionDecision": "deny"'
 out="$(run_hook_on "$FLH" 'bash ~/.claude/scripts/heavy-lock.sh pnpm run lint:changed' /tmp)"
 assert_hook_empty "FL-HL3 ロックで包んだ変更分の lint → 通す" "$out"
+out="$(run_hook_on "$FLH" 'ls && bash x/heavy-lock.sh FOO=1 pnpm run lint' /tmp)"
+assert_hook_contains "FL-HL4 後ろのセグメントのロックの前置きも外す → deny" "$out" '"permissionDecision": "deny"'
 
 # --- HL: 重い処理をマシン全体のロックの外で流すのを止める（hook-require-heavy-lock.sh） ---
 # 偽の repo 2 つ（origin で repo を決める）と、repo の外の設定（HEAVY_LOCK_CONFIG_DIR）で判定する
@@ -3378,6 +3380,21 @@ git -C "$HL_W/cr" init -q && git -C "$HL_W/cr" remote add origin git@github.com:
 printf '  HEAVY=pnpm typecheck*  # 型検査\r\n' >"$HL_W/crconf/acme__cr.conf"
 out="$(jq -n --arg w "$HL_W/cr" '{tool_input:{command:"pnpm typecheck"},cwd:$w}' | HEAVY_LOCK_CONFIG_DIR="$HL_W/crconf" bash "$HL_HOOK" 2>&1)"
 assert_contains "HL-19 空白・コメント・CRLF の付いた規則でも止める" "$out" '"permissionDecision": "deny"'
+# HL-20: ヒアドキュメント・ヒア文字列でシェルに流すコマンド、eval の引数
+hl "HL-20a bash にヒアドキュメントで流す → deny" deny 'bash <<EOF
+pnpm typecheck
+EOF'
+hl "HL-20b sh に引用したヒアドキュメントで流す → deny" deny "sh <<'EOF'
+pnpm typecheck
+EOF"
+hl "HL-20c bash -s にヒア文字列で流す → deny" deny "bash -s <<< 'pnpm typecheck'"
+hl "HL-20d eval の引数 → deny" deny "eval 'pnpm typecheck'"
+hl "HL-20e シェルでないコマンドのヒアドキュメント → 通す" pass "cat <<'EOF'
+pnpm typecheck
+EOF"
+# HL-21: shlex が解析を諦める引用でも、規則の語の並びが文字列にあれば止める
+hl "HL-21a 解析できない引用の後の重い処理 → deny" deny "echo \$'a\\'b'; pnpm typecheck"
+hl "HL-21b 解析できない引用だけ → 通す" pass "echo \$'a\\'b'"
 
 echo
 echo "${pass_count} passed / ${fail_count} failed"
