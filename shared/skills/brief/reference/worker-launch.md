@@ -20,9 +20,9 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 | rc | 意味 | 理由の先頭の語 | 呼び出し元の扱い |
 |---|---|---|---|
 | 0 | 成功 | — | stdout の次のコマンド・次の一手に進む |
-| 1 | 欠け（必須欄が空・common.md が 0 項目・gate で工程の節が無い・未コミット・未 push） | `欠け:` | gate なら欠けを添えて worker に戻す。spec・context なら値を足して回し直す |
+| 1 | 欠け（必須欄が空・common.md が 0 項目・gate で工程の節が無い・plan-lgtm／fix-lgtm-implement の判定が LGTM でない・対象の計画が違う・未コミット・未 push） | `欠け:` | gate なら欠けを添えて worker に戻す。spec・context なら値を足して回し直す |
 | 2 | 引数不正（工程の並び・push の行・空白を含むパス・短い SHA・印の壊れた指示書など） | `引数:` | 止めて理由を読む。並びを変えて通すときは、オーナーの工程の規則（`memory/dev-cycle.md`）に合うかを先に確かめる |
-| 3 | 書き出し先が既にある（起動時に固定する。上書きしない） | `既にある:` | 新しいパスで書く。前の指示書は消さない（gate が読む） |
+| 3 | 書き出し先が既にある（起動時に固定する。上書きしない） | `既にある:` | spec・verify-spec は新しい `--out` で書く（前の指示書は消さない。gate が読む）。context は既にある `tmp/context.md` を読んで足りるか確かめ、足りなければ worktree を作り直す（書き先が固定なので、別のパスには書けない） |
 | 4 | 前提が成り立たない（雛形・禁止事項のファイルが無い・起動先の前提・段 P の版が固まっていない） | `前提:` | 止めて理由を読む。起動先を選び直すか、worker に戻す |
 | 5 | 想定外 | `想定外:` | 止めて報告する |
 
@@ -64,14 +64,14 @@ python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指�
 
 - 指示書の置き場は Kaka の持ち物（例: `~/.orca/bots/new-bot/worker-specs/<名前>.md`）。worker の worktree の中には書けない（rc=2。worker が書き換えないため）。`tmp/` の下にも置かない（frontmatter が無く、knowledge.py の lint が欠けと数える）
 - 指示書は目標・完了条件・工程・禁止事項の 4 節だけを持つ（雛形は `./worker-request.md`）。工程の行は引数つき（`/design ./tmp/context.md` など）、完了条件と push の禁止は並びから CLI が足す
-- `spec` は `evidence-report.py range` で起動時の報告ファイルの節の数を取り、印の行の `since` に自動で書く（4 の gate が、起動の後の節だけで工程を数えるため。手で書かない）
+- `spec` は印の行に、起動時の報告ファイルの節の数（`since`）とその範囲の hash（`since_hash`。`evidence-report.py range` の値）、起動の時刻（`started`）、起動時のブランチ（`branch`）を自動で書く（4 の gate が、起動の後の節だけで工程を数え、報告ファイルの差し替えとブランチの切り替えを見つけるため。手で書かない）
 - stdout の `orca orchestration worker-start --spec-file … --worktree path:… --agent <agent>` で起こす
 
 ### 禁止事項のファイル（Kaka が作る）
 
 `--rules-dir` に `common.md`（全 repo 共通）と `<repo 名>.md`（repo 固有）を置く。両方が無いと書かない（repo 名の打ち間違いで repo 固有の禁止事項が黙って落ちないため。repo 固有が無ければ空のファイルを置く）。
 
-- 1 項目は `- ` で始まる 1 行。見出しや説明の行は読まない
+- 1 項目は `- ` で始まる 1 行。見出しや説明の行は読まない。箇条書きに見えるのに `- ` で始まらない行（`* `・`+ `・`1. `・`1) `・`-` の直後がタブ・字下げした `-`・`*`・`+`）は、黙って落とさずに rc=2 で止める
 - **push の行を書かない**。項目に `push` を含む行（大文字小文字を問わない部分一致）があれば rc=2。push は CLI が工程で出し分ける: PR の前は「push しない（PR の前の工程）」、PR の後は「push は PR のブランチ `<b>` にだけ行う」。force push の禁止はどちらにも入る
 - `common.md` が 0 項目なら書かない（rc=1）
 
@@ -81,7 +81,10 @@ python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指�
 python3 ~/.claude/scripts/worker-spec.py gate --spec <指示書>
 ```
 
-- 指示書の印の行から工程と since を読み、`evidence-report.py check --require <工程> --since <since>` を回す。印が無い・壊れた指示書は rc=2（空の工程の一覧で素通りしない）
+- 指示書の印の行を読み、`evidence-report.py check --require <工程> --since <since> --since-hash <since_hash> --after <started>` を回す。印が無い・壊れた指示書は rc=2（空の工程の一覧で素通りしない）
+- 工程は、起動の後の節（節 since+1 以降で、見出しの時刻が started 以降）だけで数える。節 1〜since が起動時と違えば（報告ファイルが差し替えられた）rc=4。報告ファイルの無い起動で昔の報告ファイルを戻されても、その節は数えない
+- 工程に plan-lgtm・fix-lgtm-implement があれば `--require-lgtm` も付け、最後のその工程の節の判定が LGTM で、対象の計画が `tmp/plan.md`・`tmp/fix-plan.md` であることを求める（plan-lgtm は中断のときも要修正・要再設計で節を書くので、節があるだけでは承認を意味しない）
+- worktree のブランチが印の branch と違えば rc=4（起動の後に切り替えた）。検査の間にブランチか HEAD が変わっても rc=4
 - implement で終わる並びと PR の後の並びでは、未コミットの変更と未追跡のファイルも見る。PR の後は `--remote` で push したかも見る
 - rc=1 なら、stdout の欠けを添えて worker に戻す
 - rc=0 なら、stdout の次の一手に進む:
@@ -89,7 +92,7 @@ python3 ~/.claude/scripts/worker-spec.py gate --spec <指示書>
 | 最後の工程 | 次の一手（gate の stdout） |
 |---|---|
 | implement（PR の前） | 次の一手: 段 P。worker-spec.py verify-spec で依頼文を作り、出たコマンドで検証役を起こす |
-| implement より前（PR の前） | 次の一手: 同じ worktree で、続きの工程の指示書を作る |
+| implement より前（PR の前） | 次の一手: 同じ worktree で、続きの工程の指示書を作る（2 行目に「次の工程: <名前>」が出る。続きの指示書の `--steps` はその工程から始める） |
 | review・fix-lgtm-implement（PR の後） | 次の一手: 段 P は無い。PR への反映（push 済み）をオーナーに伝える |
 
 ## 5. 段 P

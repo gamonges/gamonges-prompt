@@ -118,6 +118,15 @@ lgtm() {
     er append --skill plan-lgtm --artifact tmp/plan.md --plan tmp/plan.md --run "$id" --verdict "$1" --no-cmd --claim "[Read] x" --unverified なし
 }
 
+# fli: 計画（$1）に LGTM を付け、その計画の fix-lgtm-implement の節を足す
+fli() {
+    local plan="$1" h id
+    h="$("$PY" "$ER" hash --plan "$plan")"; id="$("$PY" "$ER" run-id)"
+    er append --skill review-plan --artifact "$plan" --plan "$plan" --plan-hash "$h" --run "$id" --verdict LGTM --no-cmd --claim "[Read] x" --unverified なし
+    er append --skill plan-lgtm --artifact "$plan" --plan "$plan" --run "$id" --verdict LGTM --no-cmd --claim "[Read] x" --unverified なし
+    er append --skill fix-lgtm-implement --artifact "$plan" --plan "$plan" --plan-hash "$h" --verdict LGTM --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+}
+
 # rules: 禁止事項のファイルを作る。RULES にディレクトリを置く
 RULES=""
 rules() {
@@ -206,9 +215,16 @@ run_all() {
     assert_has "spec 禁止 repo の項目" "$T" "- vitest を全件で実行しない"
     assert_not_has "spec 禁止 PR のブランチの行が無い" "$T" "PR のブランチ"
     assert_not_has "spec 禁止 ファイルの見出しを読まない" "$T" "# 共通"
-    assert_has "spec 印の行（since は節の数 1）" "$T" "<!-- worker-spec: steps=design,plan-lgtm,implement phase=pre-pr since=1 worktree=$R -->"
+    # 印の行: since は起動時の節の数、since_hash は range の hash、started は起動の時刻、branch は起動時のブランチ
+    local mark rh; mark="$(printf '%s\n' "$T" | grep '^<!-- worker-spec: ')"
+    rh="$("$PY" "$ER" range --file "$R/tmp/report.md" | awk '{print $2}')"
+    assert_has "spec 印の行 steps と phase" "$mark" "<!-- worker-spec: steps=design,plan-lgtm,implement phase=pre-pr since=1 "
+    assert_has "spec 印の行 since_hash は range の hash" "$mark" " since_hash=$rh "
+    assert_has "spec 印の行 branch" "$mark" " branch=feat/x "
+    assert_has "spec 印の行 worktree" "$mark" " worktree=$R -->"
+    if [[ "$mark" =~ " started="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}[+-][0-9]{2}:[0-9]{2}" " ]]; then pass "spec 印の行 started は時差つきの時刻"; else fail "spec 印の行 started: $mark"; fi
     local ph
-    for ph in "{目標}" "{完了条件}" "{工程}" "{禁止事項}" "{phase}" "{since}"; do
+    for ph in "{目標}" "{完了条件}" "{工程}" "{禁止事項}" "{phase}" "{since}" "{since_hash}" "{started}" "{branch}"; do
         assert_not_has "spec 置換子 $ph が残らない" "$T" "$ph"
     done
     assert_has "spec stdout に起動のコマンド" "$OUT" "orca orchestration worker-start --spec-file $SPEC --worktree path:$R"
@@ -675,6 +691,161 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     ws verify-spec --worktree "$E" --out "$BASE/v-empty-$N.md"
     assert_rc "分岐 verify-spec HEAD が引けない rc=4" 4
     assert_no_file "分岐 verify-spec HEAD が引けない 書かない" "$BASE/v-empty-$N.md"
+
+    # ---------------------------------------------------- PR #62 のレビューの修正（F-1〜F-13）
+    # F-1: gate は plan-lgtm の判定と対象の計画を見る（regression: 中断しても節は書かれる）
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    printf 'plan\n' >tmp/plan.md
+    spec_pre design,plan-lgtm
+    local SP_DP="$SPEC"
+    ok_append design
+    lgtm 要修正
+    ws gate --spec "$SP_DP"
+    assert_rc "regression gate plan-lgtm が要修正で中断 rc=1" 1
+    assert_has "regression gate plan-lgtm が要修正 理由" "$OUT" "plan-lgtm の判定が LGTM でない（要修正）"
+    spec_pre design,plan-lgtm,implement
+    local SP_DPI="$SPEC"
+    ok_append design
+    lgtm 要修正
+    ok_append implement
+    ws gate --spec "$SP_DPI"
+    assert_rc "regression gate 承認されない計画で implement まで足した rc=1" 1
+    assert_has "regression gate implement まで足した 理由" "$OUT" "plan-lgtm の判定が LGTM でない"
+    # F-4: 差し替え（節の数は減らない）は rc=4
+    spec_pre ask
+    local SP_SW="$SPEC"
+    ok_append ask
+    awk '!d && /a\.txt がある/ { sub(/a\.txt がある/, "差し替えた主張"); d = 1 } { print }' tmp/report.md >"$BASE/sw.tmp$N" && cp "$BASE/sw.tmp$N" tmp/report.md
+    ws gate --spec "$SP_SW"
+    assert_rc "gate 報告ファイルの差し替え rc=4" 4
+    assert_has "gate 報告ファイルの差し替え 理由" "$ERR" "差し替えられた"
+    # F-4: 初回起動の後に、起動より前の時刻の完了済みの報告ファイルを戻しても数えない
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    spec_pre ask
+    local SP_OLD="$SPEC"
+    ok_append ask
+    sed -e 's/^## ask — [^ ]* — /## ask — 2020-01-01T00:00:00+09:00 — /' tmp/report.md >"$BASE/old$N" && cp "$BASE/old$N" tmp/report.md
+    ws gate --spec "$SP_OLD"
+    assert_rc "gate 起動より前の節だけの報告ファイル rc=1" 1
+    assert_has "gate 起動より前の節だけ 理由" "$OUT" "工程 ask の節が無い"
+    ok_append ask
+    ws gate --spec "$SP_OLD"
+    assert_rc "gate 起動の後に正規に足した節 rc=0" 0
+    # F-3: 印の行の壊れた値
+    local bad3="$BASE/bad3-$N.md"
+    sed -e 's/since_hash=[0-9a-f]*/since_hash=xyz/' "$SP_OLD" >"$bad3"; ws gate --spec "$bad3"
+    assert_rc "gate 印の since_hash が 64 桁の 16 進でない rc=2" 2
+    assert_has "gate 印の since_hash の理由（gate が先に拒む）" "$ERR" "印の since_hash"
+    sed -e 's/started=[^ ]*/started=きのう/' "$SP_OLD" >"$bad3"; ws gate --spec "$bad3"
+    assert_rc "gate 印の started が読めない rc=2" 2
+    assert_has "gate 印の started の理由（gate が先に拒む）" "$ERR" "印の started"
+    sed -e 's/started=[^ ]*/started=2026-11-30T10:00:00/' "$SP_OLD" >"$bad3"; ws gate --spec "$bad3"
+    assert_rc "gate 印の started に時差が無い rc=2" 2
+    assert_has "gate 印の started に時差が無い 理由" "$ERR" "印の started に時差が無い"
+    sed -e 's/ branch=[^ ]*/ branch=/' "$SP_OLD" >"$bad3"; ws gate --spec "$bad3"
+    assert_rc "gate 印の branch が空 rc=2" 2
+    assert_has "gate 印の branch の理由" "$ERR" "印の branch"
+    # F-13: frontmatter の branch だけが違う報告は、evidence-report の rc=3 をそのまま返す
+    cp tmp/report.md "$BASE/fm$N"
+    sed -e 's/^branch: feat\/x$/branch: feat\/old/' "$BASE/fm$N" >tmp/report.md
+    ws gate --spec "$SP_OLD"
+    assert_rc "gate 別のブランチの報告ファイル rc=3" 3
+    assert_has "gate 別のブランチの報告ファイル 理由" "$ERR" "別のブランチ:"
+    cp "$BASE/fm$N" tmp/report.md
+    # F-5: 起動の後にブランチを切り替えたら rc=4（PR の前）
+    git checkout -q -b feat/switched
+    ws gate --spec "$SP_OLD"
+    assert_rc "gate PR の前 起動の後にブランチを切り替えた rc=4" 4
+    assert_has "gate PR の前 ブランチの切り替え 理由" "$ERR" "feat/switched"
+    git checkout -q feat/x
+    # F-10: 途中で終わる並びの次の一手の 2 行目
+    ws gate --spec "$SP_OLD"
+    assert_has "gate 前で終わる 次の工程の行" "$OUT" "次の工程: design（続きの指示書は --steps design から始める）"
+    assert_not_has "gate 前で終わる 省略記号を出さない" "$OUT" "…"
+    # F-6: spec は detached では書かない
+    git checkout -q --detach
+    spec_pre ask
+    assert_rc "spec detached rc=4" 4
+    assert_no_file "spec detached 書かない" "$SPEC"
+    git checkout -q feat/x
+    # F-7: check が rc=1 で欠けの行を出さなくても欠けとして扱う（worker-spec.py の写しの隣に偽の evidence-report.py）
+    local FK="$BASE/fakeer$N"
+    mkdir -p "$FK"; cp "$WS" "$FK/worker-spec.py"
+    printf 'import sys\nsys.exit(1)\n' >"$FK/evidence-report.py"
+    OUT="$("$PY" "$FK/worker-spec.py" gate --spec "$SP_OLD" 2>&1)"; RC=$?
+    assert_rc "gate check が rc=1 で欠けの行なし rc=1" 1
+    assert_has "gate check が rc=1 で欠けの行なし 理由" "$OUT" "欠けの行なし"
+    # F-8: --rules-dir が無ければ rc=2（cwd の common.md を読まない）
+    printf -- '- cwd の禁止\n' >common.md; printf '' >demo.md
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --repo demo
+    assert_rc "spec --rules-dir が無い rc=2" 2
+    assert_has "spec --rules-dir が無い 理由" "$ERR" "--rules-dir"
+    assert_no_file "spec --rules-dir が無い 書かない" "$SPEC"
+    rm -f common.md demo.md
+    # F-9: 取り込めない箇条書きは rc=2（正常な common.md がある状態で repo.md に 1 行だけ）
+    local line
+    for line in "* 項目" "+ 項目" "  - 入れ子" "1. 項目" "1) 項目" "$(printf -- '-\t項目')"; do
+        rules; printf '%s\n' "$line" >"$RULES/demo.md"
+        spec_pre ask
+        assert_rc "禁止 取り込めない箇条書き「${line}」rc=2" 2
+        assert_has "禁止 取り込めない箇条書き「${line}」理由" "$ERR" "1 項目として読めない"
+    done
+    rules; printf '# repo\n\n説明の文だけ\n' >"$RULES/demo.md"
+    spec_pre ask
+    assert_rc "禁止 見出しと説明だけの repo.md rc=0" 0
+    # F-12: context は既にあるときの rc=3 を引数の検査より先に返し、不正な引数では tmp/ を作らない
+    ws context --worktree "$R" --mode nosuch --title t --description d
+    assert_rc "context 既にあり不正なモード rc=3（既にあるが先）" 3
+    rm -rf "$R/tmp"
+    ws context --worktree "$R" --mode nosuch --title t --description d
+    assert_rc "context tmp/ が無く不正なモード rc=2" 2
+    if [[ ! -e "$R/tmp" ]]; then pass "context 不正な引数で tmp/ を作らない"; else fail "context 不正な引数で tmp/ を作った"; fi
+    mkdir -p "$R/tmp"
+    # F-5: PR の後 起動の後に別のブランチへ切り替え、そのブランチを push しても rc=4
+    new_repo || return; rules
+    git init -q --bare "$BASE/origin$N.git"
+    git remote add origin "$BASE/origin$N.git"
+    git push -q origin feat/x 2>/dev/null
+    H="$(git rev-parse HEAD)"
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
+    local SP_POST="$SPEC"
+    git checkout -q -b feat/other-pr
+    git push -q origin feat/other-pr 2>/dev/null
+    ok_append review
+    ws gate --spec "$SP_POST"
+    assert_rc "gate PR の後 別のブランチに切り替えて push rc=4" 4
+    assert_has "gate PR の後 別のブランチ 理由" "$ERR" "feat/x"
+    # F-1: PR の後の fix-lgtm-implement も、判定と対象の計画（tmp/fix-plan.md）を見る
+    new_repo || return; rules
+    git init -q --bare "$BASE/origin$N.git"
+    git remote add origin "$BASE/origin$N.git"
+    git push -q origin feat/x 2>/dev/null
+    H="$(git rev-parse HEAD)"
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review,fix-lgtm-implement --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
+    local SP_FLI="$SPEC"
+    ok_append review
+    printf 'other\n' >tmp/other-plan.md
+    printf 'fix\n' >tmp/fix-plan.md
+    fli tmp/other-plan.md
+    ws gate --spec "$SP_FLI"
+    assert_rc "gate fix-lgtm-implement が別の計画 rc=1" 1
+    assert_has "gate fix-lgtm-implement が別の計画 理由" "$OUT" "fix-lgtm-implement の対象の計画が tmp/other-plan.md（tmp/fix-plan.md のはず）"
+    fli tmp/fix-plan.md
+    ws gate --spec "$SP_FLI"
+    assert_rc "gate fix-lgtm-implement が tmp/fix-plan.md の LGTM rc=0" 0
+    # 検査の間にブランチが変わったら rc=4（偽の evidence-report.py が check の間にブランチを切り替える）
+    local FS="$BASE/fakeswitch$N"
+    mkdir -p "$FS"; cp "$WS" "$FS/worker-spec.py"
+    printf 'import subprocess, sys\nsubprocess.run(["git", "-C", sys.argv[sys.argv.index("--file") + 1].rsplit("/tmp/", 1)[0], "checkout", "-q", "-b", "feat/during"])\nsys.exit(0)\n' >"$FS/evidence-report.py"
+    OUT="$("$PY" "$FS/worker-spec.py" gate --spec "$SP_FLI" 2>&1)"; RC=$?
+    assert_rc "gate 検査の間にブランチが変わった rc=4" 4
+    assert_has "gate 検査の間にブランチが変わった 理由" "$OUT" "検査の間に"
+    git checkout -q feat/x
 
     # ---------------------------------------------------- orca・gh を叩かない（C-20）
     if [[ ! -s "$CALLS" ]]; then pass "orca・gh を叩かない"; else fail "orca・gh を叩いた: $(cat "$CALLS")"; fi

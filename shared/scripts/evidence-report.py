@@ -672,6 +672,20 @@ def cmd_check(a):
         if not re.fullmatch(r"[0-9]+", a.since):
             die(2, "引数: --since は 0 以上の整数（{}）".format(a.since))
         since = int(a.since)
+    if a.since_hash is not None:
+        if a.since is None:
+            die(2, "引数: --since-hash は --since と一緒に渡す")
+        if not re.fullmatch(r"[0-9a-f]{64}", a.since_hash):
+            die(2, "引数: --since-hash は 64 桁の 16 進（{}）".format(a.since_hash))
+    after = parse_iso(a.after, "--after") if a.after else None
+    lgtm = []
+    for v in a.require_lgtm or []:
+        step, sep, plan = v.partition("=")
+        if not sep or not step.strip() or not plan.strip():
+            die(2, "引数: --require-lgtm は <工程>=<計画のパス>（{}）".format(v))
+        if step.strip() not in ("plan-lgtm", "fix-lgtm-implement"):
+            die(2, "引数: --require-lgtm の工程は plan-lgtm・fix-lgtm-implement のどれか（{}）".format(step))
+        lgtm.append((step.strip(), plan.strip()))
     root = repo_root(report)
     with Lock(report, exclusive=False):
         fm, sections = load(report, root)
@@ -685,10 +699,29 @@ def cmd_check(a):
         if since > len(sections):
             # 起動時に控えた k より節が少ない: 報告ファイルが退避・差し替えされた
             die(4, "前提: --since {} が今の節の数 {} より大きい（報告ファイルが退避・差し替えされた）".format(since, len(sections)))
-        # 工程は節 since+1 以降だけで数える（回し直しで前回の節を数えない）。形の検査は全節に当てる
-        for r in [x.strip() for x in (a.require or "").split(",") if x.strip()]:
-            if not any(s["skill"] == r for s in sections[since:]):
+        if a.since_hash is not None and range_hash(sections, since) != a.since_hash:
+            die(4, "前提: 節 1〜{} が起動時と違う（報告ファイルが差し替えられた）".format(since))
+        # 工程は節 since+1 以降で、見出しの時刻が --after 以降のものだけで数える（回し直しや、
+        # 戻された昔の報告ファイルの節を数えない。同じ秒は数える）。形の検査は全節に当てる
+        scope = [s for s in sections[since:]
+                 if after is None or (s["time"] and parse_iso(s["time"], "見出しの日時") >= after)]
+        required = [x.strip() for x in (a.require or "").split(",") if x.strip()]
+        for r in required + [st for st, _ in lgtm if st not in required]:
+            if not any(s["skill"] == r for s in scope):
                 problems.append("工程 {} の節が無い".format(r))
+        # plan-lgtm は中断のときも要修正・要再設計で節を書くので、節があるだけでは承認を意味しない。
+        # 最後の節の判定と対象の計画で見る
+        for st, plan in lgtm:
+            last = [s for s in scope if s["skill"] == st][-1:]
+            if not last:
+                continue
+            verdict = last[0]["fields"].get("判定", {}).get("value") or "判定なし"
+            if verdict != "LGTM":
+                problems.append("{} の判定が LGTM でない（{}）".format(st, verdict))
+            want = rel_to_root(root, plan, "--require-lgtm の計画")
+            got = plan_field(last[0])[0]
+            if got != want:
+                problems.append("{} の対象の計画が {}（{} のはず）".format(st, got or "なし", want))
         if a.verify and exists:
             problems += verify_problems(sections, root)
     if a.remote:
@@ -823,6 +856,9 @@ def main(argv):
     common(cp)
     cp.add_argument("--require")
     cp.add_argument("--since")
+    cp.add_argument("--since-hash")
+    cp.add_argument("--after")
+    cp.add_argument("--require-lgtm", action="append")
     cp.add_argument("--verify", action="store_true")
     cp.add_argument("--remote", action="store_true")
     cp.add_argument("--summary", action="store_true")
