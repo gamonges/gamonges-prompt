@@ -91,7 +91,7 @@ frontmatter に `format: 2` が無い状態ファイルは、design と plan-lgt
 
 ### 1. 初動
 
-`../series-init/SKILL.md` を読み、その手順 1〜8 を行う（series-init は `disable-model-invocation: true` で、`Skill` ツールでは呼べないため。`../create-pr/SKILL.md:L245` と同じ形）。series-init の手順 2 の 5 の確認（「段の解決と worktree の提案」）を出すとき、次に当たるものがあれば同じ確認に含める（series-init の確認が終わった後では、分け直すのに series-init をやり直すことになるため）:
+`../series-init/SKILL.md` を読み、その手順 1〜8 を行う（series-init は `disable-model-invocation: true` で、`Skill` ツールでは呼べないため。`../create-pr/SKILL.md:L256` と同じ形）。series-init の手順 2 の 5 の確認（「段の解決と worktree の提案」）を出すとき、次に当たるものがあれば同じ確認に含める（series-init の確認が終わった後では、分け直すのに series-init をやり直すことになるため）:
 
 - 同じ worktree にまとめる段: 「series-run は段が 2 つ以上の worktree を回さない（対象外になる）。段ごとに worktree を分けるか」
 - 横断計画の worktree（状態ファイルを置く worktree）を段に割り当てる提案: 「横断計画の worktree は段に使えない（`/design` が横断計画の `tmp/plan.md` を上書きしうる）。段の worktree を別に作るか」。別に作ると答えたら、その段を worktree の無い段として扱い、下の当て直しと同じく series-init の手順 2 の 3・4 を当て直す。分けないと答えたら、その段を 2 の 3 で `対象外`（横断計画の worktree を別に作らないと決めた）にし、series-init の手順 7 でその段の context.md を書かない（横断計画の worktree の `tmp/context.md` を書き換えないため）

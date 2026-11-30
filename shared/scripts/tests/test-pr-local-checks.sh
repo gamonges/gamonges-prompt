@@ -242,9 +242,10 @@ neg() {  # $1=名前 $2=入力
     assert_eq "T2-N $1: 記録なし" "no" "$([ -s "$C_JSONL" ] && echo yes || echo no)"
 }
 new_case; neg "gh pr view（URL を出す）" "$(pr_input 'gh pr view 12')"
-new_case; neg "実行されなかった gh pr create" "$(pr_input 'false && gh pr create --fill; gh pr view')"
-new_case; neg "cd した先の gh pr create" "$(pr_input 'cd /tmp && gh pr create --fill')"
+new_case; neg "cd 先が git でない" "$(pr_input 'cd /tmp && gh pr create --fill')"
 new_case; neg "echo gh pr create" "$(pr_input 'echo gh pr create')"
+new_case; neg "echo の引数（区切りの後）" "$(pr_input 'echo x && echo gh pr create')"
+new_case; neg "引用された ; は区切りにしない" "$(pr_input "echo ';' gh pr create --fill")"
 new_case; neg "stdout に URL が無い" "$(pr_input 'gh pr create --fill' 'some error')"
 new_case; neg "URL が別の repo" "$(pr_input 'gh pr create --fill' 'https://github.com/o/other/pull/12')"
 new_case; neg "Codex の入力（turn_id あり）" "$(input_json 'gh pr create --fill' 'https://github.com/o/r/pull/12' "$C_REPO" turn-1)"
@@ -255,6 +256,132 @@ new_case; rm -f "$C/config/o__r.conf"; neg "設定ファイルが無い" "$(pr_i
 new_case
 run_hook "$(pr_input 'gh pr create&&echo done')"
 assert_eq "T2-P4 区切りが詰まっていても gh pr create を拾う" "create" "$(jq_end .trigger)"
+
+# --- T2-P5〜: 最初のセグメント以外の gh pr create / gh stack submit を拾う ---
+# add_wt2: C_REPO と同じ origin の別 worktree（ブランチ other）を $C/wt2 に作る
+add_wt2() { "$REAL_GIT" -C "$C_REPO" worktree add -q -b other "$C/wt2" >/dev/null 2>&1; }
+# add_other: origin の違う別の git repo を $C/other に作る
+add_other() {
+    mkdir -p "$C/other"
+    "$REAL_GIT" -C "$C/other" init -q -b main
+    "$REAL_GIT" -C "$C/other" remote add origin git@github.com:o/zz.git
+}
+# 回帰: 本文ファイルを heredoc で書き、push の後に gh pr create を流す 1 呼び出し。本文にも gh pr create がある
+P5_CMD="S=/tmp/pr-body-x && cat > \$S/body.md <<'EOF'
+本文に gh pr create と書いた行
+EOF
+git push -u origin x 2>&1 | tail -3 && gh pr create --title t --body-file \$S/body.md --draft 2>&1 | tail -3"
+new_case
+run_hook "$(pr_input "$P5_CMD")"
+assert_eq "T2-P5 heredoc と push の後の gh pr create を拾う（回帰）" "create" "$(jq_end .trigger)"
+
+new_case
+run_hook "$(pr_input "cd $C_REPO && gh pr create --fill")"
+assert_eq "T2-P6 cd の後の gh pr create を拾う" "create" "$(jq_end .trigger)"
+
+new_case
+run_hook "$(input_json "cd $C_REPO && gh pr create --fill" 'https://github.com/o/r/pull/12' "$WORK")"
+assert_eq "T2-P7 cwd が git でなくても cd 先の repo で走る" "create" "$(jq_end .trigger)"
+assert_eq "T2-P7 記録の repo は cd 先の origin" "o/r" "$(jq_end .repo)"
+
+new_case
+run_hook "$(pr_input 'url=$(gh pr create --fill) && echo "$url"')"
+assert_eq "T2-P8 置換の中の gh pr create を拾う（外に cd なし）" "create" "$(jq_end .trigger)"
+
+new_case
+run_hook "$(pr_input 'git push && gh stack submit --auto')"
+assert_eq "T2-P9 && の後の gh stack submit を拾う" "stack" "$(jq_end .trigger)"
+
+new_case
+add_wt2
+run_hook "$(pr_input "cd $C/wt2 && gh pr create --fill")"
+assert_eq "T2-P10 同じ origin の別 worktree へ cd したら、その worktree で検査する" "other" "$(jq_end .branch)"
+
+new_case
+add_other
+run_hook "$(pr_input "cd $C/other && gh pr create --fill; cd $C_REPO && gh pr create --fill")"
+assert_eq "T2-P11 origin の合わない候補を飛ばし、後ろの候補を採る" "create" "$(jq_end .trigger)"
+assert_eq "T2-P11 採った候補の repo" "o/r" "$(jq_end .repo)"
+
+new_case
+run_hook "$(pr_input "cat > f <<'END DOC'
+x
+END DOC
+gh pr create --fill")"
+assert_eq "T2-P12 空白を含む heredoc の区切り語の後の gh pr create を拾う" "create" "$(jq_end .trigger)"
+
+new_case
+run_hook "$(pr_input 'gh pr  create --fill')"
+assert_eq "T2-P13 空白 2 つの gh pr  create を拾う" "create" "$(jq_end .trigger)"
+new_case
+run_hook "$(pr_input "$(printf 'gh\tpr\tcreate --fill')")"
+assert_eq "T2-P13 タブで区切った gh pr create を拾う" "create" "$(jq_end .trigger)"
+
+# 本文を置換の中の heredoc で渡す形（旧判定が拾っていた形。置換の中の本文を除いた後に区切りを読み違えない）
+new_case
+run_hook "$(pr_input "gh pr create --title t --body \"\$(cat <<'EOF'
+## 概要
+; gh stack submit (x)
+EOF
+)\" --draft")"
+assert_eq "T2-P15 --body の置換の中の heredoc を渡す gh pr create を拾う" "create" "$(jq_end .trigger)"
+# 置換より後ろの gh pr create（python3 が使えないときの判定では拾えない位置。本文の括弧・; で区切りを読み違えない）
+new_case
+run_hook "$(pr_input "B=\"\$(cat <<'EOF'
+本文 (x) ; y)
+EOF
+)\" && gh pr create --title t --body \"\$B\"")"
+assert_eq "T2-P15b 置換の中の heredoc の後ろの gh pr create を拾う" "create" "$(jq_end .trigger)"
+new_case
+add_wt2
+run_hook "$(input_json "cd wt2 && gh pr create --fill" 'https://github.com/o/r/pull/12' "$C")"
+assert_eq "T2-P17 相対パスの cd は今の場所から解決する" "other" "$(jq_end .branch)"
+new_case
+add_wt2
+run_hook "$(pr_input "cd ~/../wt2 && gh pr create --fill")"
+assert_eq "T2-P17 ~/ の cd は HOME から解決する" "other" "$(jq_end .branch)"
+new_case
+add_wt2
+run_hook "$(pr_input "cd $C/wt2 >/dev/null 2>&1 && gh pr create --fill")"
+assert_eq "T2-P18 リダイレクトの & は区切りにしない（cd を読める）" "other" "$(jq_end .branch)"
+new_case
+add_wt2
+run_hook "$(pr_input "cd $C/wt2 && gh pr create --fill; cd $C_REPO && gh pr create --fill")"
+assert_eq "T2-P19 両方の候補が合うときは最初の候補を採る" "other" "$(jq_end .branch)"
+new_case
+run_hook "$(pr_input "x=\$(cd /tmp && pwd); gh pr create --fill")"
+assert_eq "T2-P16 置換の中の cd は外の場所を変えない" "create" "$(jq_end .trigger)"
+
+# 3 判定（URL・origin・設定）に任せた既知の誤発火: 実行されなかった create の後に同じ repo の URL が出ると発火する
+new_case
+run_hook "$(pr_input 'false && gh pr create --fill; gh pr view')"
+assert_eq "T2-P14 実行されなかった create の後に同じ repo の URL が出ると発火する（既知の誤発火）" "create" "$(jq_end .trigger)"
+
+# --- T2-N（続き）: 拾わない形 ---
+new_case; neg "heredoc の本文だけ" "$(pr_input "cat > f <<'EOF'
+gh pr create --fill
+EOF
+gh pr view")"
+new_case; neg "読めない cd（変数）" "$(pr_input 'cd "$D" && gh pr create --fill')"
+new_case; add_other; neg "cd で別の repo" "$(pr_input "cd $C/other && gh pr create --fill")"
+new_case; add_wt2; neg "サブシェルの cd" "$(pr_input "(cd $C/wt2); gh pr create --fill")"
+new_case; add_wt2; neg "パイプの中の cd" "$(pr_input "cd $C/wt2 | true; gh pr create --fill")"
+new_case; neg "読めない cd の後に読める cd が来ても拾わない" "$(pr_input "cd - && cd $C_REPO && gh pr create --fill")"
+new_case; add_wt2; neg "バックグラウンドの cd" "$(pr_input "cd $C/wt2 & gh pr create --fill")"
+new_case; add_wt2; neg "置換の中の候補と外の cd" "$(pr_input "cd $C/wt2 && url=\$(gh pr create --fill)")"
+# python3 が使えないときは、最初のセグメントだけを見る（stderr を出さない）
+for py in /nonexistent/python3 false; do
+    new_case
+    run_hook "$(pr_input "$P5_CMD")" PR_LOCAL_CHECKS_PYTHON="$py"
+    assert_eq "T2-N python3 が使えない（${py}）: 実例の形は拾わない" "no" "$([ -s "$C_JSONL" ] && echo yes || echo no)"
+    assert_eq "T2-N python3 が使えない（${py}）: stderr 空" "" "$ERR"
+    new_case
+    run_hook "$(pr_input 'gh pr create --fill')" PR_LOCAL_CHECKS_PYTHON="$py"
+    assert_eq "T2-P python3 が使えない（${py}）: 素の gh pr create は拾う" "create" "$(jq_end .trigger)"
+    new_case
+    run_hook "$(pr_input 'gh pr  create --fill')" PR_LOCAL_CHECKS_PYTHON="$py"
+    assert_eq "T2-P python3 が使えない（${py}）: 空白 2 つも拾う" "create" "$(jq_end .trigger)"
+done
 
 # gh を含む（早期の抜けを通る）が対象でないコマンドで、trigger の判定より先に git・gh を起こさない
 new_case

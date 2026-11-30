@@ -7,9 +7,13 @@
 #   見つかる。PR を作った直後にローカルで流し、結果を PR を作ったセッションに返す。
 #   ローカルで typecheck を流さない決まりの例外は、この hook と --run だけ（同時に 1 組・プロジェクトのロックの中）。
 #
-# 発火: コマンドの最初のセグメントが gh pr create / gh stack submit（先頭の VAR=value は許す）で、
-#   stdout に https://github.com/<owner>/<repo>/pull/<n> があり、その owner/repo が cwd の origin と一致し、
-#   設定ファイルがあるときだけ。PR の番号と head は checkout 中のブランチの gh pr view から引き直す
+# 発火: heredoc の本文を除いたコマンドのどれかのセグメント（置換の中を含む）が gh pr create / gh stack submit
+#   （先頭の VAR=value は許す）で、stdout に https://github.com/<owner>/<repo>/pull/<n> があり、その owner/repo が
+#   gh を打った場所の worktree の origin と一致し、設定ファイルがあるときだけ。場所は cwd から前の cd を順に追って求める。
+#   読めない cd（変数・置換・-・~user・サブシェルやパイプの中）の後の候補と、cd のあるコマンドの置換の中の候補は拾わない。
+#   候補が複数あれば順に照合し、最初に合った候補の worktree で検査する。実行されたか（false && gh pr create）は
+#   判定せず、URL・origin・設定の 3 判定に任せる。python3 が使えなければ、最初の行の最初のセグメントだけを見る。
+#   PR の番号と head は checkout 中のブランチの gh pr view から引き直す
 #   （stack の stdout の URL の順序は仕様に無いので使わない）。
 #
 # 結果の返し方（asyncRewake）: 成功は exit 0（記録だけ。セッションを起こさない）。成功以外は stderr に結果を書いて
@@ -67,6 +71,7 @@ PRECHECK_TIMEOUT="${PR_LOCAL_CHECKS_PRECHECK_TIMEOUT:-60}"
 KILL_GRACE="${PR_LOCAL_CHECKS_KILL_GRACE:-10}"
 LOCK_GRACE="${PR_LOCAL_CHECKS_LOCK_GRACE:-5}"
 GH_TIMEOUT="${PR_LOCAL_CHECKS_GH_TIMEOUT:-30}"
+PYTHON="${PR_LOCAL_CHECKS_PYTHON:-python3}"  # python3 が使えないときの判定を確かめるため
 
 is_uint() { case "$1" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
@@ -640,6 +645,326 @@ fi
 # ============================================================
 # hook
 # ============================================================
+
+# 発火の候補を探す判定。出力は 1 候補 1 行の「<create|stack><TAB><gh を打った場所の絶対パス>」（コマンドの中の順）。
+# プログラムはコマンド置換の外で読む（bash 3.2 は $(...) の中のヒアドキュメントにあるバッククォートで構文エラーになる）
+read -r -d '' FIND_TRIGGER <<'PY' || true
+import os, re, shlex
+
+ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+REDIR = re.compile(r"(\d+|&)?(>>|>&|<&|>\||<>|<<<|<<-?|>|<)(.*)", re.S)
+KINDS = {("gh", "pr", "create"): "create", ("gh", "stack", "submit"): "stack"}
+
+
+def close_paren(s, k):
+    depth = 0
+    for j in range(k, len(s)):
+        if s[j] == "(":
+            depth += 1
+        elif s[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(s)
+
+
+def heredoc_word(s, j):
+    # 区切り語の終わり。引用の中の空白は語に含める（<<'END DOC'）
+    n, q = len(s), None
+    while j < n:
+        c = s[j]
+        if q:
+            if c == q:
+                q = None
+        elif c in "'\"":
+            q = c
+        elif c == "\\" and j + 1 < n:
+            j += 1
+        elif c.isspace() or c in ";|&<>()":
+            break
+        j += 1
+    return j
+
+
+def walk(s, i=0, stop=False, dq=False):
+    """hook-confirm-destructive-git.sh の walk() の複製。
+    ヒアドキュメントの本文を除き、コマンド置換の中身を取り出す。
+    戻り値: (読み終えた位置, 本文を除いた文字列, 置換の中身の並び, 引用無しの本文の並び)。
+    複製で直した点: 区切り語を引用の中の空白を含めて読む（heredoc_word）。
+    $(...) の中身は本文を除く前の文字列で返す（読む側で walk し直す。
+    本文を除いた後の文字列を walk し直すと、残った << の印が後ろの行を本文として食べる）"""
+    out, subs, bodies, pending = [], [], [], []
+    n, quote, depth = len(s), ('"' if dq else None), 0
+    while i < n:
+        c = s[i]
+        if quote == "'":
+            out.append(c)
+            i += 1
+            if c == "'":
+                quote = None
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        if c == "`":
+            j = s.find("`", i + 1)
+            end = n if j < 0 else j
+            subs.append(s[i + 1:end])
+            out.append(s[i:end + 1])
+            i = end + 1
+            continue
+        if s.startswith("$((", i):
+            end = close_paren(s, i + 1)
+            out.append(s[i:end + 1])
+            i = end + 1
+            continue
+        if s.startswith("$(", i):
+            end, inner, _, inner_bodies = walk(s, i + 2, stop=True)
+            subs.append(s[i + 2:end])
+            bodies.extend(inner_bodies)
+            out.append("$(" + inner + ")")
+            i = end + 1
+            continue
+        if c == '"':
+            if not dq:
+                quote = None if quote == '"' else '"'
+            out.append(c)
+            i += 1
+            continue
+        if quote == '"':
+            out.append(c)
+            i += 1
+            continue
+        if c == "'":
+            quote = "'"
+            out.append(c)
+            i += 1
+            continue
+        if s.startswith("<<", i) and not s.startswith("<<<", i):
+            j = i + 2
+            dash = j < n and s[j] == "-"
+            if dash:
+                j += 1
+            while j < n and s[j] in " \t":
+                j += 1
+            k = heredoc_word(s, j)
+            word = s[j:k]
+            delim = re.sub(r"[\"'\\]", "", word)
+            if delim:
+                pending.append((delim, word != delim, dash))
+            out.append(s[i:k])
+            i = k
+            continue
+        if c == "\n" and pending:
+            out.append(c)
+            i += 1
+            for delim, quoted, dash in pending:
+                body = []
+                while i < n:
+                    e = s.find("\n", i)
+                    line = s[i:] if e < 0 else s[i:e]
+                    i = n if e < 0 else e + 1
+                    if (line.lstrip("\t") if dash else line) == delim:
+                        break
+                    body.append(line)
+                if not quoted:
+                    bodies.append("\n".join(body))
+            pending = []
+            continue
+        if stop and c == "(":
+            depth += 1
+        elif stop and c == ")":
+            if depth == 0:
+                return i, "".join(out), subs, bodies
+            depth -= 1
+        out.append(c)
+        i += 1
+    return n, "".join(out), subs, bodies
+
+
+def close_sub(s, k):
+    # 本文を除いた文字列の中の $( の閉じ括弧。引用と括弧だけを数える
+    n, q, depth = len(s), None, 0
+    while k < n:
+        c = s[k]
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "\\":
+            k += 1
+        elif q == '"':
+            q = None if c == '"' else q
+        elif c in "'\"":
+            q = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            if depth == 0:
+                return k
+            depth -= 1
+        k += 1
+    return n
+
+
+def split(s):
+    """本文を除いた文字列を、引用の外の区切りで分ける。
+    戻り値: [(セグメントの文字列, 括弧の深さ, 直前の区切り, 直後の区切り)]。
+    置換（$(...)・バッククォート）は 1 つの語 $_SUB_ に置き換える（中は区切らない）。
+    リダイレクトの & （2>&1・>&2・&>）は区切りにしない"""
+    segs, cur, n, i, q, depth, prev = [], [], len(s), 0, None, 0, ""
+
+    def cut(sep, d):
+        segs.append(("".join(cur), d, prev, sep))
+        cur.clear()
+
+    while i < n:
+        c = s[i]
+        if q == "'":
+            cur.append(c)
+            q = None if c == "'" else q
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            cur.append(s[i:i + 2])
+            i += 2
+            continue
+        if c == "`":
+            j = s.find("`", i + 1)
+            cur.append("$_SUB_")
+            i = n if j < 0 else j + 1
+            continue
+        if s.startswith("$((", i):
+            end = close_paren(s, i + 1)
+            cur.append(s[i:end + 1])
+            i = end + 1
+            continue
+        if s.startswith("$(", i):
+            end = close_sub(s, i + 2)
+            cur.append("$_SUB_")
+            i = end + 1
+            continue
+        if c == '"':
+            q = None if q == '"' else '"'
+            cur.append(c)
+            i += 1
+            continue
+        if q == '"':
+            cur.append(c)
+            i += 1
+            continue
+        if c == "'":
+            q = "'"
+            cur.append(c)
+            i += 1
+            continue
+        two = s[i:i + 2]
+        if two in ("&&", "||"):
+            sep, step = two, 2
+        elif two == "|&":
+            sep, step = "|", 2
+        elif c in ";|\n":
+            sep, step = c, 1
+        elif c == "&":
+            if (i > 0 and s[i - 1] in "<>") or s[i + 1:i + 2] == ">":
+                cur.append(c)
+                i += 1
+                continue
+            sep, step = "&", 1
+        elif c in "()":
+            cut(c, depth)
+            prev = c
+            depth += 1 if c == "(" else -1
+            i += 1
+            continue
+        else:
+            cur.append(c)
+            i += 1
+            continue
+        cut(sep, depth)
+        prev = sep
+        i += step
+    cut("", depth)
+    return segs
+
+
+def words(seg):
+    # 先頭の VAR=value とリダイレクト（2>&1・> f など。cd の引数に数えない）を外した語
+    try:
+        raw = shlex.split(seg)
+    except ValueError:
+        return []
+    w, skip = [], False
+    for t in raw:
+        if skip:
+            skip = False
+            continue
+        m = REDIR.fullmatch(t)
+        if m:
+            skip = m.group(3) == ""
+            continue
+        w.append(t)
+    while w and ASSIGN.match(w[0]):
+        w.pop(0)
+    return w
+
+
+def resolve(args, here):
+    # cd の行き先。読めなければ None（変数・置換・glob・-・~user・引数なし・引数が 2 つ以上）
+    while args and args[0] in ("-L", "-P", "--"):
+        args = args[1:]
+    if len(args) != 1:
+        return None
+    a = args[0]
+    if a == "-" or any(ch in a for ch in "$`*?["):
+        return None
+    if a == "~" or a.startswith("~/"):
+        home = os.environ.get("HOME", "")
+        if not home:
+            return None
+        a = home + a[1:]
+    elif a.startswith("~"):
+        return None
+    return os.path.normpath(os.path.join(here, a))
+
+
+def scan(s, here, allow_cd):
+    """戻り値: (候補の並び, cd があったか, 置換の中身の並び)。読めない cd の後の候補は出さない"""
+    _, body, subs, _ = walk(s)
+    out, saw_cd = [], False
+    for seg, depth, prev, nxt in split(body):
+        w = words(seg)
+        if not w:
+            continue
+        if w[0] == "cd":
+            saw_cd = True
+            piped = "|" in (prev, nxt) or "&" in (prev, nxt)
+            here = resolve(w[1:], here) if allow_cd and depth == 0 and not piped else None
+            if here is None:
+                break
+            continue
+        kind = KINDS.get(tuple(w[:3]))
+        if kind:
+            out.append((kind, here))
+    return out, saw_cd, subs
+
+
+def find(s, here):
+    out, saw_cd, subs = scan(s, here, True)
+    # 置換の位置を持たないので、cd のあるコマンドでは置換の中を読まない
+    if not saw_cd:
+        stack = list(subs)
+        while stack:
+            got, sub_cd, more = scan(stack.pop(0), here, False)
+            out.extend(got)
+            if not sub_cd:
+                stack.extend(more)
+    return out
+
+
+for kind, where in find(os.environ.get("PRLC_CMD", ""), os.environ.get("PRLC_CWD", "")):
+    print(kind + "\t" + where)
+PY
+
 INPUT="$(cat)"
 # 入力の検査と command の取り出しを 1 回の jq で行う（全 Bash で走るので、大きい stdout を何度も読まない）
 if ! COMMAND="$(printf '%s' "$INPUT" | jq -r 'if type == "object" and ((.tool_input | type) | . == "object" or . == "null")
@@ -652,22 +977,24 @@ case "$COMMAND" in *gh*) ;; *) exit 0 ;; esac
 TURN_ID="$(printf '%s' "$INPUT" | jq -r '.turn_id // ""')"
 [ -n "$TURN_ID" ] && exit 0
 
-# 最初の行・最初のセグメントの、先頭の VAR=value を外した語で判定する
-first="$(printf '%s\n' "$COMMAND" | head -1 | sed -E 's/(\&\&|\|\||;|\|).*$//')"
-set -f
-# shellcheck disable=SC2086
-set -- $first
-set +f
-while [ $# -gt 0 ]; do
-    case "$1" in [A-Za-z_]*=*) shift ;; *) break ;; esac
-done
-TRIGGER=""
-case "${1:-} ${2:-} ${3:-}" in
-    "gh pr create") TRIGGER=create ;;
-    "gh stack submit") TRIGGER=stack ;;
-esac
-[ -z "$TRIGGER" ] && exit 0
+# python3 が使えないときの判定: 最初の行・最初のセグメントの、先頭の VAR=value を外した語だけを見る
+first_segment_trigger() {  # $1=command。create / stack / 空 を出す
+    local first
+    first="$(printf '%s\n' "$1" | head -1 | sed -E 's/(\&\&|\|\||;|\|).*$//')"
+    set -f
+    # shellcheck disable=SC2086
+    set -- $first
+    set +f
+    while [ $# -gt 0 ]; do
+        case "$1" in [A-Za-z_]*=*) shift ;; *) break ;; esac
+    done
+    case "${1:-} ${2:-} ${3:-}" in
+        "gh pr create") echo create ;;
+        "gh stack submit") echo stack ;;
+    esac
+}
 
+# URL の無い Bash では python を起こさない（安い判定を先に置く）
 STDOUT="$(printf '%s' "$INPUT" | jq -r '.tool_response.stdout // ""')"
 URL_SLUGS="$(printf '%s\n' "$STDOUT" | grep -oE 'https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[0-9]+' |
     sed -E 's#https://github\.com/([^/]+/[^/]+)/pull/.*#\1#' | tr '[:upper:]' '[:lower:]')"
@@ -675,13 +1002,34 @@ URL_SLUGS="$(printf '%s\n' "$STDOUT" | grep -oE 'https://github\.com/[A-Za-z0-9.
 
 CWD="$(printf '%s' "$INPUT" | jq -r '.cwd // ""')"
 [ -n "$CWD" ] || exit 0
-TOP="$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null)" || exit 0
-SLUG="$(origin_slug "$TOP")" || exit 0
-case "
+
+TAB="$(printf '\t')"
+CANDS="$(PRLC_CMD="$COMMAND" PRLC_CWD="$CWD" "$PYTHON" -c "$FIND_TRIGGER" 2>/dev/null)"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    CANDS="$(first_segment_trigger "$COMMAND")"
+    [ -n "$CANDS" ] && CANDS="${CANDS}${TAB}${CWD}"
+fi
+
+# 候補を順に、gh を打った場所の worktree の origin と URL で照合し、最初に合ったものを採る
+TRIGGER="" TOP="" SLUG=""
+while IFS= read -r line; do
+    kind="${line%%"$TAB"*}"
+    where="${line#*"$TAB"}"
+    [ "$where" != "$line" ] || continue
+    case "$kind" in create | stack) ;; *) continue ;; esac
+    case "$where" in /*) ;; *) continue ;; esac
+    top="$(git -C "$where" rev-parse --show-toplevel 2>/dev/null)" || continue
+    slug="$(origin_slug "$top")" || continue
+    case "
 $URL_SLUGS
 " in *"
-$SLUG
-"*) ;; *) exit 0 ;; esac
+$slug
+"*) TRIGGER="$kind" TOP="$top" SLUG="$slug"; break ;; esac
+done <<EOF
+$CANDS
+EOF
+[ -z "$TRIGGER" ] && exit 0
 [ -e "$STATE_DIR/disabled" ] && exit 0
 [ -f "$(conf_path "$SLUG")" ] || exit 0
 

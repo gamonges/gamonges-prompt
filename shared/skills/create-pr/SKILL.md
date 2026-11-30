@@ -237,11 +237,13 @@ PR 本文の構成と Notion Page ID の挿入位置は `./reference/pr-descript
 
 ### Phase 6: Create Pull Request
 
+`gh pr create` は単独の Bash 呼び出しで流す。本文は前の呼び出しで `mktemp`（例: `mktemp -t pr-body`）で作ったファイルに書き、出たパスをリテラルで次の呼び出しに書き込んで `--body-file` で渡す（シェル変数は呼び出しをまたがない。対象の repo の作業ツリーには書かない）。push とも分ける（PR を作った後の検査の hook がコマンドを拾い、結果の URL も読みやすいため）。
+
 ```bash
 # Create PR with generated title and description
 gh pr create \
   --title "$pr_title" \
-  --body "$pr_description" \
+  --body-file <前の呼び出しで書いたファイルのパス> \
   --base "$base_branch" \
   --head "$current_branch" \
   --draft
