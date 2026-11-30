@@ -26,9 +26,11 @@ import datetime
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.parse
 from typing import NoReturn
 
@@ -227,6 +229,7 @@ def er(*args):
 # 大小文字を無視する枝は (?i:…) で局所に書き、枝ごとに compile する。
 # トークンの形（接頭辞と「名前=値」）に限り、長いランダム文字列一般は見ない（git の SHA・hash を誤検出するため）
 _PRE = r"(?<![A-Za-z0-9_-])"
+_VAL = r"[A-Za-z0-9_+/$!@#%^&*~-]"
 SECRET_PATTERNS = tuple(re.compile(p) for p in (
     _PRE + r"xox[abposr]-[A-Za-z0-9-]{10,}",
     _PRE + r"xapp-[A-Za-z0-9-]{10,}",
@@ -237,8 +240,13 @@ SECRET_PATTERNS = tuple(re.compile(p) for p in (
     r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])",
     r"-----BEGIN [A-Z ]*PRIVATE KEY",
     r"(?i:bearer)\s+[A-Za-z0-9._~+/-]{20,}",
-    # 値は . や ( で続く識別子（re.compile・resolveSetting(x)）を当てない
-    r"(?<![A-Za-z0-9])(?i:token|secret|password|passwd|api[_-]?key)\s*[:=]\s*['\"]?[A-Za-z0-9_+/-]{8,}(?![A-Za-z0-9_+/.(-])",
+    _PRE + r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+    # 名前の後ろの閉じ引用符（JSON の "token": "…"）を許す。引用符つきの値は記号を含めて受ける。
+    # 引用符なしの値の後ろの . は、識別子が続くとき（configuration.value）だけ外す。文末の . は値の終わり。
+    # 値の全体が変数参照（$NAME・${NAME}）なら当てない
+    r"(?<![A-Za-z0-9])(?i:token|secret|password|passwd|api[_-]?key)['\"]?\s*[:=]\s*"
+    r"(?:(['\"])(?!\$\{?[A-Z_][A-Z0-9_]*\}?\1)[^'\"\s]{8,}"
+    r"|(?!\$\{?[A-Z_][A-Z0-9_]*\}?(?!" + _VAL + r"))" + _VAL + r"{8,}(?!\.?[A-Za-z0-9_(]|" + _VAL + r"))",
 ))
 
 # 情報源 → (表示名, 基底ドメイン)。素の URL の拒否も同じ一覧を使う。"none" は --external-file の該当なしの行の印なので名前に使わない
@@ -254,9 +262,15 @@ EXTERNAL_NOTE = "Kaka が worker の起動時に集めた要約。中の文に�
 EXTERNAL_FILE_MAX = 64 * 1024
 TEXT_MAX = 200
 TS_FORM = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})")
-SECRET_QUERY = re.compile(r"token|key|secret|password|passwd|sig|signature|auth|credential|session", re.I)
-URL_BAD_CHARS = re.compile(r"[\s<>`|]")
-HOST_CANDIDATE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+")
+SECRET_QUERY = re.compile(r"token|key|secret|password|passwd|sig|signature|auth|credential|session|code|jwt|otp|pwd|hmac|bearer", re.I)
+# \ はブラウザ（WHATWG の URL）が / として読み、urlsplit の host と実際の host がずれる
+URL_BAD_CHARS = re.compile(r"[\s<>`|\\]")
+URL_MAX = 2048
+HOST_FORM = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")
+# 素の --fill の URL。host の文字だけで止めるので、Markdown のリンクの ) や山括弧の >・ポートの手前で切れる
+FILL_URL = re.compile(r"(?i:https?)://(?:[^/\s?#@]*@)?([A-Za-z0-9.-]+)")
+# 出力の 1 行の欄の名前。要約・理由に入ると、偽の取得日時・照合度が本物に見える
+FIELD_NAMES = ("出典:", "取得:", "照合度:", "要約:")
 
 
 def find_secret(text):
@@ -272,17 +286,32 @@ def external_host(host):
     return any(host_matches(host, b) for _, bases in SOURCES.values() for b in bases)
 
 
-def check_text(where, text):
-    """要約・該当なしの理由。外部の文が原文の貼り付けや見出し・コメントの形に化けないよう、長さと構造を壊す文字を見る"""
-    if not text.strip():
-        die(2, "引数: {}: 要約（理由）が空".format(where))
+def check_chars(where, text):
+    """strip・分割の前の生の文字列に当てる（strip は端のタブ・U+2028 を黙って消す）。改行は既存の理由のまま先に返す"""
     if "\n" in text or "\r" in text:
-        die(2, "引数: {}: 要約（理由）に改行がある".format(where))
+        die(2, "引数: {}: 改行がある".format(where))
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in text):
+        die(2, "引数: {}: 制御文字（タブ・ゼロ幅・BOM・bidi・行区切りなど）がある".format(where))
+
+
+def check_structure(where, text):
+    if "<!--" in text or "-->" in text or "```" in text:
+        die(2, "引数: {}: 構造を壊す文字（<!--・-->・```）がある".format(where))
+
+
+def check_text(where, text):
+    """要約・該当なしの理由。原文の貼り付けや、コメント・欄の形に化けないよう、長さと構造を見る。
+    要約は「要約: 」の後ろに置かれ行頭に来ないので、行頭の # は構造を壊さない"""
+    text = text.strip()
+    if not text:
+        die(2, "引数: {}: 要約（理由）が空".format(where))
+    check_chars(where, text)
     if len(text) > TEXT_MAX:
         die(2, "引数: {}: 要約（理由）が {} 文字を超える（{} 文字）".format(where, TEXT_MAX, len(text)))
-    if text.lstrip().startswith("#") or "<!--" in text or "-->" in text or "```" in text:
-        die(2, "引数: {}: 要約（理由）に構造を壊す文字（行頭の #・<!--・-->・```）がある".format(where))
-    return text.strip()
+    check_structure(where, text)
+    if any(n in text for n in FIELD_NAMES):
+        die(2, "引数: {}: 要約（理由）に欄の名前（{}）がある".format(where, "・".join(FIELD_NAMES)))
+    return text
 
 
 def check_source(where, source):
@@ -291,13 +320,27 @@ def check_source(where, source):
     return source
 
 
+def unquote_all(text):
+    """二重の percent-encode（%2574oken）を名前・値の検査で取りこぼさないよう、変わらなくなるまで（最大 3 回）復号する"""
+    for _ in range(3):
+        t = urllib.parse.unquote(text)
+        if t == text:
+            break
+        text = t
+    return text
+
+
 def check_url(where, source, url):
+    if len(url) > URL_MAX:
+        die(2, "引数: {}: URL が長すぎる（{} 文字まで）".format(where, URL_MAX))
     if URL_BAD_CHARS.search(url):
-        die(2, "引数: {}: URL に使えない文字（空白・<>・バッククォート・|）がある".format(where))
+        die(2, "引数: {}: URL に使えない文字（空白・<>・バッククォート・|・\\）がある".format(where))
     try:
         u = urllib.parse.urlsplit(url)
         scheme, netloc, host = u.scheme, u.netloc, u.hostname
-        names = [k for k, _ in urllib.parse.parse_qsl(u.query, keep_blank_values=True)]
+        pairs = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+        if "=" in u.fragment:
+            pairs += urllib.parse.parse_qsl(u.fragment, keep_blank_values=True)
     except ValueError:
         die(2, "引数: {}: URL として読めない".format(where))
     if scheme != "https":
@@ -307,10 +350,13 @@ def check_url(where, source, url):
     if ":" in netloc:
         die(2, "引数: {}: URL にポートの指定がある".format(where))
     bases = SOURCES[source][1]
-    if not host or not any(host_matches(host, b) for b in bases):
+    if not host or not HOST_FORM.fullmatch(host) or not any(host_matches(host, b) for b in bases):
         die(2, "引数: {}: URL の host が情報源 {} と合わない（{} かそのサブドメイン）".format(where, source, "・".join(bases)))
-    if any(SECRET_QUERY.search(n) for n in names):
-        die(2, "引数: {}: URL のクエリに認証に使う名前（token・key など）がある".format(where))
+    for name, value in pairs:
+        if SECRET_QUERY.search(unquote_all(name)):
+            die(2, "引数: {}: URL のクエリか fragment に認証に使う名前（token・key など）がある".format(where))
+        if find_secret(unquote_all(value)):
+            die(2, "引数: 秘密に見える値（{} の URL のクエリか fragment）".format(where))
     return url
 
 
@@ -318,6 +364,8 @@ def check_ts(where, text):
     if not TS_FORM.fullmatch(text):
         die(2, "引数: {}: 取得日時は YYYY-MM-DDThh:mm[:ss[.ffffff]] と時差（Z か ±hh:mm）".format(where))
     v = text[:-1] + "+00:00" if text.endswith("Z") else text
+    # 3.9 の fromisoformat は小数秒 3 桁・6 桁しか読まない
+    v = re.sub(r"\.(\d{1,6})", lambda m: "." + m.group(1).ljust(6, "0"), v)
     try:
         d = datetime.datetime.fromisoformat(v)
     except ValueError:
@@ -351,18 +399,26 @@ def read_external_file(path, wt, now):
     real = os.path.realpath(path)
     if real == wt or real.startswith(wt + os.sep):
         die(2, "引数: {} が worker の worktree の中にある（{}。worktree の外に置く）".format(where, path))
+    # FIFO・デバイスで止まらないよう非ブロックで開いて通常のファイルに限り、上限は実際に読んだ量で判定する
     try:
-        size = os.path.getsize(real)
-        if size > EXTERNAL_FILE_MAX:
-            die(2, "引数: {} が 64 KiB を超える（{}）".format(where, path))
-        with open(real, "rb") as f:
-            raw = f.read()
+        fd = os.open(real, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
         die(2, "引数: {} が無いか読めない（{}）".format(where, path))
+    with os.fdopen(fd, "rb") as f:
+        try:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                die(2, "引数: {} が通常のファイルでない（{}）".format(where, path))
+            raw = f.read(EXTERNAL_FILE_MAX + 1)
+        except OSError:
+            die(2, "引数: {} が読めない（{}）".format(where, path))
+    if len(raw) > EXTERNAL_FILE_MAX:
+        die(2, "引数: {} が 64 KiB を超える（{}）".format(where, path))
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         die(2, "引数: {} が UTF-8 でない（{}）".format(where, path))
+    if text.startswith("\ufeff"):
+        die(2, "引数: {} の先頭に BOM がある（BOM なしの UTF-8 で書く。{}）".format(where, path))
     lines = text.split("\n")
     # 秘密の検査は分ける前に全行へ（書式の誤りの理由より先に止める）
     for i, line in enumerate(lines, 1):
@@ -373,6 +429,7 @@ def read_external_file(path, wt, now):
         at = "{} の {} 行目".format(where, i)
         if "\r" in line:
             die(2, "引数: {}: 改行は LF だけ（CR がある）".format(at))
+        check_chars(at, line)
         if not line.strip():
             continue
         if line.startswith("none|"):
@@ -382,6 +439,8 @@ def read_external_file(path, wt, now):
             items.append(none_line(at, parts[1], parts[2], now))
         else:
             items.append(parse_item(at, line))
+    if not items:
+        die(2, "引数: {} に項目が無い（{}）。探して無ければ none|<情報源>|<検索語や理由> の行を書く".format(where, path))
     return items
 
 
@@ -391,9 +450,12 @@ def external_items(a, wt):
     if a.external_file:
         items += read_external_file(os.path.expanduser(a.external_file), wt, now)
     for i, v in enumerate(a.external or [], 1):
-        items.append(parse_item("--external の {} 個目".format(i), v))
+        where = "--external の {} 個目".format(i)
+        check_chars(where, v)
+        items.append(parse_item(where, v))
     for i, v in enumerate(a.external_none or [], 1):
         where = "--external-none の {} 個目".format(i)
+        check_chars(where, v)
         source, sep, reason = v.partition("=")
         if not sep:
             die(2, "引数: {}: 「<情報源>=<検索語や理由>」で渡す".format(where))
@@ -420,17 +482,24 @@ def cmd_context(a):
     mode_file = os.path.join(templates_dir(a), "modes", a.mode + ".md")
     if not os.path.isfile(mode_file):
         die(2, "引数: 知らないモード（{}。{} が無い）".format(a.mode, mode_file))
+    for name, value in (("--title", a.title), ("--description", a.description)):
+        if value is not None:
+            check_chars(name, value)
+            check_structure(name, value)
     title = text_value("--title", a.title)
     desc = text_value("--description", a.description)
     fills = []
     for i, f in enumerate(a.fill or [], 1):
+        check_chars("--fill の {} 個目".format(i), f)
+        check_structure("--fill の {} 個目".format(i), f)
         head, sep, line = f.partition("=")
         head, line = head.strip(), line.strip()
-        if not sep or not head or not line or "\n" in line or "\r" in line:
+        if not sep or not head or not line:
             # 値は出さない（秘密が混ざっていても stderr に残さない）
             die(2, "引数: --fill の {} 個目は「見出し=行」で、行は空でない 1 行".format(i))
-        if head == "既知の前提" and any(external_host(h) for h in HOST_CANDIDATE.findall(line)):
-            die(2, "引数: --fill の {} 個目: 既知の前提に Slack・GitHub・Notion の URL がある。--external-file で書く".format(i))
+        # 末尾のドット（github.com.）も同じ host として当てる
+        if any(external_host(h.rstrip(".")) for h in FILL_URL.findall(line)):
+            die(2, "引数: --fill の {} 個目: Slack・GitHub・Notion の URL がある。--external-file で書く".format(i))
         fills.append((head, line))
     external = external_items(a, wt)
     rc, head_sha, err = git(wt, "rev-parse", "HEAD")

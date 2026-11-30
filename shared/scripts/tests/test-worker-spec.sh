@@ -898,7 +898,10 @@ run_external() {
     ext_file "$S1" "" "$G1" "$N1" "$NONE" \
         'slack|https://team.slack.com/archives/C9/p1|2026-11-30T18:23:00.123+09:00|[推測]|$(touch pwned-k2) `touch pwned-k3` $HOME はそのまま' \
         "github|https://github.com/o/task-runner-for-something-long-name|2026-11-30T18:24:00+09:00|[Read]|SHA $(rep a 40) と token = resolveSetting(x) とトークンの扱い" \
-        "notion|https://acme.notion.site/p|2026-11-30T18:25:00+09:00|[Read]|$(rep あ 200)"
+        "notion|https://acme.notion.site/p|2026-11-30T18:25:00+09:00|[Read]|$(rep あ 200)" \
+        'github|https://github.com/o/r/pull/1#issuecomment-123|2026-11-30T18:26:00.1+09:00|[Read]|#123 を直す' \
+        'github|https://github.com/o/r/pull/2|2026-11-30T18:26:30+09:00|[Read]|# 見出しの形の要約' \
+        'github|https://github.com/o/r|2026-11-30T18:27:00+09:00|[Read]|token = configuration.value と DD-API-KEY=$CLAUDE_CODE_TELEMETRY_DD_API_KEY と token=${GITHUB_TOKEN_VALUE} は通る'
     ws "${CTX[@]}" "${F[@]}" --external-file "$EXT"
     assert_rc "外部 ファイル 成功 rc=0" 0
     T="$(cat "$ctx" 2>/dev/null)"
@@ -914,6 +917,11 @@ run_external() {
     assert_no_file "外部 シェルを通らない（バッククォート）" "$R/pwned-k3"
     assert_has "外部 秘密の陰性（SHA・識別子・語）" "$T" "とトークンの扱い"
     assert_has "外部 200 文字の要約" "$T" "・要約: $(rep あ 200)"
+    assert_has "外部 小数秒 1 桁を 6 桁に（py3.9 でも読む）" "$T" "・取得: 2026-11-30T18:26:00.100000+09:00 ・"
+    assert_has "外部 fragment の issuecomment は通る" "$T" "出典: https://github.com/o/r/pull/1#issuecomment-123 ・"
+    assert_has "外部 行頭の # の要約は通る" "$T" "・要約: #123 を直す"
+    assert_has "外部 行頭の # と空白の要約は通る" "$T" "・要約: # 見出しの形の要約"
+    assert_has "外部 秘密の陰性（識別子・変数参照）" "$T" '・要約: token = configuration.value と DD-API-KEY=$CLAUDE_CODE_TELEMETRY_DD_API_KEY と token=${GITHUB_TOKEN_VALUE} は通る'
     # 位置: 既知の前提の素の行の後・小見出し・次の ## の前
     L="$(printf '%s\n' "$T" | grep -n -x -F -e "## 既知の前提" -e "- 素の既知" -e "$HEAD_LINE" -e "## 外部データ源と取りたいもの" | cut -d: -f1 | tr '\n' ' ')"
     if printf '%s\n' "$L" | awk '{ exit !($1 < $2 && $2 < $3 && $3 < $4 && NF == 4) }'; then pass "外部 小見出しの位置"; else fail "外部 小見出しの位置: $L"; fi
@@ -929,14 +937,48 @@ run_external() {
     L="$(printf '%s\n' "$T" | grep -n -e '^- GitHub 出典' -e '^- Slack 出典' -e '^- GitHub: 該当なし（理由の文・取得: ' | cut -d: -f1 | tr '\n' ' ')"
     if printf '%s\n' "$L" | awk '{ exit !($1 < $2 && $2 < $3 && NF == 3) }'; then pass "外部 順はファイル → --external → --external-none"; else fail "外部 順: $L"; fi
 
-    # ---------------------------------------------------- 入口が無ければ小見出しを書かない・他の見出しの URL・似せた host
+    # ---------------------------------------------------- 入口が無ければ小見出しを書かない・似せた host・語だけの言及
     rm -f "$ctx"
-    ws "${CTX[@]}" "${F[@]}" --fill "関連チケット=https://github.com/o/r/pull/1" --fill "既知の前提=github.com.example.org を見る"
-    assert_rc "外部 入口なし・他の見出しの URL・似せた host rc=0" 0
+    ws "${CTX[@]}" "${F[@]}" --fill "既知の前提=github.com.example.org を見る" --fill "既知の前提=https://github.com.example.org/x" \
+        --fill "既知の前提=github.com/x/y を見る" --fill "既知の前提=github.com の PR を見る"
+    assert_rc "外部 入口なし・似せた host・語だけの言及 rc=0" 0
     assert_not_has "外部 入口なしなら小見出しを書かない" "$(cat "$ctx" 2>/dev/null)" "### 外部の情報"
+    assert_has "外部 scheme の無い github.com/x/y は通る" "$(cat "$ctx" 2>/dev/null)" "- github.com/x/y を見る"
+
+    # ---------------------------------------------------- 該当なしの理由の長さは strip の後で数える
+    rm -f "$ctx"
+    ws "${CTX[@]}" "${F[@]}" --external-none "github=$(rep あ 200)   "
+    assert_rc "外部 末尾の空白を除いて 200 文字の理由 rc=0" 0
 
     # ---------------------------------------------------- 拒否（ファイルの 2 行目だけを崩す）
     rm -f "$ctx"
+    ext_file "$G1" "github|https://github.com/$(rep a 2040)|2026-11-30T18:20:00+09:00|[Read]|x"
+    reject "外部 拒否 URL が長い" "長すぎる" "" "${CTX[@]}" "${F[@]}" --external-file "$EXT"
+    ext_file "$G1" "github|https://github.com/a?q=gh%70_$(rep k 36)|2026-11-30T18:20:00+09:00|[Read]|x"
+    reject "外部 拒否 クエリの値の復号後の秘密" "秘密" "$(rep k 36)" "${CTX[@]}" "${F[@]}" --external-file "$EXT"
+    # 制御文字（strip で消える端の文字・URL の欄を含む）。printf の書式の 8 進で生のバイトを書く
+    local esc
+    while IFS='	' read -r name esc; do
+        mkdir -p "$BASE/ext"; EXTN=$((EXTN + 1)); EXT="$BASE/ext/e$EXTN.txt"
+        printf '%s\n' "$G1" >"$EXT"
+        # shellcheck disable=SC2059
+        printf "$esc\n" >>"$EXT"
+        reject "外部 拒否 制御文字 ${name}" "制御文字" "" "${CTX[@]}" "${F[@]}" --external-file "$EXT"
+        assert_has "外部 拒否 制御文字 ${name} 行目" "$ERR" "--external-file の 2 行目"
+    done <<'CTRL'
+要約の NUL	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a\000b
+要約の ESC	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a\033[31mb
+要約の U+2028	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a\342\200\250b
+要約の U+0085	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a\302\205b
+要約の bidi	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a\342\200\256b
+要約の先頭のゼロ幅	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|\342\200\213#x
+要約の末尾のタブ	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a\011
+要約の末尾の U+2028	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a\342\200\250
+URL の NUL	github|https://github.com/a\000b|2026-11-30T18:20:00+09:00|[Read]|x
+URL の ESC	github|https://github.com/a\033b|2026-11-30T18:20:00+09:00|[Read]|x
+URL のゼロ幅	github|https://github.com/a\342\200\213b|2026-11-30T18:20:00+09:00|[Read]|x
+該当なしの理由の ESC	none|github|a\033b
+CTRL
     local bad
     while IFS='	' read -r name word bad; do
         ext_file "$G1" "$bad"
@@ -954,6 +996,15 @@ userinfo	userinfo	github|https://u:p@github.com/a|2026-11-30T18:20:00+09:00|[Rea
 空のポート	ポート	github|https://github.com:/a|2026-11-30T18:20:00+09:00|[Read]|x
 崩れた URL	URL として読めない	github|https://[x|2026-11-30T18:20:00+09:00|[Read]|x
 認証のクエリ	クエリ	github|https://github.com/a?token=abc|2026-11-30T18:20:00+09:00|[Read]|x
+jwt のクエリ	クエリ	github|https://github.com/a?jwt=abc|2026-11-30T18:20:00+09:00|[Read]|x
+code のクエリ	クエリ	github|https://github.com/a?code=abc|2026-11-30T18:20:00+09:00|[Read]|x
+二重 encode のクエリ	クエリ	github|https://github.com/a?%2574oken=abc|2026-11-30T18:20:00+09:00|[Read]|x
+三重 encode のクエリ	クエリ	github|https://github.com/a?%252574oken=abc|2026-11-30T18:20:00+09:00|[Read]|x
+四重 encode のクエリ（復号 3 回目で名前になる）	クエリ	github|https://github.com/a?%25252574oken=abc|2026-11-30T18:20:00+09:00|[Read]|x
+fragment の access_token	クエリ	github|https://github.com/a#access_token=abc|2026-11-30T18:20:00+09:00|[Read]|x
+fragment の token	クエリ	github|https://github.com/a#token=abc|2026-11-30T18:20:00+09:00|[Read]|x
+バックスラッシュで host を偽る	使えない文字	github|https://evil.com\.github.com/a|2026-11-30T18:20:00+09:00|[Read]|x
+空ラベルの host	host	github|https://a..github.com/a|2026-11-30T18:20:00+09:00|[Read]|x
 URL の空白	使えない文字	github|https://github.com/a b|2026-11-30T18:20:00+09:00|[Read]|x
 時差の無い日時	取得日時	github|https://github.com/a|2026-11-30T18:20:00|[Read]|x
 区切りが空白の日時	取得日時	github|https://github.com/a|2026-11-30 18:20:00+09:00|[Read]|x
@@ -961,7 +1012,8 @@ URL の空白	使えない文字	github|https://github.com/a b|2026-11-30T18:20:
 存在しない日付	日時として読めない	github|https://github.com/a|2026-02-30T18:20:00+09:00|[Read]|x
 知らないラベル	照合度	github|https://github.com/a|2026-11-30T18:20:00+09:00|[read]|x
 空の要約	空	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|
-見出しで始まる要約	構造	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|# 見出し
+要約で取得日時の欄を偽る	欄の名前	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|x ・照合度: [Read] ・要約: y
+該当なしで取得日時の欄を偽る	欄の名前	none|github|x）・取得: 2020-01-01T00:00:00+09:00（偽
 コメントを含む要約	構造	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a <!-- b
 コメントの終わりを含む要約	構造	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a --> b
 フェンスを含む要約	構造	github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|a ``` b
@@ -979,7 +1031,7 @@ CASES
     mkdir -p "$R/tmp"
     # 引数の入口
     reject "外部 --external の拒否" "--external の 1 個目" "" "${CTX[@]}" "${F[@]}" --external "slack|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|x"
-    reject "外部 --external の改行区切りの日時" "取得日時" "" "${CTX[@]}" "${F[@]}" --external "$(printf 'github|https://github.com/a|2026-11-30\n18:20:00+09:00|[Read]|x')"
+    reject "外部 --external の改行区切りの日時" "改行" "" "${CTX[@]}" "${F[@]}" --external "$(printf 'github|https://github.com/a|2026-11-30\n18:20:00+09:00|[Read]|x')"
     reject "外部 --external-none の区切り" "--external-none の 1 個目" "" "${CTX[@]}" "${F[@]}" --external-none "notion|理由"
     reject "外部 --external の要約の改行" "改行" "" "${CTX[@]}" "${F[@]}" --external "$(printf 'github|https://github.com/a|2026-11-30T18:20:00+09:00|[Read]|一行目\n二行目')"
 
@@ -996,6 +1048,33 @@ CASES
     reject "外部 UTF-8 でない" "UTF-8" "" "${CTX[@]}" "${F[@]}" --external-file "$BASE/ext/bin.txt"
     printf '%s\r\n' "$G1" >"$BASE/ext/crlf.txt"
     reject "外部 CR を含む" "改行" "" "${CTX[@]}" "${F[@]}" --external-file "$BASE/ext/crlf.txt"
+    printf '\357\273\277%s\n' "$G1" >"$BASE/ext/bom.txt"
+    reject "外部 BOM つき" "BOM" "" "${CTX[@]}" "${F[@]}" --external-file "$BASE/ext/bom.txt"
+    : >"$BASE/ext/empty.txt"
+    reject "外部 空のファイル" "項目が無い" "" "${CTX[@]}" "${F[@]}" --external-file "$BASE/ext/empty.txt"
+    printf '\n\n  \n' >"$BASE/ext/blank.txt"
+    reject "外部 空行だけのファイル" "項目が無い" "" "${CTX[@]}" "${F[@]}" --external-file "$BASE/ext/blank.txt"
+    # 上限は実際の読み込み量で: 65536 バイトちょうどは通り、65537 は拒否（$G1 の 1 行と空行の詰め物）
+    "$PY" -c 'import sys; g = (sys.argv[1] + "\n").encode(); open(sys.argv[2], "wb").write(g + b"\n" * (int(sys.argv[3]) - len(g)))' "$G1" "$BASE/ext/max.txt" 65536
+    ws "${CTX[@]}" "${F[@]}" --external-file "$BASE/ext/max.txt"
+    assert_rc "外部 ファイルがちょうど 64 KiB rc=0" 0
+    rm -f "$ctx"
+    "$PY" -c 'import sys; g = (sys.argv[1] + "\n").encode(); open(sys.argv[2], "wb").write(g + b"\n" * (int(sys.argv[3]) - len(g)))' "$G1" "$BASE/ext/over.txt" 65537
+    reject "外部 ファイルが 64 KiB + 1 バイト" "64 KiB" "" "${CTX[@]}" "${F[@]}" --external-file "$BASE/ext/over.txt"
+    # FIFO: 直す前は書き手を待って止まり CPU を使わない（ulimit -t では区切れない）ので、実時間で区切る
+    rm -f "$BASE/ext/fifo"; mkfifo "$BASE/ext/fifo"
+    "$PY" "$WS" "${CTX[@]}" "${F[@]}" --external-file "$BASE/ext/fifo" --templates-dir "$TPL" >/dev/null 2>"$BASE/.fifo-err" &
+    local fpid=$! fn=0
+    while kill -0 "$fpid" 2>/dev/null && [[ $fn -lt 50 ]]; do sleep 0.1; fn=$((fn + 1)); done
+    if kill -0 "$fpid" 2>/dev/null; then
+        kill "$fpid" 2>/dev/null; wait "$fpid" 2>/dev/null
+        fail "外部 FIFO で止まった（5 秒で終わらない）"
+    else
+        wait "$fpid"; RC=$?; ERR="$(cat "$BASE/.fifo-err")"
+        assert_rc "外部 FIFO rc=2" 2
+        assert_has "外部 FIFO 理由" "$ERR" "通常のファイル"
+    fi
+    assert_no_file "外部 FIFO 書かない" "$ctx"
 
     # ---------------------------------------------------- 秘密（値を出さない）
     local s name
@@ -1014,6 +1093,12 @@ CASES
         "bearer	Bea""rer $(rep h 30)"
         "password	pass""word=$(rep i 12)"
         "api-key	api""_key: '$(rep j 12)'"
+        "json-space	\"to""ken\": \"$(rep n 13)\""
+        "json-nospace	{\"pass""word\":\"$(rep o 10)\"}"
+        "period	pass""word=$(rep p 10)."
+        "dollar	pass""word=pa\$\$$(rep q 10)"
+        "symbol	pass""word=!$(rep r 10)"
+        "jwt	ey""J$(rep s 10).ey""J$(rep t 10).$(rep u 10)"
     )
     for s in "${SECRETS[@]}"; do
         name="${s%%	*}"; s="${s#*	}"
@@ -1029,9 +1114,24 @@ CASES
     reject "外部 秘密 知らないオプション" "秘密" "$GHP" "${CTX[@]}" "${F[@]}" --bogus "$GHP"
     reject "外部 --fill の誤りは値を出さない" "--fill の" "値XYZ123" "${CTX[@]}" "${F[@]}" --fill "値XYZ123"
 
-    # ---------------------------------------------------- 既知の前提の素の URL
-    reject "外部 素の URL（scheme あり）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "既知の前提=見る https://acme.slack.com/archives/C1"
-    reject "外部 素の URL（scheme なし）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "既知の前提=github.com/x/y を見る"
+    # ---------------------------------------------------- 素の --fill の URL（全見出し・URL の形だけ。語だけの言及は成功側で見る）
+    reject "外部 素の URL（既知の前提）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "既知の前提=見る https://acme.slack.com/archives/C1"
+    reject "外部 素の URL（他の見出し）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "関連チケット=https://github.com/o/r/pull/1"
+    reject "外部 素の URL（大文字の scheme）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "対象=HTTPS://acme.slack.com/x"
+    reject "外部 素の URL（http）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "要件=http://github.com/x"
+    reject "外部 素の URL（Markdown のリンク）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "要件=[GitHub](https://github.com)"
+    reject "外部 素の URL（山括弧）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "要件=<https://www.notion.so>"
+    reject "外部 素の URL（末尾ドットの host）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "要件=https://github.com./x"
+    reject "外部 素の URL（userinfo つき）" "--external-file" "" "${CTX[@]}" "${F[@]}" --fill "要件=https://user@github.com/x"
+
+    # ---------------------------------------------------- --title・--description・--fill の文字と構造
+    reject "外部 --title の制御文字" "制御文字" "" context --worktree "$R" --mode implement --title "t$(printf '\007')x" --description d "${F[@]}"
+    reject "外部 --fill の制御文字" "制御文字" "" "${CTX[@]}" "${F[@]}" --fill "要件=a$(printf '\033')b"
+    reject "外部 --external-none の末尾のタブ" "制御文字" "" "${CTX[@]}" "${F[@]}" --external-none "github=理由$(printf '\t')"
+    reject "外部 --fill の末尾のタブ" "制御文字" "" "${CTX[@]}" "${F[@]}" --fill "要件=a$(printf '\t')"
+    reject "外部 --fill のコメント" "構造" "" "${CTX[@]}" "${F[@]}" --fill "要件=<!-- 開始"
+    reject "外部 --title のコメント" "構造" "" context --worktree "$R" --mode implement --title "<!-- x" --description d "${F[@]}"
+    reject "外部 --description のフェンス" "構造" "" context --worktree "$R" --mode implement --title t --description 'a ``` b' "${F[@]}"
 
     # ---------------------------------------------------- 雛形に既知の前提が無い
     local TD="$BASE/tpl-noknown"
@@ -1081,6 +1181,8 @@ print(m.EXTERNAL_HEADING)" "$WS" 2>/dev/null)"
     assert_not_has "worker-launch が引数の入口を案内しない" "$T" '--external "'
     assert_has "worker-launch が外部の文をコマンドに埋めない" "$T" "コマンドの文字列に埋めない"
     assert_has "worker-launch が上限の既定を書く" "$T" "最大 5 件"
+    assert_has "worker-launch が --fill の URL の規則を全見出しで書く" "$T" "どの見出しにも"
+    assert_has "worker-launch が --fill の URL の形を書く" "$T" "http(s)://"
     local same; same="$(python3 -c "
 import importlib.util,sys
 def load(p,n):
