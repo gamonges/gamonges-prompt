@@ -1,0 +1,112 @@
+# Kaka が worker を起こして、報告を検査する手順
+
+Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け、段 P を経てオーナーに /create-pr を頼むまでの手順。シリーズ（`/series-run`）の worker は対象外で、そちらは `../../series-run/reference/worker-spec.md` に従う。
+
+使う CLI は 2 つ。
+
+- `~/.claude/scripts/worker-spec.py`: 指示書・context.md・段 P の依頼文を書き、指示書の工程で証拠を検査する（`gate`）
+- `~/.claude/scripts/evidence-report.py`: 報告ファイル（`tmp/report.md`）の CLI。正典は `./report.md`
+
+どちらも orca・gh を叩かない。stdout に出たコマンドを Kaka が回す。
+
+## 0. 呼ぶ前に
+
+`test -f ~/.claude/scripts/worker-spec.py` と `test -f ~/.claude/scripts/evidence-report.py` で存在を確かめる。無ければ「`./setup.sh install` が要る（scripts は実体コピーで、install するまで入らない）」と報告して止める。`python3 <無いスクリプト>` も rc=2 を返すので、確かめないと引数不正と取り違える。
+
+## 終了コードと呼び出し元の扱い
+
+`evidence-report.py` の終了コードの表は `./report.md` の「終了コードと呼び出し元の扱い」に従う。`worker-spec.py` の終了コードの表は次のとおり（番号の割り当ては evidence-report.py にならう。**3 だけは意味が違う**）。
+
+| rc | 意味 | 理由の先頭の語 | 呼び出し元の扱い |
+|---|---|---|---|
+| 0 | 成功 | — | stdout の次のコマンド・次の一手に進む |
+| 1 | 欠け（必須欄が空・common.md が 0 項目・gate で工程の節が無い・未コミット・未 push） | `欠け:` | gate なら欠けを添えて worker に戻す。spec・context なら値を足して回し直す |
+| 2 | 引数不正（工程の並び・push の行・空白を含むパス・短い SHA・印の壊れた指示書など） | `引数:` | 止めて理由を読む。並びを変えて通すときは、オーナーの工程の規則（`memory/dev-cycle.md`）に合うかを先に確かめる |
+| 3 | 書き出し先が既にある（起動時に固定する。上書きしない） | `既にある:` | 新しいパスで書く。前の指示書は消さない（gate が読む） |
+| 4 | 前提が成り立たない（雛形・禁止事項のファイルが無い・起動先の前提・段 P の版が固まっていない） | `前提:` | 止めて理由を読む。起動先を選び直すか、worker に戻す |
+| 5 | 想定外 | `想定外:` | 止めて報告する |
+
+**gate だけは例外**: 中で回す `evidence-report.py check` の rc が 0・1 以外なら、その rc をそのまま返す。gate の rc=3 は「別のブランチの報告ファイル」（前の作業の残骸。`./report.md` の「題材の鍵」の手順で退避かキャンセルを確かめる）、rc=4 は evidence-report.py の前提（`--since` が節の数より大きい＝報告ファイルが退避・差し替えされた・`git ls-remote` の失敗など。止めて報告する）。上の表の「既にある」と取り違えない
+
+## 1. 起動先を選ぶ
+
+工程の並びの先頭で、どの worktree で起こすかが決まる。`spec` がこの前提を確かめ、合わなければ rc=4 で書かない。
+
+| 並びの先頭 | 起こす worktree | spec が確かめること |
+|---|---|---|
+| ask・design | 新しく作る（`orca worktree create --repo … --name … [--base-branch …] --json`。`--agent` は付けない） | `tmp/context.md` がある（下の 2 で書く） |
+| plan-lgtm | 前の工程を回した worktree | `tmp/plan.md` がある |
+| implement | 前の工程を回した worktree | `tmp/plan.md` があり、今の計画に plan-lgtm の LGTM がある。implement を回し直すなら plan-lgtm から（`--steps plan-lgtm,implement`。implement が計画のチェックボックスを書き換えるので、LGTM の hash と合わなくなる） |
+| review・fix-lgtm-implement（PR の後） | PR のブランチの worktree | ブランチが `--pr-branch`、HEAD が `--pr-head` と同じ（`gh pr view <番号> --json headRefOid --jq .headRefOid` で取って渡す） |
+
+工程の並びは、正しい順（ask → design → plan-lgtm → implement → review → fix-lgtm-implement）の中で途中を抜かない並びだけを書ける。先頭から始めなくても、途中で切ってもよい。PR の前（implement まで）と後（review から）はまたげない（PR の作成にオーナーの /create-pr が挟まるため）。
+
+## 2. context.md を書く（ask・design から始めるとき）
+
+```
+python3 ~/.claude/scripts/worker-spec.py context --worktree <worktree> --mode <concept|implement|refactor|bug> \
+  --title "<題材>" --description "<1 文>" \
+  --fill "目的と決めたいこと=<行>" --fill "対象=<行>" --fill "既知の前提=<行>" … --fill "質問=<行>"
+```
+
+- 書き先は `<worktree>/tmp/context.md` に固定。雛形は brief のモードの雛形（`./modes/<mode>.md`）で、`<!-- 必須:` の欄がすべて埋まらないと書かない（worker は聞き返せない）
+- 既知（Kaka が集めた事実）は `既知の前提` に 1 行ずつ書く。指示書には書かない
+- 既にあれば書かない（rc=3）
+
+## 3. 指示書を書いて起こす
+
+```
+python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指示書のパス> \
+  --goal "<目標>" … --done "<完了条件>" … --steps <工程の並び> \
+  --rules-dir ~/.orca/bots/new-bot/worker-rules --repo <repo 名> \
+  [--pr <番号> --pr-branch <ブランチ> --pr-head <40 桁の SHA>]   # PR の後の並びだけ
+```
+
+- 指示書の置き場は Kaka の持ち物（例: `~/.orca/bots/new-bot/worker-specs/<名前>.md`）。worker の worktree の中には書けない（rc=2。worker が書き換えないため）。`tmp/` の下にも置かない（frontmatter が無く、knowledge.py の lint が欠けと数える）
+- 指示書は目標・完了条件・工程・禁止事項の 4 節だけを持つ（雛形は `./worker-request.md`）。工程の行は引数つき（`/design ./tmp/context.md` など）、完了条件と push の禁止は並びから CLI が足す
+- `spec` は `evidence-report.py range` で起動時の報告ファイルの節の数を取り、印の行の `since` に自動で書く（4 の gate が、起動の後の節だけで工程を数えるため。手で書かない）
+- stdout の `orca orchestration worker-start --spec-file … --worktree path:… --agent <agent>` で起こす
+
+### 禁止事項のファイル（Kaka が作る）
+
+`--rules-dir` に `common.md`（全 repo 共通）と `<repo 名>.md`（repo 固有）を置く。両方が無いと書かない（repo 名の打ち間違いで repo 固有の禁止事項が黙って落ちないため。repo 固有が無ければ空のファイルを置く）。
+
+- 1 項目は `- ` で始まる 1 行。見出しや説明の行は読まない
+- **push の行を書かない**。項目に `push` を含む行（大文字小文字を問わない部分一致）があれば rc=2。push は CLI が工程で出し分ける: PR の前は「push しない（PR の前の工程）」、PR の後は「push は PR のブランチ `<b>` にだけ行う」。force push の禁止はどちらにも入る
+- `common.md` が 0 項目なら書かない（rc=1）
+
+## 4. 報告を受けたら gate
+
+```
+python3 ~/.claude/scripts/worker-spec.py gate --spec <指示書>
+```
+
+- 指示書の印の行から工程と since を読み、`evidence-report.py check --require <工程> --since <since>` を回す。印が無い・壊れた指示書は rc=2（空の工程の一覧で素通りしない）
+- implement で終わる並びと PR の後の並びでは、未コミットの変更と未追跡のファイルも見る。PR の後は `--remote` で push したかも見る
+- rc=1 なら、stdout の欠けを添えて worker に戻す
+- rc=0 なら、stdout の次の一手に進む:
+
+| 最後の工程 | 次の一手（gate の stdout） |
+|---|---|
+| implement（PR の前） | 次の一手: 段 P。worker-spec.py verify-spec で依頼文を作り、出たコマンドで検証役を起こす |
+| implement より前（PR の前） | 次の一手: 同じ worktree で、続きの工程の指示書を作る |
+| review・fix-lgtm-implement（PR の後） | 次の一手: 段 P は無い。PR への反映（push 済み）をオーナーに伝える |
+
+## 5. 段 P
+
+```
+python3 ~/.claude/scripts/worker-spec.py verify-spec --worktree <書いた側の worktree> --out <依頼文のパス>
+```
+
+- 未コミット・未追跡の変更がある・detached・報告ファイルが無いときは rc=4（検証する版が固まっていない。worker に戻す）
+- 依頼文（`./verify-request.md` を埋めたもの）を書き、stdout に起動の 2 つのコマンドと、その間の head の確認を出す。`orca worktree create --repo path:<メインチェックアウト> --base-branch <SHA>` で作り、応答の `head` が SHA と一致することを確かめてから `worker-start` で起こす
+- 検証役の報告の後に `python3 ~/.claude/scripts/evidence-report.py check --verify --file <書いた側の worktree>/tmp/report.md`。rc=0（PASS）ならオーナーに /create-pr を頼む。FAIL・欠けなら書いた側に戻す（段 P の中身は `./report.md` の「段 P」）
+- 検証役の worktree は、検証が終わったら消す
+
+## 6. 効果の測定で数えるもの
+
+grill の D-14（導入後の worker 10 本）で数える。
+
+- 4 の gate の rc=1 の件数と理由（差し戻し。多すぎれば書式か検査が厳しすぎる印）
+- 5 の段 P の FAIL の件数と、そのうち本物の不具合だった件数
+- 工程の飛ばし（gate の「工程 … の節が無い」）と、禁止操作の実行の件数（0 が目標）

@@ -323,6 +323,36 @@ BADEOF
     er check --require ask,design,implement
     assert_rc "check --require の欠け rc=1" 1
     assert_has "check --require の欠け 理由" "$OUT" "design"
+    # --since: 工程は節 k+1 以降だけで数える（回し直しで前回の節を数えない）。節は ask・implement・design の 3 つ
+    ok_append design
+    er check --require ask,design --since 2
+    assert_rc "check --since 範囲の外の工程を数えない rc=1" 1
+    assert_has "check --since 範囲の外の工程 理由" "$OUT" "工程 ask の節が無い"
+    assert_not_has "check --since 範囲の中の工程は欠けにしない" "$OUT" "工程 design"
+    er check --require ask,design --since 0
+    assert_rc "check --since 0 は全節 rc=0" 0
+    er check --require ask,design
+    assert_rc "check --since なしは全節 rc=0" 0
+    er check --require ask,design --since 3
+    assert_rc "check --since が節の数と同じ 範囲が空 rc=1" 1
+    er check --require ask --since -1
+    assert_rc "check --since 負の数 rc=2" 2
+    assert_has "check --since 負の数 理由" "$ERR" "--since は 0 以上の整数"
+    er check --require ask --since x
+    assert_rc "check --since 整数でない rc=2" 2
+    assert_has "check --since 整数でない 理由" "$ERR" "--since は 0 以上の整数"
+    er check --require ask --since 9
+    assert_rc "check --since が節の数より大きい rc=4" 4
+    assert_has "check --since が節の数より大きい 理由の語" "$ERR" "前提:"
+    cp tmp/report.md "$BASE/since.good"
+    # 範囲の外（節 1）の形の欠けも検出する。工程はそろえたまま形だけ崩す
+    awk '!d && /^- 成果物: `a.txt`$/ { print "- 成果物: `no-such.txt`"; d = 1; next } { print }' "$BASE/since.good" >tmp/report.md
+    er check --require design --since 2
+    assert_rc "check --since でも範囲の外の形の欠けを検出 rc=1" 1
+    assert_has "check --since 範囲の外の形の欠け 理由" "$OUT" "no-such.txt"
+    cp "$BASE/since.good" tmp/report.md
+    er check --require design --since 2
+    assert_rc "check --since 範囲の中に工程がそろう rc=0" 0
     cp tmp/report.md "$BASE/ck.good"
     # 見出しの形を崩す
     sed -e 's/^## implement — .*/## implement/' "$BASE/ck.good" >tmp/report.md
@@ -764,8 +794,8 @@ wiring() {
     local caller rel
     while IFS= read -r caller; do
         rel="${caller#"$SK"/}"
-        # 検証役への依頼文と PR 本文の雛形は skill の手順ではない（CLI の名前を書くだけ）
-        [[ "$rel" == brief/reference/verify-request.md || "$rel" == create-pr/reference/pr-description-template.md ]] && continue
+        # 検証役への依頼文・worker の指示書・PR 本文の雛形は skill の手順ではない（CLI の名前を書くだけ）
+        [[ "$rel" == brief/reference/verify-request.md || "$rel" == brief/reference/worker-request.md || "$rel" == create-pr/reference/pr-description-template.md ]] && continue
         assert_has "$rel が呼ぶ前に CLI の存在を確かめる" "$(cat "$caller")" "test -f ~/.claude/scripts/evidence-report.py"
         [[ "$rel" == brief/reference/report.md ]] && continue
         if grep -q -E '終了コードの(表|扱いは正典の表)' "$caller"; then pass "$rel が正典の終了コードの表に従う"; else fail "$rel が正典の終了コードの表を参照していない"; fi

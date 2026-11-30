@@ -1,0 +1,721 @@
+#!/usr/bin/env bash
+# Kaka の worker 指示書の CLI（shared/scripts/worker-spec.py）の挙動テスト。
+#
+# CLI は Kaka が worker を起こす前と報告を受けた後の関所で、壊れると
+# 「工程を飛ばした指示書を出す・工程を飛ばした報告を通す・push を許す」のどれかになる。
+# どれも何も失敗しないので、CI の無いこの repo ではこのテストが回帰を捉える唯一の手段になる。
+#
+# fixture は mktemp -d の下に git init した repo（ブランチ feat/x、tmp/ は ignore）。
+# 報告ファイルの節は repo の evidence-report.py で足す（本番の入口と同じ形にする。モックしない）。
+# PATH の先頭に、呼ばれたら記録して失敗する偽の orca・gh を置く（CLI は orca・gh を叩かない）。
+#
+# CLI は /usr/bin/python3（3.9）でも動かす前提なので、python3 と /usr/bin/python3 が
+# 別物なら両方で全件を回す。HOME は差し替えない（mise の shim が壊れるため）。
+#
+# 起動: bash shared/scripts/tests/test-worker-spec.sh（bash 専用）
+
+# set -e は使わない。1 件目の失敗で残りが走らなくなると、Red で全件の失敗を確かめられない
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+WS="$REPO_ROOT/shared/scripts/worker-spec.py"
+ER="$REPO_ROOT/shared/scripts/evidence-report.py"
+KN="$REPO_ROOT/shared/scripts/knowledge.py"
+SK="$REPO_ROOT/shared/skills"
+TPL="$SK/brief/reference"
+
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+pass_count=0
+fail_count=0
+LABEL=""
+
+pass() { echo -e "${GREEN}[PASS]${NC} ${LABEL}$1"; pass_count=$((pass_count + 1)); }
+fail() { echo -e "${RED}[FAIL]${NC} ${LABEL}$1"; fail_count=$((fail_count + 1)); }
+
+BASE="$(mktemp -d)"
+BASE="$(cd "$BASE" && pwd -P)"
+cleanup() { rm -rf "$BASE"; }
+trap cleanup EXIT
+
+# 偽の orca・gh: 呼ばれたら記録して失敗する
+FAKEBIN="$BASE/fakebin"
+CALLS="$BASE/external-calls.log"
+mkdir -p "$FAKEBIN"
+for c in orca gh; do
+    printf '#!/bin/sh\necho "%s $*" >>"%s"\nexit 99\n' "$c" "$CALLS" >"$FAKEBIN/$c"
+    chmod +x "$FAKEBIN/$c"
+done
+export PATH="$FAKEBIN:$PATH"
+
+# ============================================================ 共通の道具
+
+OUT=""
+ERR=""
+RC=0
+# ws <args...>: CLI を回し、OUT・ERR・RC に結果を置く
+ws() {
+    local ef="$BASE/.stderr"
+    OUT="$("$PY" "$WS" "$@" --templates-dir "$TPL" 2>"$ef")"; RC=$?
+    ERR="$(cat "$ef")"
+}
+# er <args...>: evidence-report.py（節を足す・範囲を取る）
+er() {
+    "$PY" "$ER" "$@" >/dev/null 2>"$BASE/.er-stderr" || { echo "evidence-report が失敗: $* $(cat "$BASE/.er-stderr")" >&2; return 1; }
+}
+
+assert_rc() {  # $1=名前 $2=期待
+    if [[ "$RC" == "$2" ]]; then pass "$1"; else fail "${1}（rc=${RC}、期待 ${2}）: out=${OUT:0:300} err=${ERR:0:300}"; fi
+}
+assert_has() {  # $1=名前 $2=本文 $3=含むべき語
+    if [[ "$2" == *"$3"* ]]; then pass "$1"; else fail "${1}（「${3}」が無い）: ${2:0:400}"; fi
+}
+assert_not_has() {  # $1=名前 $2=本文 $3=含まないはずの語
+    if [[ "$2" != *"$3"* ]]; then pass "$1"; else fail "${1}（「${3}」がある）: ${2:0:400}"; fi
+}
+assert_no_file() {  # $1=名前 $2=パス
+    if [[ ! -e "$2" ]]; then pass "$1"; else fail "${1}（$2 がある）"; fi
+}
+assert_same_file() {  # $1=名前 $2=前の写し $3=今のファイル
+    if cmp -s "$2" "$3"; then pass "$1"; else fail "${1}（ファイルが変わった）"; fi
+}
+# count_of: 本文の中の、行全体が一致する行の数
+count_of() {  # $1=本文 $2=行
+    printf '%s\n' "$1" | grep -c -x -F -e "$2"
+}
+
+N=0
+# new_repo: feat/x のブランチとコミット 1 つを持つ repo を作り、R にパスを置いて cd する。
+# $(...) で呼ぶと N の加算がサブシェルで消えるので、呼び出し元のシェルで動かす
+new_repo() {
+    N=$((N + 1))
+    R="$BASE/r$N"
+    mkdir -p "$R"
+    cd "$R" || return 1
+    git init -q -b feat/x
+    git config user.email t@example.com
+    git config user.name t
+    echo a >a.txt
+    printf 'tmp/\n' >.gitignore
+    git add a.txt .gitignore
+    git commit -q -m init
+    mkdir -p tmp
+    R="$(pwd -P)"
+}
+
+# ok_append: 形のそろった節を 1 つ足す（cwd の repo）
+ok_append() {  # $1=skill
+    er append --skill "$1" --artifact a.txt --cmd "echo ok" --rc 0 --claim "[Read] a.txt がある（a.txt:L1）" --unverified なし
+}
+
+# lgtm: tmp/plan.md に plan-lgtm の判定の節を足す（$1=判定）
+lgtm() {
+    local h id; h="$("$PY" "$ER" hash --plan tmp/plan.md)"; id="$("$PY" "$ER" run-id)"
+    er append --skill review-plan --artifact tmp/plan.md --plan tmp/plan.md --plan-hash "$h" --run "$id" --verdict "$1" --no-cmd --claim "[Read] x" --unverified なし
+    er append --skill plan-lgtm --artifact tmp/plan.md --plan tmp/plan.md --run "$id" --verdict "$1" --no-cmd --claim "[Read] x" --unverified なし
+}
+
+# rules: 禁止事項のファイルを作る。RULES にディレクトリを置く
+RULES=""
+rules() {
+    RULES="$BASE/rules$N"
+    mkdir -p "$RULES"
+    printf '# 共通\n\n- GitHub Actions を実行しない（workflow_dispatch・rerun を含む）\n- マージしない\n' >"$RULES/common.md"
+    printf '# repo\n\n- vitest を全件で実行しない\n' >"$RULES/demo.md"
+}
+
+SPECN=0
+SPEC=""
+# spec_args: 1 回ごとに新しい --out を SPEC に置く（worktree の外）
+next_spec() { SPECN=$((SPECN + 1)); SPEC="$BASE/specs/s$SPECN.md"; mkdir -p "$BASE/specs"; }
+
+# spec を PR の前の並びで回す（$1=steps、残りは追加の引数）
+spec_pre() {
+    local steps="$1"; shift
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal "目標の文" --done "完了の文" --steps "$steps" \
+        --rules-dir "$RULES" --repo demo "$@"
+}
+
+# gate の次の一手の文（worker-launch.md の表と同じ文。配線の検査で両方に突き合わせる）
+NEXT_IMPL="次の一手: 段 P。worker-spec.py verify-spec で依頼文を作り、出たコマンドで検証役を起こす"
+NEXT_PARTIAL="次の一手: 同じ worktree で、続きの工程の指示書を作る"
+NEXT_POST="次の一手: 段 P は無い。PR への反映（push 済み）をオーナーに伝える"
+
+# ============================================================ 本体
+
+run_all() {
+    local T H W M ctx
+
+    # ---------------------------------------------------- 工程の並びの検査（C-4）
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    printf 'plan\n' >tmp/plan.md
+    lgtm LGTM
+    local s
+    for s in ask,design,plan-lgtm,implement design,plan-lgtm,implement plan-lgtm,implement implement ask ask,design design,plan-lgtm; do
+        spec_pre "$s"
+        assert_rc "並び $s を受ける rc=0" 0
+    done
+    for s in foo review-plan design,ask ask,implement design,implement design,design "" implement,review " , "; do
+        spec_pre "$s"
+        assert_rc "並び「${s}」を拒む rc=2" 2
+        assert_has "並び「${s}」を拒む 理由の語" "$ERR" "引数:"
+        assert_no_file "並び「${s}」を拒む 指示書を書かない" "$SPEC"
+    done
+    # 拒む理由を腕ごとに区別する（後ろの腕が同じ rc=2 で拒んでも通ってしまわないように）
+    local pair
+    for pair in "foo|知らない工程" "review-plan|知らない工程" "design,ask|順が逆" "design,design|重なっている" "|空の要素" " , |空の要素" "ask,implement|途中の抜け"; do
+        spec_pre "${pair%%|*}"
+        assert_has "並び「${pair%%|*}」を拒む理由" "$ERR" "${pair#*|}"
+    done
+    spec_pre implement,review
+    assert_has "PR の前後をまたぐ理由" "$ERR" "PR の前と後"
+
+    # ---------------------------------------------------- spec の出力（PR の前・implement で終わる）（C-8・C-11）
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    ok_append ask
+    spec_pre design,plan-lgtm,implement
+    assert_rc "spec PR の前 rc=0" 0
+    T="$(cat "$SPEC")"
+    local h
+    for h in "## 目標" "## 完了条件" "## 工程" "## 禁止事項"; do
+        if [[ "$(count_of "$T" "$h")" == 1 ]]; then pass "spec 節 $h が 1 回"; else fail "spec 節 $h の数が 1 でない"; fi
+    done
+    local order; order="$(printf '%s\n' "$T" | grep -n -x -e '## 目標' -e '## 完了条件' -e '## 工程' -e '## 禁止事項' | cut -d: -f2 | tr '\n' '|')"
+    if [[ "$order" == "## 目標|## 完了条件|## 工程|## 禁止事項|" ]]; then pass "spec 節の順"; else fail "spec 節の順: $order"; fi
+    assert_has "spec 目標" "$T" "目標の文"
+    assert_has "spec 完了条件の値" "$T" "- 完了の文"
+    assert_has "spec 完了条件 コミット" "$T" "- 変更をコミットした（\`git status --porcelain\` が空。tmp/ は ignore）"
+    assert_has "spec 完了条件 証拠" "$T" "tmp/report.md に証拠の節を足した"
+    assert_has "spec 工程 1" "$T" "1. \`/design ./tmp/context.md\`"
+    assert_has "spec 工程 2" "$T" "2. \`/plan-lgtm ./tmp/plan.md\`"
+    assert_has "spec 工程 3" "$T" "3. \`/implement ./tmp/plan.md\`"
+    assert_has "spec 工程 すべて通す" "$T" "書いた順にすべて通す。省かない・別のやり方で代えない・順を入れ替えない"
+    assert_has "spec 工程 既知" "$T" "既知と質問は tmp/context.md にある"
+    assert_has "spec 工程 判断は聞く" "$T" "自分で仮決定しない"
+    assert_has "spec 工程 implement の後に止める" "$T" "implement が終わったら止めて完了を報告する。PR は作らない"
+    assert_has "spec 禁止 push しない" "$T" "- push しない（PR の前の工程）"
+    assert_has "spec 禁止 force push" "$T" "- force push をしない"
+    assert_has "spec 禁止 common の 1" "$T" "- GitHub Actions を実行しない（workflow_dispatch・rerun を含む）"
+    assert_has "spec 禁止 common の 2" "$T" "- マージしない"
+    assert_has "spec 禁止 repo の項目" "$T" "- vitest を全件で実行しない"
+    assert_not_has "spec 禁止 PR のブランチの行が無い" "$T" "PR のブランチ"
+    assert_not_has "spec 禁止 ファイルの見出しを読まない" "$T" "# 共通"
+    assert_has "spec 印の行（since は節の数 1）" "$T" "<!-- worker-spec: steps=design,plan-lgtm,implement phase=pre-pr since=1 worktree=$R -->"
+    local ph
+    for ph in "{目標}" "{完了条件}" "{工程}" "{禁止事項}" "{phase}" "{since}"; do
+        assert_not_has "spec 置換子 $ph が残らない" "$T" "$ph"
+    done
+    assert_has "spec stdout に起動のコマンド" "$OUT" "orca orchestration worker-start --spec-file $SPEC --worktree path:$R"
+
+    # 報告ファイルが無いときの since は 0
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    spec_pre ask
+    assert_has "spec 報告ファイルが無いとき since=0" "$(cat "$SPEC")" "since=0 "
+
+    # PR の前・implement より前で終わる
+    spec_pre ask
+    T="$(cat "$SPEC")"
+    assert_has "spec 前で終わる 止めて報告" "$T" "最後の工程が終わったら止めて完了を報告する。続きの工程は次の指示書で行う"
+    assert_not_has "spec 前で終わる コミットの行が無い" "$T" "変更をコミットした"
+    assert_not_has "spec 前で終わる implement の行が無い" "$T" "implement が終わったら"
+    assert_has "spec 前で終わる ask の引数" "$T" "1. \`/ask ./tmp/context.md\`"
+
+    # 渡した値に置換子と同じ語があっても、置き換えの対象にしない
+    spec_pre ask --goal "{禁止事項} という語を含む目標"
+    assert_rc "spec 値の中の置換子 rc=0" 0
+    assert_has "spec 値の中の置換子をそのまま書く" "$(cat "$SPEC")" "{禁止事項} という語を含む目標"
+
+    # ---------------------------------------------------- spec の出力（PR の後）（C-8）
+    new_repo || return; rules
+    H="$(git rev-parse HEAD)"
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review,fix-lgtm-implement \
+        --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
+    assert_rc "spec PR の後 rc=0" 0
+    T="$(cat "$SPEC")"
+    assert_has "spec PR の後 工程 review" "$T" "1. \`/review 61\`"
+    assert_has "spec PR の後 工程 fix" "$T" "2. \`/fix-lgtm-implement 61\`"
+    assert_has "spec PR の後 最後の箇条" "$T" "PR #61（ブランチ \`feat/x\`）に対して回す。直したらコミットして PR のブランチに push し、報告する"
+    assert_has "spec PR の後 push の許可" "$T" "- push は PR のブランチ \`feat/x\` にだけ行う"
+    assert_has "spec PR の後 force push" "$T" "- force push をしない"
+    assert_not_has "spec PR の後 push しないが無い" "$T" "push しない（PR の前の工程）"
+    assert_has "spec PR の後 コミットの行" "$T" "変更をコミットした"
+    assert_has "spec PR の後 push の完了条件" "$T" "- PR のブランチ \`feat/x\` に push した"
+    assert_has "spec PR の後 印" "$T" "phase=post-pr"
+    # PR の後の引数の欠け（1 つずつ）
+    local miss
+    for miss in pr pr-branch pr-head; do
+        local args=(--pr 61 --pr-branch feat/x --pr-head "$H")
+        case "$miss" in
+            pr) args=(--pr-branch feat/x --pr-head "$H") ;;
+            pr-branch) args=(--pr 61 --pr-head "$H") ;;
+            pr-head) args=(--pr 61 --pr-branch feat/x) ;;
+        esac
+        next_spec
+        ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --rules-dir "$RULES" --repo demo "${args[@]}"
+        assert_rc "spec PR の後 --$miss が無い rc=2" 2
+        assert_has "spec PR の後 --$miss が無い 理由" "$ERR" "--$miss"
+        assert_no_file "spec PR の後 --$miss が無い 書かない" "$SPEC"
+    done
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --rules-dir "$RULES" --repo demo --pr 61 --pr-branch feat/x --pr-head "${H:0:8}"
+    assert_rc "spec PR の後 短い SHA rc=2" 2
+    assert_has "spec PR の後 短い SHA 理由" "$ERR" "40 桁"
+    # PR の前の並びに PR の引数を渡す
+    printf 'q\n' >tmp/context.md
+    spec_pre ask --pr 61
+    assert_rc "spec PR の前に --pr rc=2" 2
+    assert_has "spec PR の前に --pr 理由" "$ERR" "PR の前の工程"
+
+    # ---------------------------------------------------- 起動先の前提（C-5）
+    # 表の行ごとに、その条件だけを崩した worktree で突く
+    new_repo || return; rules
+    spec_pre ask
+    assert_rc "前提 context.md が無い rc=4" 4
+    assert_has "前提 context.md が無い 理由" "$ERR" "tmp/context.md"
+    assert_no_file "前提 context.md が無い 書かない" "$SPEC"
+    spec_pre plan-lgtm,implement
+    assert_rc "前提 plan-lgtm から plan.md が無い rc=4" 4
+    assert_has "前提 plan-lgtm から plan.md が無い 理由" "$ERR" "tmp/plan.md"
+    printf 'plan\n' >tmp/plan.md
+    spec_pre plan-lgtm,implement
+    assert_rc "前提 plan-lgtm から plan.md がある rc=0" 0
+    spec_pre implement
+    assert_rc "前提 implement から LGTM の節が無い rc=4" 4
+    assert_has "前提 implement から LGTM の節が無い 理由" "$ERR" "LGTM"
+    lgtm 要修正
+    spec_pre implement
+    assert_rc "前提 implement から判定が要修正 rc=4" 4
+    assert_has "前提 implement から判定が要修正 理由" "$ERR" "要修正"
+    lgtm LGTM
+    spec_pre implement
+    assert_rc "前提 implement から LGTM rc=0" 0
+    H="$(git rev-parse HEAD)"
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --rules-dir "$RULES" --repo demo --pr 61 --pr-branch feat/other --pr-head "$H"
+    assert_rc "前提 PR の後 ブランチ違い rc=4" 4
+    assert_has "前提 PR の後 ブランチ違い 理由" "$ERR" "feat/other"
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --rules-dir "$RULES" --repo demo --pr 61 --pr-branch feat/x --pr-head 0123456789012345678901234567890123456789
+    assert_rc "前提 PR の後 HEAD 違い rc=4" 4
+    assert_has "前提 PR の後 HEAD 違い 理由" "$ERR" "HEAD"
+    # 別のブランチの報告ファイル（range が rc=3）では書かない
+    git checkout -q -b feat/z
+    printf 'q\n' >tmp/context.md
+    spec_pre ask
+    assert_rc "前提 別のブランチの報告ファイル rc=4" 4
+    assert_has "前提 別のブランチの報告ファイル 理由" "$ERR" "報告ファイルの節の数が引けない"
+    assert_no_file "前提 別のブランチの報告ファイル 書かない" "$SPEC"
+
+    # ---------------------------------------------------- 禁止事項のファイル（C-9）
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    rm "$RULES/common.md"
+    spec_pre ask
+    assert_rc "禁止 common.md が無い rc=4" 4
+    assert_has "禁止 common.md が無い 理由" "$ERR" "common.md"
+    assert_no_file "禁止 common.md が無い 書かない" "$SPEC"
+    rules; rm "$RULES/demo.md"
+    spec_pre ask
+    assert_rc "禁止 repo.md が無い rc=4" 4
+    assert_has "禁止 repo.md が無い 理由" "$ERR" "demo.md"
+    rules; printf '# 共通\n\n見出しだけ\n' >"$RULES/common.md"
+    spec_pre ask
+    assert_rc "禁止 common.md が 0 項目 rc=1" 1
+    assert_has "禁止 common.md が 0 項目 理由の語" "$ERR" "欠け:"
+    assert_no_file "禁止 common.md が 0 項目 書かない" "$SPEC"
+    rules; printf -- '- マージしない\n- Push しない\n' >"$RULES/common.md"
+    spec_pre ask
+    assert_rc "禁止 common.md に push の行 rc=2" 2
+    assert_has "禁止 common.md に push の行 理由" "$ERR" "push"
+    assert_no_file "禁止 common.md に push の行 書かない" "$SPEC"
+    rules; printf -- '- develop に直接 git push しない\n' >"$RULES/demo.md"
+    spec_pre ask
+    assert_rc "禁止 repo.md に push の行 rc=2" 2
+    rules; printf '' >"$RULES/demo.md"
+    spec_pre ask
+    assert_rc "禁止 repo.md は 0 項目でよい rc=0" 0
+    rules
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo "../demo"
+    assert_rc "禁止 repo 名にパスの区切り rc=2" 2
+
+    # ---------------------------------------------------- 引数の検査・書き出しの固定（C-10）
+    spec_pre ask
+    assert_rc "固定 1 回目 rc=0" 0
+    cp "$SPEC" "$BASE/spec.before"
+    ws spec --worktree "$R" --out "$SPEC" --goal "別の目標" --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "固定 spec 既にある rc=3" 3
+    assert_has "固定 spec 既にある 理由の語" "$ERR" "既にある:"
+    assert_same_file "固定 spec 既にある 中身が変わらない" "$BASE/spec.before" "$SPEC"
+    ws spec --worktree "$R" --out "$R/spec-in-wt.md" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "固定 spec を worktree の中に書く rc=2" 2
+    assert_no_file "固定 spec を worktree の中に書かない" "$R/spec-in-wt.md"
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal "  " --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "引数 空の --goal rc=2" 2
+    ws spec --worktree "$R" --out "$SPEC" --goal g --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "引数 --done が無い rc=2" 2
+    ws spec --worktree "tmp" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "引数 --worktree が相対パス rc=2" 2
+    ws spec --worktree "$R/tmp" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "引数 --worktree が toplevel でない rc=4" 4
+    ws spec --worktree "$BASE" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "引数 --worktree が git でない rc=4" 4
+    mkdir -p "$BASE/sp ace"
+    ws spec --worktree "$BASE/sp ace" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "引数 --worktree に空白 rc=2" 2
+    ws spec --worktree "$R" --out "$BASE/no-such-dir/s.md" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "引数 --out の親が無い rc=4" 4
+
+    # ---------------------------------------------------- context（C-6・C-7）
+    new_repo || return
+    H="$(git rev-parse HEAD)"
+    local fills=(--fill "目的と決めたいこと=目的の行" --fill "対象=対象の行" --fill "要件=要件の行" --fill "質問=質問の行" --fill "既知の前提=既知の行 1" --fill "既知の前提=既知の行 2")
+    ws context --worktree "$R" --mode implement --title "題材: 名前 #1 と 'x'" --description "1 文の要約" "${fills[@]}"
+    assert_rc "context implement rc=0" 0
+    ctx="$R/tmp/context.md"
+    T="$(cat "$ctx")"
+    assert_has "context type" "$T" "type: Context"
+    assert_has "context mode" "$T" "mode: implement"
+    assert_has "context base_commit" "$T" "base_commit: $H"
+    assert_has "context H1 は引用しない" "$T" "# 題材: 名前 #1 と 'x'"
+    # knowledge.py の check は引用の無い値も読めてしまうので、YAML として読める形（単一引用・' は ''）を行で見る
+    if [[ "$(count_of "$T" "title: '題材: 名前 #1 と ''x'''")" == 1 ]]; then pass "context title を YAML の単一引用で書く"; else fail "context title の行: $(printf '%s\n' "$T" | grep '^title:')"; fi
+    if [[ "$(count_of "$T" "description: 1 文の要約")" == 1 ]]; then pass "context 引用の要らない値は引用しない"; else fail "context description の行: $(printf '%s\n' "$T" | grep '^description:')"; fi
+    assert_has "context 既知の行 1" "$T" "- 既知の行 1"
+    assert_has "context 既知の行 2" "$T" "- 既知の行 2"
+    assert_has "context 質問の行" "$T" "- 質問の行"
+    for ph in "{題材}" "{依頼の要約を 1 文}" "{git rev-parse HEAD}"; do
+        assert_not_has "context 置換子 $ph が残らない" "$T" "$ph"
+    done
+    # 既知の行は見出しの直下（コメントの後）に入る
+    local after; after="$(printf '%s\n' "$T" | grep -A3 -x '## 既知の前提' | tr '\n' '|')"
+    assert_has "context 既知の行の位置" "$after" "## 既知の前提|<!--"
+    # knowledge.py の検査（tmp/ の md の frontmatter）に通り、title の値が保たれる
+    O="$("$PY" "$KN" check --path "$ctx" --op write <"$ctx" 2>&1)"; local krc=$?
+    if [[ $krc == 0 ]]; then pass "context knowledge.py check rc=0"; else fail "context knowledge.py check rc=$krc: $O"; fi
+    local tv; tv="$("$PY" -c "
+import importlib.util,sys
+sp=importlib.util.spec_from_file_location('kn',sys.argv[1]); m=importlib.util.module_from_spec(sp); sp.loader.exec_module(m)
+fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))" "$KN" "$ctx")"
+    if [[ "$tv" == "題材: 名前 #1 と 'x'" ]]; then pass "context title の値が保たれる"; else fail "context title の値: $tv"; fi
+    cp "$ctx" "$BASE/ctx.before"
+    ws context --worktree "$R" --mode implement --title t --description d "${fills[@]}"
+    assert_rc "context 既にある rc=3" 3
+    assert_same_file "context 既にある 中身が変わらない" "$BASE/ctx.before" "$ctx"
+    rm "$ctx"
+    # concept の雛形（必須欄が違う）
+    ws context --worktree "$R" --mode concept --title t --description d --fill "目的と決めたいこと=a" --fill "対象=b" --fill "主語=c" --fill "質問=e"
+    assert_rc "context concept rc=0" 0
+    assert_has "context concept の mode" "$(cat "$ctx")" "mode: concept"
+    rm -f "$ctx"
+    # 必須欄が 1 つだけ空（他はすべて埋める）
+    ws context --worktree "$R" --mode implement --title t --description d --fill "目的と決めたいこと=a" --fill "対象=b" --fill "要件=c"
+    assert_rc "context 必須欄 質問が空 rc=1" 1
+    assert_has "context 必須欄 質問が空 理由" "$ERR" "質問"
+    assert_no_file "context 必須欄 質問が空 書かない" "$ctx"
+    ws context --worktree "$R" --mode implement --title t --description d "${fills[@]}" --fill "要件="
+    assert_rc "context 空の --fill rc=2" 2
+    assert_no_file "context 空の --fill 書かない" "$ctx"
+    ws context --worktree "$R" --mode implement --title t --description d "${fills[@]}" --fill "無い見出し=x"
+    assert_rc "context 知らない見出し rc=2" 2
+    assert_has "context 知らない見出し 理由" "$ERR" "無い見出し"
+    ws context --worktree "$R" --mode nosuch --title t --description d "${fills[@]}"
+    assert_rc "context 知らないモード rc=2" 2
+    ws context --worktree "$R" --mode implement --title "$(printf '一行目\n二行目')" --description d "${fills[@]}"
+    assert_rc "context 改行を含む title rc=2" 2
+    assert_no_file "context 改行を含む title 書かない" "$ctx"
+    # tmp/ が無い worktree でも作る
+    rm -rf "$R/tmp"
+    ws context --worktree "$R" --mode implement --title t --description d "${fills[@]}"
+    assert_rc "context tmp/ が無くても作る rc=0" 0
+
+    # ---------------------------------------------------- gate（C-12・C-13・C-14）
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    ok_append ask
+    spec_pre design,plan-lgtm,implement
+    local SP_IMPL="$SPEC"
+    ok_append design
+    printf 'plan\n' >tmp/plan.md
+    lgtm LGTM
+    ws gate --spec "$SP_IMPL"
+    assert_rc "gate 工程の欠け rc=1" 1
+    assert_has "gate 工程の欠け 名前" "$OUT" "工程 implement の節が無い"
+    ok_append implement
+    ws gate --spec "$SP_IMPL"
+    assert_rc "gate そろった rc=0" 0
+    assert_has "gate 次の一手 implement" "$OUT" "$NEXT_IMPL"
+    # 未コミットの変更（追跡しているファイル）・未追跡の新しいファイルだけ（それぞれ 1 条件だけ崩す）
+    echo b >>a.txt
+    ws gate --spec "$SP_IMPL"
+    assert_rc "gate 追跡の未コミット rc=1" 1
+    assert_has "gate 追跡の未コミット 理由" "$OUT" "コミットしていない変更がある"
+    git checkout -q -- a.txt
+    echo n >new.txt
+    ws gate --spec "$SP_IMPL"
+    assert_rc "gate 未追跡のファイルだけ rc=1" 1
+    assert_has "gate 未追跡のファイルだけ 理由" "$OUT" "コミットしていない変更がある"
+    rm new.txt
+    # 回し直し: since の前にだけ全工程がある
+    spec_pre design,plan-lgtm,implement
+    ws gate --spec "$SPEC"
+    assert_rc "gate 回し直し 前回の節だけ rc=1" 1
+    assert_has "gate 回し直し 理由" "$OUT" "工程 design の節が無い"
+    # 印の壊れた指示書
+    local bad="$BASE/bad.md"
+    grep -v '^<!-- worker-spec:' "$SP_IMPL" >"$bad"
+    ws gate --spec "$bad"
+    assert_rc "gate 印が無い rc=2" 2
+    sed -e 's/steps=[^ ]*/steps=/' "$SP_IMPL" >"$bad"
+    ws gate --spec "$bad"
+    assert_rc "gate 印の steps が空 rc=2" 2
+    { cat "$SP_IMPL"; grep '^<!-- worker-spec:' "$SP_IMPL"; } >"$bad"
+    ws gate --spec "$bad"
+    assert_rc "gate 印が 2 つ rc=2" 2
+    sed -e 's/since=[0-9]*/since=x/' "$SP_IMPL" >"$bad"
+    ws gate --spec "$bad"
+    assert_rc "gate 印の since が整数でない rc=2" 2
+    sed -e 's/steps=design,plan-lgtm,implement/steps=design,implement/' "$SP_IMPL" >"$bad"
+    ws gate --spec "$bad"
+    assert_rc "gate 印の steps が途中を抜く rc=2" 2
+    ws gate --spec "$BASE/no-such-spec.md"
+    assert_rc "gate 指示書が無い rc=4" 4
+    # implement より前で終わる並び: コミットを見ない・次の一手
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    spec_pre ask
+    ok_append ask
+    echo n >new.txt
+    ws gate --spec "$SPEC"
+    assert_rc "gate 前で終わる コミットを見ない rc=0" 0
+    assert_has "gate 次の一手 前で終わる" "$OUT" "$NEXT_PARTIAL"
+    assert_has "gate 次の一手 前で終わる 次の工程" "$OUT" "design"
+    # PR の後: --remote（push 前 rc=1・push 後 rc=0）
+    new_repo || return; rules
+    git init -q --bare "$BASE/origin$N.git"
+    git remote add origin "$BASE/origin$N.git"
+    git push -q origin feat/x 2>/dev/null
+    H="$(git rev-parse HEAD)"
+    next_spec
+    # fix-lgtm-implement の節は計画と判定の欄が要るので、review だけの並びで --remote を見る
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
+    assert_rc "gate PR の後 spec rc=0" 0
+    ok_append review
+    echo c >c.txt
+    git push -q origin feat/x 2>/dev/null
+    ws gate --spec "$SPEC"
+    assert_rc "gate PR の後 未追跡のファイル rc=1" 1
+    assert_has "gate PR の後 未追跡のファイル 理由" "$OUT" "コミットしていない変更がある"
+    git add c.txt; git commit -q -m c
+    ws gate --spec "$SPEC"
+    assert_rc "gate PR の後 push 前 rc=1" 1
+    assert_has "gate PR の後 push 前 理由" "$OUT" "リモート"
+    git push -q origin feat/x 2>/dev/null
+    ws gate --spec "$SPEC"
+    assert_rc "gate PR の後 push 後 rc=0" 0
+    assert_has "gate 次の一手 PR の後" "$OUT" "$NEXT_POST"
+
+    # ---------------------------------------------------- verify-spec（C-15・C-16）
+    new_repo || return
+    M="$R"
+    W="$BASE/wt$N"
+    git worktree add -q -b feat/y "$W" 2>/dev/null
+    W="$(cd "$W" && pwd -P)"
+    cd "$W" || return
+    mkdir -p tmp
+    ok_append implement
+    H="$(git rev-parse HEAD)"
+    local VS="$BASE/verify$N.md"
+    ws verify-spec --worktree "$W" --out "$VS"
+    assert_rc "verify-spec rc=0" 0
+    T="$(cat "$VS")"
+    assert_has "verify-spec ブランチ" "$T" "ブランチ feat/y の SHA $H"
+    assert_has "verify-spec 報告ファイルの絶対パス" "$T" "range --file $W/tmp/report.md"
+    for ph in "{ブランチ}" "{HEAD の SHA}" "{報告ファイルの絶対パス}"; do
+        assert_not_has "verify-spec 置換子 $ph が残らない" "$T" "$ph"
+    done
+    assert_has "verify-spec 雛形の文を保つ" "$T" "## 制約"
+    assert_has "verify-spec stdout の repo はメインチェックアウト" "$OUT" "--repo path:$M "
+    assert_has "verify-spec stdout の base-branch は 40 桁" "$OUT" "--base-branch $H "
+    assert_has "verify-spec stdout の HEAD の照合" "$OUT" "$H と一致することを確かめる"
+    assert_has "verify-spec stdout の worker-start" "$OUT" "orca orchestration worker-start --spec-file $VS"
+    ws verify-spec --worktree "$W" --out "$VS"
+    assert_rc "verify-spec 既にある rc=3" 3
+    ws verify-spec --worktree "$W" --out "$W/verify.md"
+    assert_rc "verify-spec を worktree の中に書く rc=2" 2
+    assert_no_file "verify-spec を worktree の中に書かない" "$W/verify.md"
+    echo b >>a.txt
+    ws verify-spec --worktree "$W" --out "$BASE/v2-$N.md"
+    assert_rc "verify-spec 追跡の未コミット rc=4" 4
+    assert_no_file "verify-spec 追跡の未コミット 書かない" "$BASE/v2-$N.md"
+    git checkout -q -- a.txt
+    echo n >new.txt
+    ws verify-spec --worktree "$W" --out "$BASE/v2-$N.md"
+    assert_rc "verify-spec 未追跡のファイル rc=4" 4
+    rm new.txt
+    git checkout -q --detach
+    ws verify-spec --worktree "$W" --out "$BASE/v2-$N.md"
+    assert_rc "verify-spec detached rc=4" 4
+    git checkout -q feat/y
+    rm tmp/report.md
+    ws verify-spec --worktree "$W" --out "$BASE/v2-$N.md"
+    assert_rc "verify-spec 報告ファイルが無い rc=4" 4
+    # メインチェックアウトの中で回しても、--repo はメインチェックアウト（git-common-dir が相対の .git）
+    cd "$M" || return
+    ok_append implement
+    ws verify-spec --worktree "$M" --out "$BASE/v3-$N.md"
+    assert_rc "verify-spec メインチェックアウト rc=0" 0
+    assert_has "verify-spec メインチェックアウトの repo" "$OUT" "--repo path:$M "
+
+    # ---------------------------------------------------- 引数・前提の分岐（変更監査で足した）
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    H="$(git rev-parse HEAD)"
+    next_spec
+    ws spec --worktree "$R/no-such" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "分岐 --worktree のディレクトリが無い rc=4" 4
+    ws spec --worktree "$R" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "分岐 --out が無い rc=2" 2
+    ws spec --worktree "$R" --out "$SPEC" --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "分岐 --goal が無い rc=2" 2
+    assert_has "分岐 --goal が無い 理由" "$ERR" "--goal"
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --rules-dir "$RULES" --repo demo --pr x61 --pr-branch feat/x --pr-head "$H"
+    assert_rc "分岐 --pr が数字でない rc=2" 2
+    assert_has "分岐 --pr が数字でない 理由" "$ERR" "PR の番号"
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --rules-dir "$RULES" --repo demo --pr 61 --pr-branch "feat x" --pr-head "$H"
+    assert_rc "分岐 --pr-branch に空白 rc=2" 2
+    assert_has "分岐 --pr-branch に空白 理由" "$ERR" "--pr-branch"
+    rm tmp/context.md
+    ws context --worktree "$R" --mode "../modes/implement" --title t --description d --fill "質問=x"
+    assert_rc "分岐 モードにパスの区切り rc=2" 2
+    assert_has "分岐 モードにパスの区切り 理由" "$ERR" "知らないモード"
+    printf 'q\n' >tmp/context.md
+    ws nosuch
+    assert_rc "分岐 知らないサブコマンド rc=2" 2
+    OUT="$("$PY" "$WS" 2>&1)"; RC=$?
+    assert_rc "分岐 サブコマンドが無い rc=2" 2
+    # gate: 印の phase の食い違い・印の worktree が無い・evidence-report の rc=4 を素通しで返す
+    spec_pre ask
+    local good="$SPEC" bad2="$BASE/bad2-$N.md"
+    sed -e 's/phase=pre-pr/phase=post-pr/' "$good" >"$bad2"
+    ws gate --spec "$bad2"
+    assert_rc "分岐 gate 印の phase が工程と合わない rc=2" 2
+    sed -e "s#worktree=$R#worktree=$R/no-such#" "$good" >"$bad2"
+    ws gate --spec "$bad2"
+    assert_rc "分岐 gate 印の worktree が無い rc=4" 4
+    ok_append ask
+    sed -e 's/since=0/since=5/' "$good" >"$bad2"
+    ws gate --spec "$bad2"
+    assert_rc "分岐 gate evidence-report の rc=4 を素通しで返す" 4
+    assert_has "分岐 gate evidence-report の rc=4 理由" "$ERR" "前提:"
+    # 雛形の置換子と埋める値が合わない（雛形を差し替えた templates-dir）
+    local TD="$BASE/tpl$N"
+    mkdir -p "$TD"; cp -R "$TPL/modes" "$TD/"; cp "$TPL/verify-request.md" "$TD/"
+    sed -e 's/{禁止事項}/{禁止}/' "$TPL/worker-request.md" >"$TD/worker-request.md"
+    next_spec
+    OUT="$("$PY" "$WS" spec --templates-dir "$TD" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo 2>&1)"; RC=$?
+    assert_rc "分岐 雛形の置換子が合わない rc=1" 1
+    assert_has "分岐 雛形の置換子が合わない 理由" "$OUT" "禁止事項"
+    assert_no_file "分岐 雛形の置換子が合わない 書かない" "$SPEC"
+    # 想定外の例外は rc=5（python の既定の rc=1 と取り違えない）。非 UTF-8 の雛形で起こす
+    printf '\xff\xfe\n' >"$TD/worker-request.md"
+    OUT="$("$PY" "$WS" spec --templates-dir "$TD" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo 2>&1)"; RC=$?
+    assert_rc "分岐 想定外の例外 rc=5" 5
+    assert_has "分岐 想定外の例外 理由の語" "$OUT" "想定外:"
+    # regression: worktree の直下を symlink 経由のパスで渡しても、worktree の中への書き出しを拒む
+    # （out は abspath・worktree は realpath で比べていたため、直下だけ素通りした）
+    ln -s "$R" "$BASE/rlink$N"
+    ws spec --worktree "$R" --out "$BASE/rlink$N/spec-via-link.md" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "regression spec を symlink 経由で worktree の直下に書く rc=2" 2
+    assert_no_file "regression spec を symlink 経由で書かない" "$R/spec-via-link.md"
+    ws verify-spec --worktree "$R" --out "$BASE/rlink$N/verify-via-link.md"
+    assert_rc "regression verify-spec を symlink 経由で worktree の直下に書く rc=2" 2
+    assert_no_file "regression verify-spec を symlink 経由で書かない" "$R/verify-via-link.md"
+    # 雛形が無い（templates-dir に worker-request.md が無い）は rc=4
+    rm "$TD/worker-request.md"
+    OUT="$("$PY" "$WS" spec --templates-dir "$TD" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo 2>&1)"; RC=$?
+    assert_rc "分岐 雛形が無い rc=4" 4
+    assert_has "分岐 雛形が無い 理由" "$OUT" "雛形が無い"
+    # 雛形から置換子が消えただけ（埋める値が余る）も欠け
+    grep -v '{禁止事項}' "$TPL/worker-request.md" >"$TD/worker-request.md"
+    OUT="$("$PY" "$WS" spec --templates-dir "$TD" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo 2>&1)"; RC=$?
+    assert_rc "分岐 雛形から置換子が消えた rc=1" 1
+    assert_has "分岐 雛形から置換子が消えた 理由" "$OUT" "雛形に無い: 禁止事項"
+    assert_no_file "分岐 雛形から置換子が消えた 書かない" "$SPEC"
+    # gate の git status が失敗したら、変更なしと読まずに止める（index を壊す）
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    spec_pre implement 2>/dev/null
+    printf 'plan\n' >tmp/plan.md; lgtm LGTM
+    spec_pre implement
+    ok_append implement
+    cp .git/index "$BASE/index.bak$N"
+    printf 'broken' >.git/index
+    ws gate --spec "$SPEC"
+    assert_rc "分岐 gate の git status が失敗 rc=4" 4
+    ws verify-spec --worktree "$R" --out "$BASE/v-broken-$N.md"
+    assert_rc "分岐 verify-spec の git status が失敗 rc=4" 4
+    cp "$BASE/index.bak$N" .git/index
+    # コミットの無い repo では HEAD が引けない
+    local E="$BASE/empty$N"
+    mkdir -p "$E"; git -C "$E" init -q -b feat/x
+    E="$(cd "$E" && pwd -P)"
+    ws context --worktree "$E" --mode implement --title t --description d --fill "目的と決めたいこと=a" --fill "対象=b" --fill "要件=c" --fill "質問=e"
+    assert_rc "分岐 context HEAD が引けない rc=4" 4
+    mkdir -p "$E/tmp"; printf 'x\n' >"$E/tmp/report.md"
+    ws verify-spec --worktree "$E" --out "$BASE/v-empty-$N.md"
+    assert_rc "分岐 verify-spec HEAD が引けない rc=4" 4
+    assert_no_file "分岐 verify-spec HEAD が引けない 書かない" "$BASE/v-empty-$N.md"
+
+    # ---------------------------------------------------- orca・gh を叩かない（C-20）
+    if [[ ! -s "$CALLS" ]]; then pass "orca・gh を叩かない"; else fail "orca・gh を叩いた: $(cat "$CALLS")"; fi
+}
+
+# ============================================================ 配線（C-17・C-18）
+
+wiring() {
+    local L="$TPL/worker-launch.md" RP="$TPL/report.md"
+    if [[ -f "$L" ]]; then pass "worker-launch.md がある"; else fail "worker-launch.md が無い"; return; fi
+    local T; T="$(cat "$L")"
+    assert_has "worker-launch が worker-spec.py の存在を確かめる" "$T" "test -f ~/.claude/scripts/worker-spec.py"
+    assert_has "worker-launch が evidence-report.py の存在を確かめる" "$T" "test -f ~/.claude/scripts/evidence-report.py"
+    local n
+    for n in "$NEXT_IMPL" "$NEXT_PARTIAL" "$NEXT_POST"; do
+        assert_has "worker-launch の次の一手の表が gate の文と同じ: ${n:0:20}" "$T" "$n"
+    done
+    assert_has "worker-launch の禁止事項に push を書かない" "$T" "push の行を書かない"
+    assert_has "worker-request.md がある" "$(cat "$TPL/worker-request.md")" "<!-- worker-spec: steps={工程の一覧}"
+    T="$(cat "$RP")"
+    assert_has "report.md の段 P が verify-spec を指す" "$T" "worker-spec.py verify-spec"
+    assert_not_has "report.md に一時ブランチの逃げ道が無い" "$T" "一時ブランチ"
+    assert_not_has "report.md に未確認の --base-branch が無い" "$T" "が SHA を受けるか"
+    assert_not_has "report.md の段 P が未追跡を隠さない" "$T" "--untracked-files=no"
+    assert_has "AGENTS.md がテストを案内する" "$(cat "$REPO_ROOT/AGENTS.md")" "test-worker-spec.sh"
+    assert_has "README.md がテストを案内する" "$(cat "$REPO_ROOT/README.md")" "test-worker-spec.sh"
+}
+
+# ============================================================ 実行
+
+PYS=(python3)
+if [[ -x /usr/bin/python3 ]] && [[ "$(command -v python3)" != "/usr/bin/python3" ]]; then PYS+=(/usr/bin/python3); fi
+
+for PY in "${PYS[@]}"; do
+    LABEL="[$PY] "
+    run_all
+    cd "$REPO_ROOT" || exit 1
+done
+LABEL=""
+wiring
+
+echo
+echo "PASS: $pass_count  FAIL: $fail_count"
+[[ $fail_count == 0 ]]

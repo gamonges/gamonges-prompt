@@ -31,7 +31,7 @@ python3 ~/.claude/scripts/evidence-report.py hash --plan <計画>         # 計�
 python3 ~/.claude/scripts/evidence-report.py range                     # 今の節の数 k と節 1〜k の hash（段 P の検証役が最初に取る）
 python3 ~/.claude/scripts/evidence-report.py verdict --skill review-plan --plan <計画> --run <実行 ID> [--plan-hash <控えた hash>]
 python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan <計画> [--plan-hash <控えた hash>] [--after <ISO 8601（時差つき。末尾の Z も可）>]
-python3 ~/.claude/scripts/evidence-report.py check [--require a,b] [--verify] [--remote] [--summary]
+python3 ~/.claude/scripts/evidence-report.py check [--require a,b [--since <k>]] [--verify] [--remote] [--summary]
 python3 ~/.claude/scripts/evidence-report.py rotate                     # 退避して新しいパスを 1 行
 ```
 
@@ -47,7 +47,7 @@ python3 ~/.claude/scripts/evidence-report.py rotate                     # 退避
 | 1 | 検査の欠け（check）・該当なし（verdict） | `欠け:`・`該当なし:` | 欠けを見せて止める（`/create-pr` は確かめる） |
 | 2 | 引数不正 | `引数:` | 止めて報告する（skill の手順か CLI の版の食い違い。手で引数を変えて通さない） |
 | 3 | 別のブランチの報告ファイル（前の作業の残骸） | `別のブランチ:` | 下の「題材の鍵」の手順で退避かキャンセルを確かめる |
-| 4 | 前提が成り立たない（detached HEAD・レビュー中に計画が変わった・検証役の HEAD や作業ツリー・`git ls-remote` の失敗） | `前提:` | 止めて報告する |
+| 4 | 前提が成り立たない（`check --since` が今の節の数より大きい＝報告ファイルが退避・差し替えされた・detached HEAD・レビュー中に計画が変わった・検証役の HEAD や作業ツリー・`git ls-remote` の失敗） | `前提:` | 止めて報告する |
 | 5 | 想定外（捕まえていない例外。python の既定の rc=1 と取り違えないため別にする） | `想定外:` | 止めて報告する |
 | その他 | python3 が起動できない・スクリプトが無い（rc=2 になる。だから呼ぶ前に `test -f` で確かめる）など | — | 止めて報告する |
 
@@ -123,21 +123,22 @@ branch: <ブランチ>
 
 `check` は節の形（見出し・欄・成果物の実在・終了コードの有無・照合度ラベル）を見る。中身が正しいかは見ない。
 
-- Kaka の worker の報告を受けたとき: `check --require <指示書の工程>`（指示書に書いた工程の節がすべてあるか）
+- Kaka の worker の報告を受けたとき: `worker-spec.py gate --spec <指示書>`（指示書に書いた工程の節が、起動の後の節にすべてあるか。中で `check --require <工程> --since <起動時の節の数>` を回す。`--since <k>` は工程を節 k+1 以降だけで数え、形の検査は全節に当てる。手順は `./worker-launch.md`）
 - `/create-pr`: `check --summary`（必須の工程は指定しない）と、PR を作る前の `check --remote`（ローカルの HEAD とリモートのブランチの head の一致）
 
 ## 段 P（別の検証役が中身を確かめる）
 
 書いた worker とは別の Claude の worker が、書いてあるコマンドを実際に回して PASS／FAIL を付ける。PR の前に 1 回だけ行う。
 
-1. 書いた側の作業が終わり、`check --require …` が rc=0
-2. 検証する版を固定する: 追跡しているファイルに変更が無く（`git status --porcelain --untracked-files=no` が空。tmp/ は ignore）、検証する変更がコミット済み。SHA を `git rev-parse HEAD` で取る
-3. 検証役を、書いた worker と別の Claude の worker として、その SHA の新しい worktree で起こす。依頼文は `./verify-request.md` を埋める。Orca なら `orca orchestration worker-start --spec-file <埋めた依頼文> --worktree new-top-level --base-branch <SHA> --agent claude`（**未確認**: `--base-branch` が SHA を受けるか。受けなければ、その SHA に一時ブランチを切って渡す）
+1. 書いた側の作業が終わり、`check --require …` が rc=0（Kaka の worker なら `worker-spec.py gate --spec <指示書>` が rc=0）
+2. 検証する版を固定する: 未コミットの変更も未追跡のファイルも無く（`git status --porcelain` が空。tmp/ は ignore。未追跡を見ないと、新しいファイルだけの実装を変更の前の HEAD で検証してしまう）、検証する変更がコミット済み。SHA を `git rev-parse HEAD` で取る
+3. 検証役を、書いた worker と別の Claude の worker として、その SHA の新しい worktree で起こす。依頼文は `./verify-request.md` を埋める。Orca なら `worker-spec.py verify-spec --worktree <書いた側の worktree> --out <依頼文のパス>` が、2・3 の検査と依頼文の埋め込みを行い、次の 2 段の起動（2 つのコマンドと、その間の head の確認）を出す（手順は `./worker-launch.md`）
+   - `orca worktree create --repo path:<メインチェックアウト> --name verify-<SHA の先頭 8 桁> --base-branch <SHA> --no-parent --json` で作り、応答の `head` が SHA と一致することを確かめる（2026-11-30 に実測: `--base-branch` は SHA を受ける。`--repo` は linked worktree のパスだと `repo_not_found` になるので、メインチェックアウトのパスを渡す）
+   - `orca orchestration worker-start --spec-file <依頼文> --worktree path:<作った worktree> --agent claude` で起こす
 4. 検証役は、最初に `range --file <元の報告ファイルの絶対パス>` で今の節の数 k と hash を取って控え、元の報告ファイルを読むだけで、節 1〜k の **implement と fix-lgtm-implement の節**に書いてあるコマンドを、書いてあるとおりの文字列で自分の worktree で回す（review・ask・design のコマンドは tmp/ や調査の文脈に依存し、新しい worktree で再現できないので求めない。回したければ回してよい）。結果は `append --file <元の報告ファイルの絶対パス> --skill verify --head <SHA> --range <k> --range-hash <控えた hash> --verdict PASS|FAIL --cmd … --rc …` で書く
    - CLI は、cwd の HEAD が `--head` と同じか・追跡しているファイルに変更が無いか・節 1〜k の hash が控えと同じか（検証役が読んだ後の差し替え）を確かめる。どれかが違えば rc=4
    - PASS は、各コマンドの終了コードが、範囲の中で同じコマンドに記録された終了コード（同じコマンドが複数あれば最後の記録。記録の無いコマンドは 0）と一致するときだけ書ける（たとえば「該当なし」の rc=1 を記録した検索は、rc=1 で回せば合格）。コマンドを 1 つも回さない PASS（`--no-cmd`）も書けない
    - k より後に足された節は範囲に入らず、`check --verify` が「段 P の後に証拠が足された」で止める
-   - 一時ブランチを切るとき（`--base-branch` が SHA を受けないとき）の名前は `verify/<元のブランチ>-<SHA の先頭 8 桁>`。検証が終わったら消す
 5. 書いた側で `check --verify` が rc=0 なら PR に進む。`check --verify` は最後の verify の節で判定し、範囲の implement・fix-lgtm-implement のコマンドがすべて verify で回されているかも見る。FAIL・欠けなら書いた側に戻す。段 P の後にコミットしたり節を足したりしたら、段 P をやり直す（`check --verify` が HEAD の違いと範囲の後の節で止める）
 
 ## この欄が保証する範囲

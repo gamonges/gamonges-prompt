@@ -667,6 +667,11 @@ def summary(sections, problems):
 
 def cmd_check(a):
     report = a.file
+    since = 0
+    if a.since is not None:
+        if not re.fullmatch(r"[0-9]+", a.since):
+            die(2, "引数: --since は 0 以上の整数（{}）".format(a.since))
+        since = int(a.since)
     root = repo_root(report)
     with Lock(report, exclusive=False):
         fm, sections = load(report, root)
@@ -677,8 +682,12 @@ def cmd_check(a):
             sections = []
         for i, s in enumerate(sections, 1):
             problems += section_problems(i, s, root)
+        if since > len(sections):
+            # 起動時に控えた k より節が少ない: 報告ファイルが退避・差し替えされた
+            die(4, "前提: --since {} が今の節の数 {} より大きい（報告ファイルが退避・差し替えされた）".format(since, len(sections)))
+        # 工程は節 since+1 以降だけで数える（回し直しで前回の節を数えない）。形の検査は全節に当てる
         for r in [x.strip() for x in (a.require or "").split(",") if x.strip()]:
-            if not any(s["skill"] == r for s in sections):
+            if not any(s["skill"] == r for s in sections[since:]):
                 problems.append("工程 {} の節が無い".format(r))
         if a.verify and exists:
             problems += verify_problems(sections, root)
@@ -813,6 +822,7 @@ def main(argv):
     cp = sub.add_parser("check")
     common(cp)
     cp.add_argument("--require")
+    cp.add_argument("--since")
     cp.add_argument("--verify", action="store_true")
     cp.add_argument("--remote", action="store_true")
     cp.add_argument("--summary", action="store_true")
