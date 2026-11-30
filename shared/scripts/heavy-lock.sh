@@ -15,6 +15,7 @@
 #     CHILD_ENV  NAME=VALUE（複数行可）。子に渡す環境変数。repo 側のロックを子の中で取り直させない
 #                （同じ枠を共有しているので、取り直すと枠 1 では自分で詰まる）ために使う
 #   環境変数 HEAVY_LOCK_DIR・HEAVY_LOCK_TIMEOUT は設定ファイルより優先する
+#   HEAVY_LOCK_GRANDCHILD_WAIT: 子が終わった後に、同じグループの孫の終了を待つ秒数の上限（既定 300）
 #
 # 終了コード: 子のもの / 75 = 待ちの時間切れ / 78 = 置き場所を作れない・slot ファイルを開けない / 64 = コマンドが無い
 #
@@ -177,7 +178,9 @@ wait_file="$lock_dir/wait-$$.info"
 #   hook-pr-local-checks.sh の時間切れも内側のグループを先に止めるため
 # - 子の起動から転送の trap の差し替えまでに届いたシグナルは保留し、差し替えた直後に子のグループへ送る
 #   （親だけが終わると、別グループの子が枠の外に残る）
-# - 子が先に終わっても孫が残っていれば、枠を持ったまま全員の終了を待つ
+# - 子が先に終わっても孫が残っていれば、枠を持ったまま全員の終了を待つ。ただし上限（HEAVY_LOCK_GRANDCHILD_WAIT）を
+#   過ぎたら、残ったプロセスを知らせて枠を返す（デーモン・監視のように残り続ける孫が、枠を持ち続けて全セッションを
+#   時間切れにしないため。重い処理の孫は子の後すぐ終わる）
 run_holding_lock() {
     local slot=$1 child status pending="" cmdline
     shift
@@ -210,7 +213,13 @@ run_holding_lock() {
         status=0
         wait "$child" || status=$?
     done
+    local gwait="${HEAVY_LOCK_GRANDCHILD_WAIT:-300}" gstart=$SECONDS
+    is_uint "$gwait" || gwait=300
     while kill -0 -- "-$child" 2>/dev/null; do
+        if [ $((SECONDS - gstart)) -ge "$gwait" ]; then
+            echo "[heavy-lock] 子は終わりましたが、同じグループのプロセスが ${gwait} 秒たっても残っています。枠を返します: $(pgrep -g "$child" 2>/dev/null | tr '\n' ' ')" >&2
+            break
+        fi
         sleep 1
     done
     exit "$status"

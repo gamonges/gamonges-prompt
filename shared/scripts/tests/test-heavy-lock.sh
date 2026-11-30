@@ -347,6 +347,25 @@ assert_contains "HLK-17 孫だけが残る間も owner の cmd を出す" "$st" 
 rm -f "$T/g17.release"
 wait "$g17"
 
+# --- HLK-18: 子が終わった後に孫が残り続けても、上限で枠を返す ---
+# 固まる実装では戻らないので、バックグラウンドで起動して 8 秒で見切り、見切ったら孫を解放して片付ける
+reset
+touch "$T/g18.release"
+HEAVY_LOCK_GRANDCHILD_WAIT=2 bash "$HL" sh -c '(while [ -e "$1/g18.release" ]; do sleep 0.1; done) >/dev/null 2>&1 & exit 0 # gc18-'"$MARK" _ "$T" 2>"$T/g18.err" >/dev/null &
+g18=$!
+if wait_gone 8 "$g18"; then
+    wait "$g18"
+    rc=$?
+    assert_eq "HLK-18a 孫が残っても上限で戻り、子の終了コードを返す" "0" "$rc"
+    assert_contains "HLK-18b 枠を返すときに残ったプロセスを知らせる" "$(cat "$T/g18.err")" "残っています"
+    if try_slot; then r=taken; else r=blocked; fi
+    assert_eq "HLK-18c 戻った後は枠が空く" "taken" "$r"
+else
+    fail "HLK-18a 孫が残る間、上限を過ぎても戻らない"
+fi
+rm -f "$T/g18.release"
+wait "$g18" 2>/dev/null
+
 echo
 echo "${pass_count} passed / ${fail_count} failed"
 [[ "$fail_count" -eq 0 ]] || exit 1

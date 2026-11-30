@@ -3208,6 +3208,8 @@ out="$(run_hook_on "$FLH" 'bash ~/.claude/scripts/heavy-lock.sh pnpm run lint:ch
 assert_hook_empty "FL-HL3 ロックで包んだ変更分の lint → 通す" "$out"
 out="$(run_hook_on "$FLH" 'ls && bash x/heavy-lock.sh FOO=1 pnpm run lint' /tmp)"
 assert_hook_contains "FL-HL4 後ろのセグメントのロックの前置きも外す → deny" "$out" '"permissionDecision": "deny"'
+out="$(run_hook_on "$FLH" 'ALLOW=1 bash ~/.claude/scripts/heavy-lock.sh pnpm run lint' /tmp)"
+assert_hook_contains "FL-HL5 ロックの前の代入も外す → deny" "$out" '"permissionDecision": "deny"'
 
 # --- HL: 重い処理をマシン全体のロックの外で流すのを止める（hook-require-heavy-lock.sh） ---
 # 偽の repo 2 つ（origin で repo を決める）と、repo の外の設定（HEAVY_LOCK_CONFIG_DIR）で判定する
