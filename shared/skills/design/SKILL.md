@@ -77,7 +77,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 
 ### フェーズ 2: ユーザー確認（必要に応じて）
 
-曖昧な要件 / 矛盾する要件 / 技術的制約が不明 を検出したら停止してユーザーに報告。詳細は `./reference/phase-details.md`。
+曖昧な要件 / 矛盾する要件 / 技術的制約が不明 を検出したら停止してユーザーに報告。ただし試作で確かめられる技術的制約は、止まる前に試作する（`../brief/reference/prototype.md`）。詳細は `./reference/phase-details.md`。
 
 ### フェーズ 3: コードベース調査
 
@@ -112,6 +112,8 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
   - [ ] **件数の表**: `./reference/phase-details.md` カテゴリ 8 の「いつ書くか」に当たる場合、1 件ごとの入口 × 1 回で読む件数を O(1)/O(N) で埋める
 
   > 詳細テンプレートと BAD/GOOD 例は `./reference/phase-details.md` の「構造的欠陥防止チェックリスト」を参照。軽微な計画 / 該当しない場合は各項目「該当なし」と明記して OK。
+- [ ] **試作して推す**: 実験で決められる設計の選択は試作・計測して推す案を決める（`../brief/reference/prototype.md`）。結果は「検討した代替案」と証拠の節の主張へ
+- [ ] **ask の 4 問の出典**: `tmp/research.md` の「プロならここまで」の答えを plan に入れたら、該当箇所に「（ask の 4 問から）」と書く（効果の測定で数える。`../brief/reference/prototype.md` の 8）
 - [ ] **確信度評価**（high / medium / low + low には検証ステップを必須記述）
 
 ### フェーズ 5: plan.md の出力

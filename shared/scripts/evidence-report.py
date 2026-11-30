@@ -46,7 +46,8 @@ VERDICTS = {
 }
 # /create-pr の要約で節の有無を並べる標準の工程
 STANDARD = ("ask", "design", "review-plan", "plan-lgtm", "implement", "review", "fix-lgtm-implement")
-KNOWN = STANDARD + ("verify",)
+# grill は任意の工程なので要約の表（STANDARD）には出さず、節を書けるようにだけする
+KNOWN = STANDARD + ("verify", "grill")
 DASH = " — "
 HEADER = re.compile(r"^## (\S+) — (\S+) — (.+)$")
 

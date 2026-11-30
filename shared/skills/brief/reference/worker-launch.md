@@ -95,6 +95,8 @@ python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指�
 
 - 指示書の置き場は Kaka の持ち物（例: `~/.orca/bots/new-bot/worker-specs/<名前>.md`）。worker の worktree の中には書けない（rc=2。worker が書き換えないため）。`tmp/` の下にも置かない（frontmatter が無く、knowledge.py の lint が欠けと数える）
 - 指示書は目標・完了条件・工程・禁止事項の 4 節だけを持つ（雛形は `./worker-request.md`）。工程の行は引数つき（`/design ./tmp/context.md` など）、完了条件と push の禁止は並びから CLI が足す
+- 工程の節には、試作の行が常に入る（正典は `./prototype.md`。実験で決められる選択は使い捨ての worktree の subagent で試作して推してよく、試作の中の選択は聞かずに進めてよい）。worker の前置きは subagent を task が求めたときだけ許すので、この行が許可になる。判断の行（聞いて返事を待つ）はその後にそのまま残る
+- 完了条件の 4 問目: 結果の正しさを示すもの（エージェントでも人でもない判定。テスト・実測・外部の判定など。`/sharpen` の 4 問の 4 問目）を思いついたときだけ `--done` に書く。4 問を Kaka が毎回通すことはしない（worker の ask が毎回当てる）
 - `spec` は印の行に、起動時の報告ファイルの節の数（`since`）とその範囲の hash（`since_hash`。`evidence-report.py range` の値）、起動の時刻（`started`）、起動時のブランチ（`branch`）を自動で書く（4 の gate が、起動の後の節だけで工程を数え、報告ファイルの差し替えとブランチの切り替えを見つけるため。手で書かない）
 - stdout の `orca orchestration worker-start --spec-file … --worktree path:… --agent <agent>` で起こす
 
@@ -144,3 +146,12 @@ grill の D-14（導入後の worker 10 本）で数える。
 - 4 の gate の rc=1 の件数と理由（差し戻し。多すぎれば書式か検査が厳しすぎる印）
 - 5 の段 P の FAIL の件数と、そのうち本物の不具合だった件数
 - 工程の飛ばし（gate の「工程 … の節が無い」）と、禁止操作の実行の件数（0 が目標）
+
+試作して推す（`./prototype.md`）を入れた後は、次の 4 つも数える。「聞かずに進む」の 2 段目（tmp/ の成果物の中の選択）へ進む閾値は、この数が取れてから決める。
+
+- 試作した件数（worker の完了報告の「試作 N 件」から）
+- 推した案がそのまま採用された件数と、オーナーが別の案を選んだ件数
+- ask の 4 問の答え（「プロならここまで」）が plan に入った件数（plan.md の「（ask の 4 問から）」の出典の数）
+- 1 段目（試作の中の選択）で聞かずに進めた選択のうち、後でオーナーが覆した件数
+
+採否と覆した件数は、オーナーの選択・指摘の後に Kaka が自分の記録（この repo の外）に worker ごとに 1 行足す。完了報告に試作の行が無い worker は 0 件と数えず、記録の欠けとして数える。

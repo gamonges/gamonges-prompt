@@ -7,6 +7,7 @@
 | skill | 使う場面 |
 |-------|---------|
 | `ask`・`design`・`implement`・`review` | 完了時に自分の節を追記する |
+| `grill` | 終了時のまとめの後に自分の節を 1 回追記する（任意の工程。`create-pr` の要約の標準の工程には数えない。append が失敗しても止まらない） |
 | `review-plan` | 開始時に計画の hash を控え、完了時に実行 ID・開始時の hash・判定を持つ節を追記する |
 | `plan-lgtm` | 反復ごとに実行 ID を作って review-plan に渡し、その節で判定する。ループを抜けたら自分の節を追記する |
 | `fix-lgtm-implement`・`fix-lgtm` | plan-lgtm の節で LGTM を確かめる |
@@ -50,6 +51,8 @@ python3 ~/.claude/scripts/evidence-report.py rotate                     # 退避
 | 4 | 前提が成り立たない（`check --since` が今の節の数より大きい・`--since-hash` の節 1〜k の hash が控えと違う＝報告ファイルが退避・差し替えされた・detached HEAD・レビュー中に計画が変わった・検証役の HEAD や作業ツリー・`git ls-remote` の失敗） | `前提:` | 止めて報告する |
 | 5 | 想定外（捕まえていない例外。python の既定の rc=1 と取り違えないため別にする） | `想定外:` | 止めて報告する |
 | その他 | python3 が起動できない・スクリプトが無い（rc=2 になる。だから呼ぶ前に `test -f` で確かめる）など | — | 止めて報告する |
+
+grill だけは、append の rc が 0 以外（スクリプトが無い・古い CLI の rc=2・別のブランチの rc=3 を含む）でも止めず、問いも足さない。確定事項・未決事項の要約を出した後に「証拠の節を書けなかった（rc=N: 理由）」と 1 行添えて終える（grill の決定は `tmp/grill.md` にあり、明示中断は即終了の契約のため。証拠の節のために終了を妨げない）。
 
 理由は stderr に 1 行で出す。`check` の欠けだけは、1 件ごとの行（`欠け: …`）を stdout に出し、stderr には件数を出す（`--summary` のときは stdout が要約になり、欠けはその中の「欠け」の節に載る）。
 
