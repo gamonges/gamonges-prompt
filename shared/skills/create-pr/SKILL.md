@@ -278,6 +278,7 @@ gh pr view --web
 - 作成された PR の番号と URL
 - PR のタイトル
 - 生成された PR 本文の主要な内容
+- ローカル検査: プロジェクトの設定（`~/.config/gamonges-prompt/pr-local-checks/`）があれば、PostToolUse の hook が裏で型検査と起動スモークを流し、成功以外の結果は後でこのセッションに届く（成功は記録だけ）。待たずに次に進んでよい（詳細は README の「PR 作成後のローカル検査」）
 - 全体像（Phase 4.5.3 の分岐ごと）:
   - 単独の PR: 図を入れたか。省いたなら理由を 1 行
   - シリーズの PR: 登録した段と同期の結果（`../series-sync/SKILL.md` の「同期の手順」の手順 7 の項目: 書いた PR・unchanged・skipped・mismatch・failed・error・plan の DIR）。キャンセルしたなら「後で `/series-sync` を実行すれば全体像が入る」

@@ -156,6 +156,12 @@
           {
             "type": "command",
             "command": "/Users/gamouhiroto/.claude/scripts/hook-prompt-retrospective.sh"
+          },
+          {
+            "type": "command",
+            "command": "/Users/gamouhiroto/.claude/scripts/hook-pr-local-checks.sh",
+            "asyncRewake": true,
+            "timeout": 1800
           }
         ]
       },

@@ -33,7 +33,7 @@
 #   ./shared/scripts/verify-skills.sh                        構造検証のみ
 #   ./shared/scripts/verify-skills.sh --with-behavior-tests   挙動テストも実行する
 #
-# 挙動テスト (tests/test-guardrails.sh・tests/test-setup-codex.sh・tests/test-series-sync.sh・tests/test-codex-run.sh・tests/test-knowledge.sh・tests/test-series-inbox.sh・tests/test-review-to-atlas-notes.sh・tests/test-disk-cleanup.sh・tests/test-pr-explain-overview.sh・tests/test-review-adr-scripts.sh・tests/test-sync-claude-to-worktree.sh・tests/test-release-video.sh) を既定で走らせないのは、fixture 生成に数十秒かかり
+# 挙動テスト (tests/test-guardrails.sh・tests/test-setup-codex.sh・tests/test-series-sync.sh・tests/test-codex-run.sh・tests/test-knowledge.sh・tests/test-series-inbox.sh・tests/test-review-to-atlas-notes.sh・tests/test-disk-cleanup.sh・tests/test-pr-local-checks.sh・tests/test-pr-explain-overview.sh・tests/test-review-adr-scripts.sh・tests/test-sync-claude-to-worktree.sh・tests/test-release-video.sh) を既定で走らせないのは、fixture 生成に数十秒かかり
 # 構造検証の即応性を損なうため。ただし fail-open は挙動テストしか捉えられないので、
 # shared/scripts/ を編集したときはフラグ付きで実行する。
 set -euo pipefail
@@ -543,7 +543,7 @@ fi
 # という記述が入るため、除かないと原理を説明した行そのものが warn になる。
 echo -e "${BLUE}== check 7(2): ガードレール hook の grep -q パイプ ==${NC}"
 grep_q_guarded=0
-for hook_name in hook-block-local-contract-link.sh hook-block-tmp-commit.sh hook-confirm-destructive-git.sh hook-detect-correction.sh hook-detect-clarification.sh hook-block-full-test.sh; do
+for hook_name in hook-block-local-contract-link.sh hook-block-tmp-commit.sh hook-confirm-destructive-git.sh hook-detect-correction.sh hook-detect-clarification.sh hook-block-full-test.sh hook-pr-local-checks.sh; do
     hook_path="${REPO_SHARED}/scripts/${hook_name}"
     [ -f "$hook_path" ] || continue
     hits=$(grep -v '^[[:space:]]*#' "$hook_path" | grep -cE '\|[[:space:]]*grep -[a-zA-Z]*q' || true)
@@ -1001,6 +1001,14 @@ if [ "$WITH_BEHAVIOR_TESTS" -eq 1 ]; then
         pass "毎晩のディスク掃除の挙動テストがすべて通りました"
     else
         fail "毎晩のディスク掃除の挙動テストに失敗があります (上記の [FAIL] を参照)"
+    fi
+    # PR 作成後のローカル検査の hook。偽の gh・偽のロック・偽の検査を使い、実物の型検査・DB・GitHub には触れない
+    echo ""
+    echo -e "${BLUE}== 挙動テスト: tests/test-pr-local-checks.sh（PR 作成後のローカル検査）==${NC}"
+    if bash "${REPO_SHARED}/scripts/tests/test-pr-local-checks.sh"; then
+        pass "PR 作成後のローカル検査の挙動テストがすべて通りました"
+    else
+        fail "PR 作成後のローカル検査の挙動テストに失敗があります (上記の [FAIL] を参照)"
     fi
     # pr-explain の図解の流し込み。出力は mktemp の下に作り、ネットワークには触れない
     echo ""

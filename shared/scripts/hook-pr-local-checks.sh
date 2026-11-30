@@ -1,0 +1,633 @@
+#!/usr/bin/env bash
+# PostToolUse hook（asyncRewake）: PR を作った後に、その worktree で型検査と起動スモークを 1 組流す
+# 公式: https://code.claude.com/docs/en/hooks
+# 登録: settings.json の PostToolUse・matcher "Bash" に asyncRewake: true・timeout: 1800 で置く
+#
+# 目的: draft の PR では CI が skip されるため、段に固有の型エラー・DI のエラーが Ready の後に初めて
+#   見つかる。PR を作った直後にローカルで流し、結果を PR を作ったセッションに返す。
+#   ローカルで typecheck を流さない決まりの例外は、この hook と --run だけ（同時に 1 組・プロジェクトのロックの中）。
+#
+# 発火: コマンドの最初のセグメントが gh pr create / gh stack submit（先頭の VAR=value は許す）で、
+#   stdout に https://github.com/<owner>/<repo>/pull/<n> があり、その owner/repo が cwd の origin と一致し、
+#   設定ファイルがあるときだけ。PR の番号と head は checkout 中のブランチの gh pr view から引き直す
+#   （stack の stdout の URL の順序は仕様に無いので使わない）。
+#
+# 結果の返し方（asyncRewake）: 成功は exit 0（記録だけ。セッションを起こさない）。成功以外は stderr に結果を書いて
+#   exit 2（idle のセッションも起こす）。Orca の supervised worker（ORCA_TERMINAL_HANDLE が structworker_ で始まる）
+#   には coordinator に知らせる行を足す。-p（print）のセッションでは hook が終わるまでツールの結果が返らない（実測）。
+#   Codex（入力に turn_id がある）は async を同期で走らせるので何もしない。
+#
+# 設定: ${PR_LOCAL_CHECKS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-prompt/pr-local-checks}/<owner>__<repo>.conf
+#   KEY=VALUE。source しない（既知のキーだけを文字列として読む）。キー:
+#     WORKDIR             worktree のルートからの相対パス（既定 .）。.. と絶対パスは拒否
+#     LOCK                ロックの前置き（必須。語は空白で分ける）。<LOCK…> /bin/bash <この hook> --inner <run_dir> で起動する。
+#                         「渡したコマンドを子として走らせ、終わるまで枠を持ち、TERM を子へ転送する」ロックを前提にする
+#     TYPECHECK / SMOKE   検査のコマンド（bash -c、WORKDIR で実行。少なくとも片方）。ロックの中で走るので、
+#                         内側で同じロックをもう一度取らない形で書く（枠 1 では自分で詰まる）
+#     TYPECHECK_PRECHECK / SMOKE_PRECHECK  前提の確認（ロックを取った後、各検査の直前。非 0 で skipped-prereq）
+#     TIMEOUT             ロックを取りに行く直前から内側が終わるまでの上限秒数（既定 1200、上限 1500）
+#     FRESHNESS           <元> -> <生成物>（複数行可。worktree のルートからの相対パス）。生成物の一番古いファイルが元の一番新しい
+#                         ファイルより古い、または生成物が無ければ、検査を流さず skipped-prereq にして理由を残す（worktree は書き換えない）。
+#                         ブランチを行き来して時刻だけ新しくなった元も「古い」とみなす（流して誤検出するより飛ばす側に倒す）
+#
+# 記録（外の automation が読む。キーを変えるときは README も直す）:
+#   ${PR_LOCAL_CHECKS_LOG_DIR:-$HOME/.claude/logs}/pr-local-checks.jsonl に 1 回 2 行（event: start / end）。end が無い start は途中で殺された回。
+#   end の行: {"schema":1,"event":"end","run_id":…,"trigger":"create|stack|manual","repo":"o/r","branch":…,"head":…,"pr":12,
+#     "session_kind":"orca-worker|other","started_at":ISO8601,"lock_acquired_at":ISO8601|null,"ended_at":ISO8601,
+#     "lock_wait_s":12,"total_s":191,"timeout_s":1200,"dirty":false,"lock_rc":0,
+#     "typecheck":{"status":"passed|failed|skipped-prereq|not-configured|not-run","duration_s":48,"errors":3,"errors_in_diff":2},
+#     "smoke":{"status":…,"duration_s":131},"outcome":"passed|failed|timeout|skipped-prereq|skipped-moved|lock-error|no-pr|gh-error|config-error",
+#     "phase":"lock-wait|typecheck-precheck|typecheck|smoke-precheck|smoke|unknown|null",
+#     "skip_reason":"生成物・依存が古い: …|<kind>-precheck が失敗しました（…）|null"}
+#   null になるもの: phase は outcome が timeout 以外のとき・pr は PR を引けなかったとき・lock_acquired_at はロックを取れなかったとき・
+#     duration_s は検査が走らなかったとき・errors_in_diff は型エラーが 0 件のときか差分を取れなかったとき。unknown は timeout で段を特定できなかったとき
+#   各回の出力は <LOG_DIR>/pr-local-checks/<run_id>/ に置き、完了した回を新しい方から 30 回分だけ残す
+#
+# 止める: ${PR_LOCAL_CHECKS_STATE_DIR:-$HOME/.local/state/pr-local-checks}/disabled を置く
+# 手動の再実行: hook-pr-local-checks.sh --run [<dir>]（結果は stdout。passed は exit 0、それ以外は exit 1）
+
+set -uo pipefail
+
+SELF="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+CONFIG_DIR="${PR_LOCAL_CHECKS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-prompt/pr-local-checks}"
+LOG_DIR="${PR_LOCAL_CHECKS_LOG_DIR:-$HOME/.claude/logs}"
+STATE_DIR="${PR_LOCAL_CHECKS_STATE_DIR:-$HOME/.local/state/pr-local-checks}"
+JSONL="$LOG_DIR/pr-local-checks.jsonl"
+RUNS_DIR="$LOG_DIR/pr-local-checks"
+KEEP_RUNS=30
+# 以下はテストで短くするための値（README には書かない）
+PRECHECK_TIMEOUT="${PR_LOCAL_CHECKS_PRECHECK_TIMEOUT:-60}"
+KILL_GRACE="${PR_LOCAL_CHECKS_KILL_GRACE:-10}"
+LOCK_GRACE="${PR_LOCAL_CHECKS_LOCK_GRACE:-5}"
+GH_TIMEOUT="${PR_LOCAL_CHECKS_GH_TIMEOUT:-30}"
+
+is_uint() { case "$1" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+
+# with_deadline <秒> <cmd…>: 秒数を超えたらグループごと止めて 124 を返す（短い外部コマンド用。macOS に timeout は無い）
+with_deadline() {
+    local secs="$1" pid waited=0 rc
+    shift
+    set -m
+    "$@" </dev/null &
+    pid=$!
+    set +m
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$secs" ]; then
+            kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+            sleep 1
+            kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid"
+    rc=$?
+    return "$rc"
+}
+
+group_alive() { [ -n "$1" ] && kill -0 -- "-$1" 2>/dev/null; }
+
+# with_deadline_same_group <秒> <cmd…>: 内側で使う版。別のグループにしない（ロックが子孫の終了まで枠を持てるように、
+# 内側のグループの外へ出さない）。締切では子を先に止めてから本体を止める
+with_deadline_same_group() {
+    local secs="$1" pid waited=0 rc
+    shift
+    "$@" </dev/null &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$secs" ]; then
+            pkill -TERM -P "$pid" 2>/dev/null
+            kill -TERM "$pid" 2>/dev/null
+            sleep 1
+            pkill -KILL -P "$pid" 2>/dev/null
+            kill -KILL "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid"
+    rc=$?
+    return "$rc"
+}
+
+# パスの下のファイルの更新時刻（epoch 秒）を 1 行ずつ出す。ファイルならそれ自身
+mtimes() {  # $1=パス
+    find "$1" -type f -print0 2>/dev/null | xargs -0 stat -f %m 2>/dev/null ||
+        find "$1" -type f -print0 2>/dev/null | xargs -0 stat -c %Y 2>/dev/null
+}
+
+# 鮮度の判定。古い組があれば理由を 1 行出す（無ければ何も出さない）
+stale_reason() {  # $1=worktree のルート $2=「元<TAB>生成物」の行のファイル
+    local top="$1" src art s_new a_old
+    while IFS='	' read -r src art; do
+        [ -z "$src" ] && continue
+        if [ ! -e "$top/$art" ] || [ -z "$(mtimes "$top/$art" | head -1)" ]; then
+            printf '生成物・依存が古い: %s がありません（元: %s）。生成し直す・install してから流し直す' "$art" "$src"
+            return
+        fi
+        s_new="$(mtimes "$top/$src" | sort -n | tail -1)"
+        a_old="$(mtimes "$top/$art" | sort -n | head -1)"
+        if [ -n "$s_new" ] && [ "$a_old" -lt "$s_new" ]; then
+            printf '生成物・依存が古い: %s が %s より古い（生成物の一番古いファイル %s・元の一番新しいファイル %s）。生成し直す・install してから流し直す' \
+                "$art" "$src" "$(iso "$a_old")" "$(iso "$s_new")"
+            return
+        fi
+    done <"$2"
+}
+
+# ============================================================
+# 内側: ロックを取った後に、ロックのスクリプトの子として走る
+# ============================================================
+inner_main() {
+    local rd="$1" kind cmd pre rc t0 t1 head pr_head
+    cd "$(cat "$rd/workdir")" || exit 70
+    date +%s >"$rd/lock_acquired"
+    ps -o pgid= -p $$ | tr -d ' ' >"$rd/inner.pgid"
+    # 検査は内側と同じプロセスグループで走らせる。ロックは内側のグループが消えるまで枠を持つので、
+    # 検査の子孫もその範囲に入る（別のグループにすると、子孫が生きているうちに枠が外れて次の回と重なる）。
+    # 時間切れのとき、外側はこのグループごと TERM → KILL する
+    trap 'exit 143' TERM HUP INT
+
+    # ロック待ちの間に HEAD が動いていたら流さない（別のコミットの結果を PR の結果として返さないため）
+    head="$(git rev-parse HEAD 2>/dev/null)"
+    pr_head="$(cat "$rd/pr_head")"
+    echo "$head" >"$rd/head"
+    if [ "$head" != "$pr_head" ]; then
+        echo moved >"$rd/inner_outcome"
+        exit 0
+    fi
+    if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then echo true >"$rd/dirty"; fi
+
+    local stale
+    stale="$(stale_reason "$(cat "$rd/top")" "$rd/cfg.freshness")"
+    if [ -n "$stale" ]; then
+        printf '%s' "$stale" >"$rd/skip_reason"
+        echo skipped-prereq >"$rd/typecheck.status"
+        echo skipped-prereq >"$rd/smoke.status"
+        echo ran >"$rd/inner_outcome"
+        exit 0
+    fi
+
+    for kind in typecheck smoke; do
+        cmd="$(cat "$rd/cfg.$kind")"
+        pre="$(cat "$rd/cfg.$kind.precheck")"
+        if [ -z "$cmd" ]; then
+            echo not-configured >"$rd/$kind.status"
+            continue
+        fi
+        if [ -n "$pre" ]; then
+            echo "$kind-precheck" >"$rd/phase"
+            with_deadline_same_group "$PRECHECK_TIMEOUT" bash -c "$pre" >"$rd/$kind-precheck.log" 2>&1
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                echo skipped-prereq >"$rd/$kind.status"
+                printf '%s%s-precheck が失敗しました（rc=%s。出力は %s）' "$( [ -s "$rd/skip_reason" ] && printf '%s / ' "$(cat "$rd/skip_reason")")" \
+                    "$kind" "$rc" "$rd/$kind-precheck.log" >"$rd/skip_reason.new" && mv "$rd/skip_reason.new" "$rd/skip_reason"
+                continue
+            fi
+        fi
+        echo "$kind" >"$rd/phase"
+        t0=$(date +%s)
+        bash -c "$cmd" </dev/null >"$rd/$kind.log" 2>&1 &
+        wait $!
+        rc=$?
+        t1=$(date +%s)
+        echo $((t1 - t0)) >"$rd/$kind.duration"
+        if [ "$rc" -eq 0 ]; then echo passed >"$rd/$kind.status"; else echo failed >"$rd/$kind.status"; fi
+    done
+    rm -f "$rd/phase"
+    echo ran >"$rd/inner_outcome"
+    exit 0
+}
+
+if [ "${1:-}" = "--inner" ]; then
+    inner_main "$2"
+fi
+
+# ============================================================
+# 外側
+# ============================================================
+
+# origin の URL から小文字の owner/repo を取る（ssh・https、.git の有無）
+origin_slug() {  # $1=ディレクトリ
+    local url
+    url="$(git -C "$1" remote get-url origin 2>/dev/null)" || return 1
+    url="${url%.git}"
+    url="${url%/}"
+    case "$url" in
+        git@github.com:*) url="${url#git@github.com:}" ;;
+        ssh://git@github.com/*) url="${url#ssh://git@github.com/}" ;;
+        https://github.com/*) url="${url#https://github.com/}" ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "$url" | tr '[:upper:]' '[:lower:]'
+}
+
+bad_relpath() {  # $1=パス。絶対パスか .. を含めば 0
+    case "/$1/" in //* | */../*) return 0 ;; *) return 1 ;; esac
+}
+
+# FRESHNESS の 1 行を「元<TAB>生成物」で C_FRESHNESS に足す。書式の誤りは CONF_ERR に入れる
+add_freshness() {  # $1=値
+    local src art
+    case "$1" in *"->"*) ;; *) CONF_ERR="FRESHNESS は <元> -> <生成物> の形で書きます（${1}）"; return ;; esac
+    src="$(printf '%s' "${1%%->*}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    art="$(printf '%s' "${1#*->}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [ -z "$src" ] || [ -z "$art" ] || bad_relpath "$src" || bad_relpath "$art"; then
+        CONF_ERR="FRESHNESS のパスは worktree のルートからの相対パスで、.. と絶対パスは使えません（${1}）"
+        return
+    fi
+    C_FRESHNESS="${C_FRESHNESS}${src}	${art}
+"
+}
+
+# 設定を読む。値は文字列のまま（source しない）。エラーは CONF_ERR に入れて 1 を返す
+read_conf() {  # $1=ファイル
+    local line key value
+    C_WORKDIR="."; C_LOCK=""; C_TYPECHECK=""; C_SMOKE=""; C_TYPECHECK_PRECHECK=""; C_SMOKE_PRECHECK=""; C_TIMEOUT=1200
+    C_FRESHNESS=""
+    CONF_ERR=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in '' | '#'* | [[:space:]]'#'*) continue ;; *=*) ;; *) continue ;; esac
+        key="${line%%=*}"
+        key="$(printf '%s' "$key" | tr -d '[:space:]')"
+        value="${line#*=}"
+        # 行の後ろの「 #」以降はコメント。前後の空白を落とす
+        value="${value%% \#*}"
+        value="$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        case "$key" in
+            WORKDIR) C_WORKDIR="$value" ;;
+            LOCK) C_LOCK="$value" ;;
+            TYPECHECK) C_TYPECHECK="$value" ;;
+            SMOKE) C_SMOKE="$value" ;;
+            TYPECHECK_PRECHECK) C_TYPECHECK_PRECHECK="$value" ;;
+            SMOKE_PRECHECK) C_SMOKE_PRECHECK="$value" ;;
+            TIMEOUT) C_TIMEOUT="$value" ;;
+            FRESHNESS) add_freshness "$value" ;;
+        esac
+    done <"$1"
+    [ -z "$C_WORKDIR" ] && C_WORKDIR="."
+    if [ -z "$CONF_ERR" ]; then
+        case "/$C_WORKDIR/" in
+            //*) CONF_ERR="WORKDIR に絶対パスは使えません（${C_WORKDIR}）" ;;
+            */../*) CONF_ERR="WORKDIR に .. は使えません（${C_WORKDIR}）" ;;
+        esac
+    fi
+    [ -z "$CONF_ERR" ] && [ -z "$C_LOCK" ] && CONF_ERR="LOCK がありません"
+    [ -z "$CONF_ERR" ] && [ -z "$C_TYPECHECK" ] && [ -z "$C_SMOKE" ] && CONF_ERR="TYPECHECK と SMOKE のどちらもありません"
+    if [ -z "$CONF_ERR" ]; then
+        is_uint "$C_TIMEOUT" || C_TIMEOUT=1200
+        [ "$C_TIMEOUT" -gt 1500 ] && C_TIMEOUT=1500
+    fi
+    [ -z "$CONF_ERR" ]
+}
+
+append_jsonl() {  # $1=1 行の JSON。複数プロジェクトの hook が同時に書くので短いロックで直列化する
+    mkdir -p "$LOG_DIR" 2>/dev/null || return 1
+    lockf -k -t 10 "$JSONL.lock" /bin/sh -c 'printf "%s\n" "$1" >>"$2"' _ "$1" "$JSONL" 2>/dev/null
+}
+
+file_or() { if [ -s "$1" ]; then cat "$1"; else printf '%s' "$2"; fi; }
+
+# 型検査の出力から「path: error TSxxxx: message」を抜き出す（(line,col) を除き、repo のルートからのパスにする）
+extract_ts_errors() {  # $1=ログ $2=WORKDIR
+    local prefix=""
+    [ "$2" != "." ] && prefix="${2%/}/"
+    LC_ALL=C sed -e 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null |
+        LC_ALL=C sed -nE \
+            -e 's/^([^[:space:]][^(]*)\([0-9]+,[0-9]+\): error (TS[0-9]+): (.*)$/\1: error \2: \3/p' \
+            -e 's/^([^[:space:]][^:]*):[0-9]+:[0-9]+ - error (TS[0-9]+): (.*)$/\1: error \2: \3/p' |
+        while IFS= read -r l; do printf '%s%s\n' "$prefix" "$l"; done
+}
+
+# 掃除: 完了した回は新しい方から KEEP_RUNS 個だけ残す。未完了の回は、内側のグループが死んでいて 1 日以上前のものだけ消す
+cleanup_runs() {
+    local d g n=0
+    [ -d "$RUNS_DIR" ] || return 0
+    while IFS= read -r d; do
+        [ -e "$d/done" ] || continue
+        n=$((n + 1))
+        [ "$n" -gt "$KEEP_RUNS" ] && rm -rf "${RUNS_DIR:?}/$(basename "$d")"
+    done < <(find "$RUNS_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r)
+    find "$RUNS_DIR" -mindepth 1 -maxdepth 1 -type d -mtime +0 2>/dev/null | while IFS= read -r d; do
+        [ -e "$d/done" ] && continue
+        g="$(file_or "$d/inner.pgid" "")"
+        group_alive "$g" && continue
+        rm -rf "${RUNS_DIR:?}/$(basename "$d")"
+    done
+}
+
+# 時間切れの停止: 内側（と検査）のグループを先に止め、それが消えてからロックを止める。
+# 逆にすると、ロックが KILL で死んで枠が外れ、検査が枠の外で動き続けて次の回と重なる
+stop_locked() {  # $1=ロックの pid（= グループ） $2=run_dir
+    local lp="$1" rd="$2" ig i
+    ig="$(file_or "$rd/inner.pgid" "")"
+    if [ -n "$ig" ] && [ "$ig" != "$(ps -o pgid= -p $$ | tr -d ' ')" ]; then
+        kill -TERM -- "-$ig" 2>/dev/null
+        i=0
+        while group_alive "$ig" && [ "$i" -lt "$KILL_GRACE" ]; do sleep 1; i=$((i + 1)); done
+        group_alive "$ig" && kill -KILL -- "-$ig" 2>/dev/null
+        # KILL の後も残るのは回収待ちのときだけ。待ちきれなくても hook は終わらせる（上限 10 秒）
+        i=0
+        while group_alive "$ig" && [ "$i" -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+        i=0
+        while kill -0 "$lp" 2>/dev/null && [ "$i" -lt "$LOCK_GRACE" ]; do sleep 1; i=$((i + 1)); done
+    fi
+    if kill -0 "$lp" 2>/dev/null; then
+        kill -TERM -- "-$lp" 2>/dev/null || kill -TERM "$lp" 2>/dev/null
+        i=0
+        while kill -0 "$lp" 2>/dev/null && [ "$i" -lt "$LOCK_GRACE" ]; do sleep 1; i=$((i + 1)); done
+        kill -KILL -- "-$lp" 2>/dev/null || kill -KILL "$lp" 2>/dev/null
+    fi
+}
+
+# run_checks: 1 回分を流して記録し、結果の文を MSG に、outcome を OUTCOME に入れる
+run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
+    local trigger="$1" top="$2" slug="$3" conf run_id rd started lock_pid rc timed_out=0 now waited
+    local pr="" pr_head="" branch head workdir_abs lock_acq lock_rc=0 view session_kind
+    local tc_status sm_status tc_dur sm_dur errs="" err_count=0 in_diff="null" diff_note="" dirty=false
+    conf="$CONFIG_DIR/${slug%%/*}__${slug#*/}.conf"
+    session_kind=other
+    case "${ORCA_TERMINAL_HANDLE:-}" in structworker_*) session_kind=orca-worker ;; esac
+    branch="$(git -C "$top" branch --show-current 2>/dev/null)"
+    run_id="$(date +%Y%m%d-%H%M%S)-$$"
+    rd="$RUNS_DIR/$run_id"
+    mkdir -p "$rd"
+    started=$(date +%s)
+    append_jsonl "$(jq -cn --arg r "$run_id" --arg t "$trigger" --arg s "$slug" --arg b "$branch" --arg a "$(iso "$started")" --arg k "$session_kind" \
+        '{schema:1,event:"start",run_id:$r,trigger:$t,repo:$s,branch:$b,started_at:$a,session_kind:$k}')" || JSONL_FAILED=1
+
+    OUTCOME=""
+    PHASE="null"
+    if ! read_conf "$conf"; then
+        OUTCOME=config-error
+        DETAIL="設定 ${conf} が不正です: ${CONF_ERR}"
+    elif [ ! -d "$top/$C_WORKDIR" ]; then
+        OUTCOME=config-error
+        DETAIL="WORKDIR（${C_WORKDIR}）が ${top} にありません"
+    else
+        local fsrc _fart
+        while IFS='	' read -r fsrc _fart; do
+            [ -z "$fsrc" ] && continue
+            if [ ! -e "$top/$fsrc" ]; then
+                OUTCOME=config-error
+                DETAIL="FRESHNESS の元（${fsrc}）が ${top} にありません"
+                break
+            fi
+        done <<<"$C_FRESHNESS"
+    fi
+
+    if [ -z "$OUTCOME" ]; then
+        view="$(cd "$top" && with_deadline "$GH_TIMEOUT" gh pr view --json number,headRefOid,headRefName,url 2>"$rd/gh.err")"
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if grep -qi "no pull requests found" "$rd/gh.err" 2>/dev/null; then
+                OUTCOME=no-pr
+                DETAIL="checkout 中のブランチ（${branch}）に PR がありません"
+            else
+                OUTCOME=gh-error
+                DETAIL="gh pr view が失敗しました（rc=${rc}）: $(head -c 300 "$rd/gh.err")"
+            fi
+        else
+            pr="$(printf '%s' "$view" | jq -r '.number // empty')"
+            pr_head="$(printf '%s' "$view" | jq -r '.headRefOid // empty')"
+            if [ -z "$pr" ] || [ -z "$pr_head" ]; then
+                OUTCOME=gh-error
+                DETAIL="gh pr view の出力を読めませんでした"
+            fi
+        fi
+    fi
+
+    if [ -z "$OUTCOME" ]; then
+        workdir_abs="$(cd "$top/$C_WORKDIR" && pwd -P)"
+        printf '%s' "$workdir_abs" >"$rd/workdir"
+        printf '%s' "$pr_head" >"$rd/pr_head"
+        printf '%s' "$C_TYPECHECK" >"$rd/cfg.typecheck"
+        printf '%s' "$C_SMOKE" >"$rd/cfg.smoke"
+        printf '%s' "$C_TYPECHECK_PRECHECK" >"$rd/cfg.typecheck.precheck"
+        printf '%s' "$C_SMOKE_PRECHECK" >"$rd/cfg.smoke.precheck"
+        printf '%s' "$C_FRESHNESS" >"$rd/cfg.freshness"
+        printf '%s' "$top" >"$rd/top"
+        local -a lockw
+        read -r -a lockw <<<"$C_LOCK"
+        (
+            cd "$workdir_abs" || exit 70
+            set -m
+            "${lockw[@]}" /bin/bash "$SELF" --inner "$rd" </dev/null >"$rd/lock.log" 2>&1 &
+            echo $! >"$rd/lock.pid"
+            wait $!
+        ) &
+        local sub=$! lock_start
+        lock_start=$(date +%s)
+        while [ ! -s "$rd/lock.pid" ] && kill -0 "$sub" 2>/dev/null; do sleep 0.1; done
+        lock_pid="$(file_or "$rd/lock.pid" "")"
+        while kill -0 "$sub" 2>/dev/null; do
+            now=$(date +%s)
+            if [ $((now - lock_start)) -ge "$C_TIMEOUT" ]; then
+                timed_out=1
+                PHASE="$(file_or "$rd/phase" "")"
+                [ -s "$rd/lock_acquired" ] || PHASE=lock-wait
+                [ -z "$PHASE" ] && PHASE=unknown
+                [ -n "$lock_pid" ] && stop_locked "$lock_pid" "$rd"
+                break
+            fi
+            sleep 1
+        done
+        wait "$sub"
+        lock_rc=$?
+        if [ "$timed_out" -eq 1 ]; then
+            OUTCOME=timeout
+            DETAIL="上限 ${C_TIMEOUT} 秒を超えたので止めました（${PHASE}）"
+        elif [ ! -s "$rd/lock_acquired" ]; then
+            OUTCOME=lock-error
+            DETAIL="ロックのコマンドが内側を起動せずに終わりました（rc=${lock_rc}）: $(tail -c 300 "$rd/lock.log")"
+        elif [ "$(file_or "$rd/inner_outcome" "")" = moved ]; then
+            OUTCOME=skipped-moved
+            DETAIL="ロックを取った時点の HEAD（$(file_or "$rd/head" "" | cut -c1-8)）が PR の head（$(printf '%s' "$pr_head" | cut -c1-8)）と違うので流しませんでした"
+        fi
+    fi
+
+    tc_status="$(file_or "$rd/typecheck.status" not-run)"
+    sm_status="$(file_or "$rd/smoke.status" not-run)"
+    tc_dur="$(file_or "$rd/typecheck.duration" null)"
+    sm_dur="$(file_or "$rd/smoke.duration" null)"
+    [ -s "$rd/dirty" ] && dirty=true
+    if [ -z "$OUTCOME" ]; then
+        case "$tc_status $sm_status" in
+            *failed*) OUTCOME=failed ;;
+            *skipped-prereq*) OUTCOME=skipped-prereq ;;
+            *) OUTCOME=passed ;;
+        esac
+        DETAIL=""
+    fi
+
+    if [ "$tc_status" = failed ] || [ "$tc_status" = passed ]; then
+        errs="$(extract_ts_errors "$rd/typecheck.log" "$C_WORKDIR")"
+        [ -n "$errs" ] && err_count=$(printf '%s\n' "$errs" | wc -l | tr -d ' ')
+        if [ "$err_count" -gt 0 ]; then
+            if (cd "$top" && with_deadline "$GH_TIMEOUT" gh pr diff "$pr" --name-only) >"$rd/diff-files" 2>/dev/null; then
+                in_diff=$(printf '%s\n' "$errs" | awk -F': error ' 'NR == FNR { if ($0 != "") f[$0] = 1; next } ($1 in f) { c++ } END { print c + 0 }' "$rd/diff-files" -)
+            else
+                diff_note="（PR の差分を取れなかったので、差分のファイルかどうかの印はありません）"
+            fi
+        fi
+    fi
+
+    local ended lock_acq_iso="null" lock_wait=0
+    ended=$(date +%s)
+    lock_acq="$(file_or "$rd/lock_acquired" "")"
+    if [ -n "$lock_acq" ]; then
+        lock_acq_iso="\"$(iso "$lock_acq")\""
+        lock_wait=$((lock_acq - started))
+    fi
+    head="$(git -C "$top" rev-parse HEAD 2>/dev/null)"
+    local phase_json="null" timeout_json="null" skip_reason=""
+    skip_reason="$(file_or "$rd/skip_reason" "")"
+    # 設定が不正な回は TIMEOUT が数値に直される前に抜けるので、数値のときだけ入れる（--argjson が失敗すると行ごと消える）
+    is_uint "${C_TIMEOUT:-}" && timeout_json="$C_TIMEOUT"
+    [ "$OUTCOME" = timeout ] && phase_json="\"$PHASE\""
+    append_jsonl "$(jq -cn --arg r "$run_id" --arg t "$trigger" --arg s "$slug" --arg b "$branch" --arg h "$head" \
+        --argjson pr "${pr:-null}" --arg k "$session_kind" --arg a "$(iso "$started")" --argjson la "$lock_acq_iso" \
+        --arg e "$(iso "$ended")" --argjson lw "$lock_wait" --argjson tt $((ended - started)) --argjson d "$dirty" \
+        --argjson lr "$lock_rc" --argjson to "$timeout_json" --arg sr "$skip_reason" --arg ts "$tc_status" --argjson td "$tc_dur" --argjson ec "$err_count" --argjson ed "$in_diff" \
+        --arg ss "$sm_status" --argjson sd "$sm_dur" --arg o "$OUTCOME" --argjson ph "$phase_json" \
+        '{schema:1,event:"end",run_id:$r,trigger:$t,repo:$s,branch:$b,head:$h,pr:$pr,session_kind:$k,started_at:$a,
+          lock_acquired_at:$la,ended_at:$e,lock_wait_s:$lw,total_s:$tt,timeout_s:$to,dirty:$d,lock_rc:$lr,
+          typecheck:{status:$ts,duration_s:$td,errors:$ec,errors_in_diff:$ed},smoke:{status:$ss,duration_s:$sd},
+          outcome:$o,phase:$ph,skip_reason:(if $sr == "" then null else $sr end)}')" || JSONL_FAILED=1
+    : >"$rd/done"
+    cleanup_runs
+
+    # --- 結果の文（モデルが読む）---
+    local short_head pr_label
+    short_head="$(printf '%s' "$head" | cut -c1-8)"
+    if [ -n "$pr" ]; then pr_label="PR #${pr}"; else pr_label="PR（不明）"; fi
+    MSG="[pr-local-checks] ${pr_label}（${branch} @ ${short_head}）の型検査・起動スモークの結果: ${OUTCOME}"
+    [ -n "$DETAIL" ] && MSG="${MSG}
+- ${DETAIL}"
+    [ -n "$skip_reason" ] && MSG="${MSG}
+- 飛ばした理由: ${skip_reason}"
+    if [ "$tc_status" != not-run ]; then
+        local tline="- 型検査: ${tc_status}"
+        [ "$tc_dur" != null ] && tline="${tline}（${tc_dur} 秒"
+        if [ "$err_count" -gt 0 ]; then
+            tline="${tline}・エラー ${err_count} 件"
+            [ "$in_diff" != null ] && tline="${tline}。PR の差分のファイル ${in_diff} 件・差分の外 $((err_count - in_diff)) 件"
+        fi
+        [ "$tc_dur" != null ] && tline="${tline}）"
+        MSG="${MSG}
+${tline}${diff_note}"
+        if [ "$err_count" -gt 0 ]; then
+            MSG="${MSG}
+$(printf '%s\n' "$errs" | head -20 | sed 's/^/  /')"
+            [ "$err_count" -gt 20 ] && MSG="${MSG}
+  …（全件は ${rd}/typecheck.log）"
+        elif [ "$tc_status" = failed ]; then
+            MSG="${MSG}
+$(tail -n 30 "$rd/typecheck.log" | sed 's/^/  /')"
+        fi
+    fi
+    if [ "$sm_status" != not-run ]; then
+        local sline="- 起動スモーク: ${sm_status}"
+        [ "$sm_dur" != null ] && sline="${sline}（${sm_dur} 秒）"
+        MSG="${MSG}
+${sline}"
+        [ "$sm_status" = failed ] && MSG="${MSG}
+$(tail -n 30 "$rd/smoke.log" | sed 's/^/  /')（全件は ${rd}/smoke.log）"
+    fi
+    [ -n "$lock_acq" ] && MSG="${MSG}
+- ロック待ち: ${lock_wait} 秒 / 合計: $((ended - started)) 秒"
+    [ "$dirty" = true ] && MSG="${MSG}
+- 作業ツリー: 未コミットの変更あり（PR の中身と違いうる）"
+    [ -n "${JSONL_FAILED:-}" ] && MSG="${MSG}
+- 記録（${JSONL}）を書けませんでした"
+    if [ "$OUTCOME" != passed ]; then
+        local next
+        case "$OUTCOME" in
+            failed) next="失敗が PR の変更によるものなら、この PR のブランチで直して push する。差分の外のエラーはベースから来ている可能性がある（ベースでは流していない）。" ;;
+            skipped-moved) next="push してから流し直す。" ;;
+            skipped-prereq) next="前提（生成コード・依存の install・DB など）を揃えてから流し直す（hook は worktree を書き換えない）。前提の確認の出力は ${rd}/ にある。" ;;
+            timeout) next="ロック待ちか検査が長すぎた。他の重い処理が動いていないか確かめてから流し直す。" ;;
+            *) next="設定・gh・ロックを確かめる。" ;;
+        esac
+        MSG="${MSG}
+次にすること: ${next}確かめ直すなら ${SELF} --run を Bash の run_in_background で 1 回だけ流す（同じロックで順番待ちする。push する前に流すと skipped-moved になる）。typecheck を直接、並べて流さない。"
+        [ "$session_kind" = orca-worker ] && MSG="${MSG}
+このセッションは Orca の worker なので、この結果を coordinator に orca orchestration send で知らせる（PR 番号・outcome・直すかどうか）。"
+    fi
+}
+
+# ============================================================
+# 手動の再実行
+# ============================================================
+if [ "${1:-}" = "--run" ]; then
+    dir="${2:-$PWD}"
+    top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || { echo "[pr-local-checks] ${dir} は git の worktree ではありません"; exit 1; }
+    slug="$(origin_slug "$top")" || { echo "[pr-local-checks] origin を読めません（${top}）"; exit 1; }
+    conf="$CONFIG_DIR/${slug%%/*}__${slug#*/}.conf"
+    [ -f "$conf" ] || { echo "[pr-local-checks] 設定がありません（${conf}）"; exit 1; }
+    run_checks manual "$top" "$slug"
+    printf '%s\n' "$MSG"
+    [ "$OUTCOME" = passed ]
+    exit $?
+fi
+
+# ============================================================
+# hook
+# ============================================================
+INPUT="$(cat)"
+if ! printf '%s' "$INPUT" | jq -e 'type == "object" and ((.tool_input | type) | . == "object" or . == "null")' >/dev/null 2>&1; then
+    echo "$(basename "$0"): malformed input JSON" >&2
+    exit 2
+fi
+COMMAND="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""')"
+# 全 Bash で走るので、gh を含まないコマンドは外部コマンドを起こさずに抜ける
+case "$COMMAND" in *gh*) ;; *) exit 0 ;; esac
+TURN_ID="$(printf '%s' "$INPUT" | jq -r '.turn_id // ""')"
+[ -n "$TURN_ID" ] && exit 0
+
+# 最初の行・最初のセグメントの、先頭の VAR=value を外した語で判定する
+first="$(printf '%s\n' "$COMMAND" | head -1 | sed -E 's/(\&\&|\|\||;|\|).*$//')"
+set -f
+# shellcheck disable=SC2086
+set -- $first
+set +f
+while [ $# -gt 0 ]; do
+    case "$1" in [A-Za-z_]*=*) shift ;; *) break ;; esac
+done
+TRIGGER=""
+case "${1:-} ${2:-} ${3:-}" in
+    "gh pr create") TRIGGER=create ;;
+    "gh stack submit") TRIGGER=stack ;;
+esac
+[ -z "$TRIGGER" ] && exit 0
+
+STDOUT="$(printf '%s' "$INPUT" | jq -r '.tool_response.stdout // ""')"
+URL_SLUGS="$(printf '%s\n' "$STDOUT" | grep -oE 'https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[0-9]+' |
+    sed -E 's#https://github\.com/([^/]+/[^/]+)/pull/.*#\1#' | tr '[:upper:]' '[:lower:]')"
+[ -z "$URL_SLUGS" ] && exit 0
+
+CWD="$(printf '%s' "$INPUT" | jq -r '.cwd // ""')"
+[ -n "$CWD" ] || exit 0
+TOP="$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null)" || exit 0
+SLUG="$(origin_slug "$TOP")" || exit 0
+case "
+$URL_SLUGS
+" in *"
+$SLUG
+"*) ;; *) exit 0 ;; esac
+[ -e "$STATE_DIR/disabled" ] && exit 0
+[ -f "$CONFIG_DIR/${SLUG%%/*}__${SLUG#*/}.conf" ] || exit 0
+
+run_checks "$TRIGGER" "$TOP" "$SLUG"
+# 成功は起こさない。ただし記録を書けなかった回は、計測が黙って欠けるので成功でも知らせる
+if [ "$OUTCOME" = passed ] && [ -z "${JSONL_FAILED:-}" ]; then
+    exit 0
+fi
+printf '%s\n' "$MSG" >&2
+exit 2
