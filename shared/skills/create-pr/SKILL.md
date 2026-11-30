@@ -247,15 +247,17 @@ PR 本文の構成と Notion Page ID の挿入位置は `./reference/pr-descript
 
 ### Phase 6: Create Pull Request
 
-`./tmp/report.md` があるときは、PR を作る前に `python3 ~/.claude/scripts/evidence-report.py check --remote` を回す。PR の中身はリモートのブランチの head で決まる（下の `--head "$current_branch"`）ので、要約を作ったローカルの HEAD とずれていれば（push していない・別のコミットが載っている）、止めて「push してからやり直す／キャンセル」を確かめる。`check --remote` は節の検査も一緒に回すので、rc=1 のときは stdout の欠けの行を見て、「リモート」を含む行があればこの push のずれ、それ以外は 4.5.5 の手順 4 の rc=1 と同じ扱いにする。rc=3 は 4.5.5 の手順 4 の rc=3 と同じ扱い、rc=2・4・5（`git ls-remote` の失敗・時間切れを含む）は止めて報告する
+`./tmp/report.md` があるときは、PR を作る前に `python3 ~/.claude/scripts/evidence-report.py check --remote` を回す。PR の中身はリモートのブランチの head で決まる（下の `--head <今のブランチ>`）ので、要約を作ったローカルの HEAD とずれていれば（push していない・別のコミットが載っている）、止めて「push してからやり直す／キャンセル」を確かめる。`check --remote` は節の検査も一緒に回すので、rc=1 のときは stdout の欠けの行を見て、「リモート」を含む行があればこの push のずれ、それ以外は 4.5.5 の手順 4 の rc=1 と同じ扱いにする。rc=3 は 4.5.5 の手順 4 の rc=3 と同じ扱い、rc=2・4・5（`git ls-remote` の失敗・時間切れを含む）は止めて報告する
+
+`gh pr create` は単独の Bash 呼び出しで流す。本文は前の呼び出しで `mktemp`（例: `mktemp -t pr-body`）で作ったファイルに、Phase 5 で組んだ内容を heredoc で書き、出たパスをリテラルで次の呼び出しに書き込んで `--body-file` で渡す（シェル変数は呼び出しをまたがないので、タイトル・ブランチも値を書き込む。対象の repo の作業ツリーには書かない。PR を作った後は消してよい）。push とも分ける（PR を作った後の検査の hook がコマンドを拾い、結果の URL も読みやすいため）。
 
 ```bash
 # Create PR with generated title and description
 gh pr create \
-  --title "$pr_title" \
-  --body "$pr_description" \
-  --base "$base_branch" \
-  --head "$current_branch" \
+  --title "<PR のタイトル>" \
+  --body-file <前の呼び出しで書いたファイルのパス> \
+  --base <ベースブランチ> \
+  --head <今のブランチ> \
   --draft
 ```
 
