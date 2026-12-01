@@ -29,6 +29,8 @@ shared/                  # 共通資産（正本）。Claude Code と Codex の�
 │   ├── statusline.py
 │   ├── sync-cursor-skills.sh
 │   └── verify-skills.sh
+├── mcp/
+│   └── redash-gateway/  # Redash の MCP の常駐（Dockerfile と start.sh。手動で立てる。setup.sh の管理外。手順は「Redash の MCP の常駐（手動）」）
 └── global-rules.md      # 全プロジェクト共通の規約（~/.claude/CLAUDE.md と ~/.codex/AGENTS.md にマーカーブロックで配置）
 
 claude/                  # Claude Code 固有
@@ -329,6 +331,39 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
   - 包めるものを絞る。前置き `bash <path>/heavy-lock.sh` を external-curl・tmp-commit は読めない（偽の入力で確かめた）ので、各 hook に読ませるより 1 か所で塞ぐ。block-full-test と block-full-lint は、包んだ全件のテスト・lint が禁止を抜けないように、前置き（と、その直後の代入）をラッパーとして外す
   - PreToolUse / Bash のグループの末尾に足した。Codex の信頼は位置で決まるので、末尾なら既存の hook の信頼キーは変わらない（生成した hooks.json で確かめた）
   - 子は別のプロセスグループに置く。Claude Code の TaskStop は別グループの子にも TERM を送り、前景の Bash は時間切れで殺さずバックグラウンドへ移す（実測）。hook-pr-local-checks.sh の時間切れも内側のグループを先に止める
+
+### Redash の MCP の常駐（手動）
+
+Redash の MCP（redash-mcp-server）を、全セッションで共有する常駐コンテナ 1 台にする。supergateway が stdio のサーバーを Streamable HTTP（stateless）にくるみ、Claude と Codex は `http://127.0.0.1:18765/mcp` につなぐ。セッションごとに `docker run -i --rm` のコンテナが立って溜まることがなくなる。`./setup.sh install` には含めず、ここの手順で立てる。
+
+1. **前提**: 元イメージ `redash-mcp-server` を、元イメージの repo で `docker build -t redash-mcp-server .` しておく（前提: Node.js 20 以上・アプリが `/app/dist/index.js`）
+2. **キーの置き場所を先に決める**: パスワード管理ツールか、repo の外のファイル（権限 600）。repo には書かない。Codex の設定（`codex mcp list` の redash の Env）にしかキーが無いなら、付け替える前に控える（付け替えると、手元に残るのはコンテナの環境変数だけになる）
+3. **立てる**: キーを環境変数で渡して `start.sh` を打つ。値をシェルの履歴に残さない形の例:
+
+   ```bash
+   read -rs REDASH_API_KEY; export REDASH_API_KEY
+   export REDASH_URL=<your-redash-url>
+   shared/mcp/redash-gateway/start.sh
+   # または repo の外のファイルから: set -a; . <path-to-env-file>; set +a; shared/mcp/redash-gateway/start.sh
+   ```
+
+   イメージ `redash-mcp-gateway:local` をビルドし、専用ネットワーク `redash-mcp` でコンテナ `redash-mcp` を `--restart=always`・`127.0.0.1:18765` で立て、`/healthz` の 200 と MCP の `initialize` の応答を確かめる。キーは `-e 名前` で渡すので `ps` には出ないが、`docker inspect redash-mcp` には出る。名前・ポートなどは環境変数で変えられる（`start.sh --help`）
+4. **作り直す**: `start.sh --recreate`（supergateway の版を上げたとき・専用ネットワークへ移すとき・既存が停止中や無応答で止まったとき）。ビルドが通ってから既存を消して入れ替えるので、ビルドの失敗では今の常駐が残る。`--recreate` なしでは、同名のコンテナが走っていて応答する限り何も変えない。同時に 2 本走らせない（後から走った方が勝つ）
+5. **Claude につなぐ**: Orca のプロファイルごとに `.claude.json` が別なので、プロファイルの数だけ行う（`CLAUDE_CONFIG_DIR=<プロファイルの home> claude mcp …`）
+   - `claude mcp get redash` でスコープと URL を確かめる。既に http の `http://127.0.0.1:18765/mcp` なら何もしない
+   - stdio の redash が user スコープにあれば `claude mcp remove redash -s user` の後に `claude mcp add --transport http redash http://127.0.0.1:18765/mcp -s user`
+   - local・project スコープに同名があれば、そちらが user より優先されるので消す
+6. **Codex につなぐ**: `codex mcp add redash --url http://127.0.0.1:18765/mcp`（同名の設定を置き換える。先に `remove` すると、`add` が失敗したときに旧設定を失う）。`codex mcp get redash` で URL を確かめる
+7. **確かめる**: `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18765/healthz` が 200、Claude の `/mcp` で redash が connected
+8. **テスト**: `bash shared/scripts/tests/test-redash-gateway.sh`（偽の docker・curl で `start.sh` の分岐を見る。`start.sh` を編集したら実行する）
+
+**判断の記録**（2026-12-01）:
+
+- **stateless**: POST ごとに子プロセスを立てて捨てるので、セッションが増えても常駐 1 台で済む
+- **supergateway は 4.2.2 に固定**: 3.x の stateless は POST ごとの子（`node /app/dist/index.js`）を後始末せず、稼働 11 分で 81 個残った（実測）。4.2.2 と 4.3.1 は POST 10 回の後に 0 個。公開から日の浅い 4.3.1 は避けた
+- **専用ネットワーク**: ゲートウェイに認証は無い。`-p 127.0.0.1:…` はホストの外を絞るだけで、既定の bridge に居る他のコンテナからはコンテナの 8000 に届く。専用ネットワークでそれを断つ。さらに絞るなら supergateway の API キーを足す（クライアントごとにトークンを渡す手順が増える）
+- **install に組み込まない**: 元イメージが別 repo のビルド前提で、キーも要り、install のテストは偽の HOME で流れる。`--restart=always` なので一度立てれば Docker の再起動に追従する
+- **GitHub の MCP は使わない**: GitHub は gh CLI で扱う
 
 ## 📚 Skills 一覧
 
