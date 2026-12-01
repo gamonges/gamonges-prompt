@@ -12,7 +12,7 @@
 | `plan-lgtm` | 反復ごとに実行 ID を作って review-plan に渡し、その節で判定する。ループを抜けたら自分の節を追記する |
 | `fix-lgtm-implement`・`fix-lgtm` | plan-lgtm の節で LGTM を確かめる |
 | `series-init`・`series-run`（段の型） | plan-lgtm の節で LGTM を確かめる |
-| `create-pr` | `check --summary` を PR 本文の `## Verification` に入れる |
+| `create-pr` | `check`（要約なし）で欠けと別のブランチの報告ファイルを確かめ、implement・fix-lgtm-implement の節から動作確認の「テストで確かめたこと」を書く。報告ファイルの中身は PR 本文に写さない |
 
 ## CLI
 
@@ -32,13 +32,13 @@ python3 ~/.claude/scripts/evidence-report.py hash --plan <計画>         # 計�
 python3 ~/.claude/scripts/evidence-report.py range                     # 今の節の数 k と節 1〜k の hash（段 P の検証役が最初に取る）
 python3 ~/.claude/scripts/evidence-report.py verdict --skill review-plan --plan <計画> --run <実行 ID> [--plan-hash <控えた hash>]
 python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan <計画> [--plan-hash <控えた hash>] [--after <ISO 8601（時差つき。末尾の Z も可）>]
-python3 ~/.claude/scripts/evidence-report.py check [--require a,b] [--since <k> [--since-hash <h>]] [--after <ISO 8601>] [--require-lgtm <工程>=<計画>]… [--verify] [--remote] [--summary]
+python3 ~/.claude/scripts/evidence-report.py check [--require a,b] [--since <k> [--since-hash <h>]] [--after <ISO 8601>] [--require-lgtm <工程>=<計画>]… [--verify] [--remote]
 python3 ~/.claude/scripts/evidence-report.py rotate                     # 退避して新しいパスを 1 行
 ```
 
 全サブコマンドに `--file <path>`（既定 `tmp/report.md`）。別の worktree・別の cwd から引くときは `--file <wt>/tmp/report.md` と絶対パスの `--plan` を渡す。節に書くパスは報告ファイルの repo の root からの相対に正規化されるので、どの cwd から引いても一致する。パス（成果物・計画）にバッククォート・改行・タブがあると rc=2（節の形が壊れるため）。`--cmd`・`--unverified` の空と、照合度ラベルだけの `--claim` も rc=2。
 
-`check --summary` の出力は公開の PR 本文に入るので、CLI がコマンドの値のうち認証情報になりうるもの（`NAME=値` の値・`-H` の値・token／key／secret／password などを名前に含むオプションの値・URL の userinfo）を伏せる。ローカルの報告ファイルは伏せない。**主張・未確認には秘密を書かない**（伏せ字はコマンドの形にしか効かない）。`--remote` の `git ls-remote` は 30 秒で打ち切る（`EVIDENCE_REPORT_REMOTE_TIMEOUT` で変えられる。時間切れは rc=4）。
+**主張・未確認には秘密を書かない**（`/create-pr` が主張を言い換えて公開の PR 本文の「テストで確かめたこと」の材料にする。CLI は値を伏せない）。`--remote` の `git ls-remote` は 30 秒で打ち切る（`EVIDENCE_REPORT_REMOTE_TIMEOUT` で変えられる。時間切れは rc=4）。
 
 ### 終了コードと呼び出し元の扱い
 
@@ -54,7 +54,7 @@ python3 ~/.claude/scripts/evidence-report.py rotate                     # 退避
 
 grill だけは、append の rc が 0 以外（スクリプトが無い・古い CLI の rc=2・別のブランチの rc=3 を含む）でも止めず、問いも足さない。確定事項・未決事項の要約を出した後に「証拠の節を書けなかった（rc=N: 理由）」と 1 行添えて終える（grill の決定は `tmp/grill.md` にあり、明示中断は即終了の契約のため。証拠の節のために終了を妨げない）。
 
-理由は stderr に 1 行で出す。`check` の欠けだけは、1 件ごとの行（`欠け: …`）を stdout に出し、stderr には件数を出す（`--summary` のときは stdout が要約になり、欠けはその中の「欠け」の節に載る）。
+理由は stderr に 1 行で出す。`check` の欠けだけは、1 件ごとの行（`欠け: …`）を stdout に出し、stderr には件数を出す。
 
 ## いつ書くか
 
@@ -127,7 +127,7 @@ branch: <ブランチ>
 `check` は節の形（見出し・欄・成果物の実在・終了コードの有無・照合度ラベル）を見る。中身が正しいかは見ない。
 
 - Kaka の worker の報告を受けたとき: `worker-spec.py gate --spec <指示書>`（指示書に書いた工程の節が、起動の後の節にすべてあるか。中で `check --require <工程> --since <起動時の節の数> --since-hash <その範囲の hash> --after <起動の時刻>` を回し、工程に plan-lgtm・fix-lgtm-implement があれば `--require-lgtm` を、PR の後の並びなら `--remote` も付ける。`--since <k>` は工程を節 k+1 以降だけで数え、形の検査は全節に当てる。`--since-hash <h>` は節 1〜k の hash が控えと違えば rc=4（差し替え）。`--after <時刻>` は見出しの時刻がそれより前の節を工程に数えない（同じ秒は数える）。`--require-lgtm <工程>=<計画>` は、範囲の最後のその工程（plan-lgtm・fix-lgtm-implement）の節の判定が LGTM で、対象の計画が渡したパスであることを求める。手順は `./worker-launch.md`）
-- `/create-pr`: `check --summary`（必須の工程は指定しない）と、PR を作る前の `check --remote`（ローカルの HEAD とリモートのブランチの head の一致）
+- `/create-pr`: `check`（要約なし。必須の工程は指定しない）と、PR を作る前の `check --remote`（ローカルの HEAD とリモートのブランチの head の一致）
 
 ## 段 P（別の検証役が中身を確かめる）
 
@@ -146,4 +146,4 @@ branch: <ブランチ>
 
 ## この欄が保証する範囲
 
-保証するのは「工程ごとに、決まった形の証拠が書かれ、検証役が同じ版でコマンドを回した記録がある」ところまで。主張そのものが正しいか・コマンドが十分かは保証しない（人と検証役が読む）。`tmp/` はコミットされないので、レビュアーが見るのは PR 本文の `## Verification` の要約だけ。
+保証するのは「工程ごとに、決まった形の証拠が書かれ、検証役が同じ版でコマンドを回した記録がある」ところまで。主張そのものが正しいか・コマンドが十分かは保証しない（人と検証役が読む）。`tmp/` はコミットされないので、レビュアーは工程の記録を見ない（PR 本文には動作確認の「テストで確かめたこと」の 2〜3 行だけを書く）。
