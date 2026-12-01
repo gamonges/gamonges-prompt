@@ -28,8 +28,7 @@
       "WebFetch(domain:gist.github.com)",
       "WebFetch(domain:github.com)",
       "Edit(/private/tmp)",
-      "mcp__context7",
-      "mcp__serena"
+      "mcp__context7"
     ],
     "deny": [
       "Bash(chmod 777:*)",

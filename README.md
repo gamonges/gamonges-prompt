@@ -91,7 +91,8 @@ install が失敗したとき・並行して実行したとき:
 ./shared/scripts/verify-skills.sh   # SKILL.md 数 / frontmatter (name とディレクトリ名の一致) /
                                     # symlink / scripts の同期・orphan・install 元 / listing budget /
                                     # disable-model-invocation と agents/openai.yaml の一致 /
-                                    # Codex 側（~/.codex があるとき）の skills・agents・AGENTS.md・hooks.json の同期と位置
+                                    # Codex 側（~/.codex があるとき）の skills・agents・AGENTS.md・hooks.json の同期と位置 /
+                                    # Claude・Codex の設定に serena の MCP 登録が残っていないか（warn）
                                     # fail があれば exit 1、warn のみなら exit 0
 ```
 
@@ -180,7 +181,7 @@ git pull
 - **`git push --dry-run` は使わない。** pre-push のフック（テスト・ネットワーク）を走らせる
 - **コマンドの書き方によらず push を見つける。** 前段は引用符・バックスラッシュ・改行を除いて `push` を含むかだけを見て、判定を python に任せる（前段を正規表現で絞ると、`"git" push`・`g\it push`・行の継続・`-C.` が python に届かず素通しになった）。python は、予約語とグループの記号（`if`・`then`・`do`・`{`・`!`・`time` など）を前置きとして読み飛ばし、コマンド置換（`$(…)`・バッククォート。二重引用の中も）の中を同じ判定で読み、`bash -c`・`sh -c`・`eval` の中身も同じ判定で読む（既定でないブランチへの push は通す）。ヒアドキュメントの本文は実行されないので、引用・算術式の外の `<<` から本文を除いてから読む（除かないと、commit メッセージの本文の行を push と読む）。引用無しのヒアドキュメント（`<<EOF`）の本文の中のコマンド置換は実行されるので、同じ判定で読む。行の継続はシェルの意味どおり語をつなぐ
 - **安全側の誤検出**: 別々の語の `git` と `push` を含む未知のコマンド（`echo git push origin main`）は ask になる。単一引用の中のコマンド置換（`echo '… $(git push origin main) …'`）はシェルが実行しないので読まずに通す（`bash -c '…'`・`eval '…'` の中身は上のとおり読み、`ssh host '…'` などのラッパーは中に `git push` があれば ask）
-- **残差**（判定できないので通る）: git の alias（`git p origin main`）、セッションで前に export した `GIT_*` や変数（`git $P` の P を前のコマンドで決めたもの）、Monitor・Serena の `execute_shell_command` 経由の push（Bash の matcher に当たらない。変更前から同じ）、`cd` の後と Codex での `remote.<r>.push`・`refs/remotes/<r>/HEAD`（入力の cwd でしか確かめない。cwd で見つかったときだけ ask を足す）
+- **残差**（判定できないので通る）: git の alias（`git p origin main`）、セッションで前に export した `GIT_*` や変数（`git $P` の P を前のコマンドで決めたもの）、Monitor 経由の push（Bash の matcher に当たらない。変更前から同じ）、`cd` の後と Codex での `remote.<r>.push`・`refs/remotes/<r>/HEAD`（入力の cwd でしか確かめない。cwd で見つかったときだけ ask を足す）
 - **マージから install までの時差**: settings.json は symlink なので pull の時点で効き、scripts は `./setup.sh install` まで古い。その間は既定のブランチへの push に確認が出ず、`hook-guard-env-files.sh` も無いので exit 127（non-blocking）になり `.env.local` 等も守られない。2026-11-30 の変更では、`permissions.ask` の `Bash(git config:*)` が pull の時点で消え、`--global` の書き込みの確認は install まで出ない。pull と install を 1 つの手順で行い（間に Claude を動かさない）、install の後に `printf '{"tool_input":{"command":"git config --global x y"}}' | ~/.claude/scripts/hook-confirm-destructive-git.sh` で ask が出ることを確かめる。Orca のプロファイルの settings.json（通常のファイル）を追従させるのは install の後
 - **判定のディレクトリが取れない入力は ask に倒れる（保護リストの repo で実行先を確定できたときを除く）。** `cd x && git push` の移動先と、Codex の `exec_command` の `workdir` は hook に渡らない。`-C` が無く、押す先を求めるのに git の参照が要る（refspec が無い・`HEAD`・`@`）ときは ask（Codex では deny）。ブランチ名を明示した refspec と、`git -C <dir> push …` は判定できるので通る（series-run の push は `-C` 付き）
 - **.env 系の判定を `hook-guard-env-files.sh`（Read・Edit・Write・MultiEdit・Grep・NotebookEdit・apply_patch）に移した。** permissions は否定を書けず、deny が allow より先に評価されるので、`**/*.env*` の deny のままでは `.env.example`・`.env.sample` の allow が効かない（効いていない allow は外した）。判定は basename を小文字にして、`.env` と一致・`.env.`・`.env-`・`.env_` で始まる・`.env` で終わる・`<名前>.env.<拡張子>`（`prod.env.bak`・`secrets.env.json`）を deny。通すのは、区切りが `.`・`-`・`_` の example・sample と `<名前>.env.example`・`<名前>.env.sample`（見本）、`<名前>.env.<コードの拡張子>`（`x.env.ts` など。basename が `.env` で始まる `.env.ts` は止める）。`env/stg.ts`・`app-env.ts`・`.envrc` は通る。symlink は解決した先の名前でも判定する（相対パスは入力の cwd が基点）

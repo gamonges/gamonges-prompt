@@ -24,8 +24,9 @@
 # 12. ~/.codex/hooks.json が JSON のオブジェクトで、自前 hook（settings.json・hooks.json のどちらかで 0 本なら warn）が
 #     各イベントの先頭にあり、config.toml に信頼キーがあること (同上)
 # 13. Codex の版が、前提（信頼ハッシュ・apply_patch の文法）を確かめた版（codex/verified-codex-version）と同じであること (同上)
+# 14. ~/.claude.json・Orca のプロファイルの .claude.json・~/.codex/config.toml に serena の MCP 登録が無いこと (warn 止まり)
 #
-# 依存: check 5・10・12(b) が python3 を、check 12 が jq を使う。利用できない場合はその check をスキップして続行する。
+# 依存: check 5・10・12(b)・14 が python3 を、check 12 が jq を使う。利用できない場合はその check をスキップして続行する。
 #
 # 終了コード: fail が 1 件でもあれば 1、それ以外は 0 (warn があっても 0)
 #
@@ -936,6 +937,214 @@ else
     else
         warn "Codex が ${current_ver} です（前提を確かめた版は ${verified_ver}）。信頼ハッシュがスクリプトの中身を含まないか（codex-rs/hooks/src/engine/discovery.rs の hook_hash）と apply_patch の文法が変わっていないかを確かめ、codex/verified-codex-version を更新してください"
     fi
+fi
+
+# --- check 14: Claude・Codex の設定の serena の MCP 登録 ---
+# serena の MCP は使わない（2026-12-01）。直接の登録が残ると、セッションごとに serena が 1 本立ち、メモリを圧迫する。
+# 登録は repo の外（~/.claude.json・Orca のプロファイル・~/.codex/config.toml）にあり skill を壊さないので、
+# fail ではなく warn で場所と外し方を知らせる（check 4・13 と同じ扱い）。
+# 読むパスは HOME からだけ導く。CLAUDE_CONFIG_DIR は読まない（テストは HOME だけを sandbox に差し替えるので、
+# 読むと実機のプロファイルを読む。プロファイルは下の glob で覆える）
+echo ""
+echo -e "${BLUE}== check 14: Claude・Codex の設定の serena の MCP 登録 ==${NC}"
+# python のプログラムはコマンド置換の外で読む。bash 3.2 は $(...) の中のヒアドキュメントの括弧・引用を
+# 解析し損ねて構文エラーになる（AGENTS.md の hook の判断記録と同じ罠）。read は EOF で 1 を返すので || true
+IFS= read -r -d '' CHECK14_PY <<'PY' || true
+import glob
+import json
+import os
+import re
+import sys
+
+home = sys.argv[1]
+WORD = re.compile(r"serena", re.I)
+found = []      # (ファイル, 場所, 種類)
+unreadable = []
+read_n = 0
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def is_serena(name, entry):
+    # server の名前・command・args だけを見る。env の値やコメントに serena の語があっても登録ではない
+    if WORD.search(name):
+        return True
+    if isinstance(entry, dict):
+        return bool(WORD.search(json.dumps([entry.get("command"), entry.get("args")])))
+    return False
+
+
+def scan_json(path):
+    data = json.loads(read_text(path))
+    if not isinstance(data, dict):
+        raise ValueError("トップが JSON のオブジェクトではない")
+    servers = data.get("mcpServers")
+    if isinstance(servers, dict):
+        for name, entry in servers.items():
+            if is_serena(name, entry):
+                found.append((path, "mcpServers." + name, "json"))
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        for proj, conf in projects.items():
+            servers = conf.get("mcpServers") if isinstance(conf, dict) else None
+            if isinstance(servers, dict):
+                for name, entry in servers.items():
+                    if is_serena(name, entry):
+                        found.append((path, 'projects["%s"].mcpServers.%s' % (proj, name), "json"))
+
+
+def strip_comment(line):
+    # 引用の外の # 以降を落とす（TOML の簡易な読み。文字列の中の # は残す）
+    out = []
+    quote = None
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+            out.append(c)
+        elif c == "#":
+            break
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out).strip()
+
+
+KEY = r'(?:"[^"]*"|\'[^\']*\'|[A-Za-z0-9_-]+)'
+HEADER = re.compile(r"^\[\s*(" + KEY + r"(?:\s*\.\s*" + KEY + r")*)\s*\]$")
+PART = re.compile(KEY)
+
+
+def unquote(k):
+    return k[1:-1] if k[:1] in "\"'" else k
+
+
+def scan_toml(path):
+    # TOML の完全な解析はしない（python3.9 に tomllib が無い）。mcp_servers の server ごとに、名前・command・args を見る
+    lines = read_text(path).splitlines()
+    first = {}    # server 名 → 最初に現れた行番号
+    hit = set()
+    table = None  # ("server", 名) / ("root",) / None（見ない表）
+    cont = None   # 複数行の args を読み続けている server 名
+
+    def note(name, lineno):
+        first.setdefault(name, lineno)
+
+    for lineno, raw in enumerate(lines, 1):
+        line = strip_comment(raw)
+        if not line:
+            continue
+        if cont is not None:
+            if WORD.search(line):
+                hit.add(cont)
+            if line.startswith("]") or line.endswith("]"):
+                cont = None
+            continue
+        m = HEADER.match(line)
+        if m and not line.startswith("[["):
+            parts = [unquote(p) for p in PART.findall(m.group(1))]
+            if parts[0] != "mcp_servers":
+                table = None
+            elif len(parts) == 1:
+                table = ("root",)
+            else:
+                note(parts[1], lineno)
+                # 下位表（env など）は server の存在だけを数え、中身は見ない
+                table = ("server", parts[1]) if len(parts) == 2 else None
+            continue
+        if line.startswith("["):
+            table = None
+            continue
+        if table is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        keys = [unquote(p) for p in PART.findall(key)]
+        value = value.strip()
+        if table[0] == "server":
+            name = table[1]
+        else:
+            if not keys:
+                continue
+            name = keys[0]
+            keys = keys[1:]
+            note(name, lineno)
+            if not keys:
+                # inline table: nav = { command = "...", args = [...] }。中身の command・args を見る
+                inner = re.findall(r"(?:command|args)\s*=\s*(\"[^\"]*\"|\[[^\]]*\]?)", value)
+                if WORD.search(name) or any(WORD.search(v) for v in inner):
+                    hit.add(name)
+                continue
+        if WORD.search(name):
+            hit.add(name)
+        if keys and keys[-1] in ("command", "args"):
+            if WORD.search(value):
+                hit.add(name)
+            if keys[-1] == "args" and value.startswith("[") and "]" not in value:
+                cont = name
+    for name in first:
+        if WORD.search(name):
+            hit.add(name)
+    for name in sorted(hit, key=lambda n: first.get(n, 0)):
+        found.append(("%s:L%d" % (path, first.get(name, 0)), "mcp_servers." + name, "toml"))
+
+
+targets = [(os.path.join(home, ".claude.json"), scan_json)]
+targets += [(p, scan_json) for p in sorted(glob.glob(os.path.join(
+    home, "Library", "Application Support", "orca", "claude-profiles", "*", "home", ".claude.json")))]
+targets.append((os.path.join(home, ".codex", "config.toml"), scan_toml))
+
+for path, scan in targets:
+    if not os.path.lexists(path):
+        continue
+    try:
+        scan(path)
+        read_n += 1
+    except (OSError, ValueError, UnicodeDecodeError):
+        unreadable.append(path)
+
+for path, where, kind in found:
+    print("found\t%s\t%s\t%s" % (kind, path, where))
+for path in unreadable:
+    print("unreadable\t%s" % path)
+print("read\t%d" % read_n)
+PY
+if serena_report=$(python3 -c "$CHECK14_PY" "$HOME"); then
+    serena_found=0
+    serena_bad=0
+    serena_read=0
+    while IFS=$'\t' read -r tag a b c; do
+        case "$tag" in
+            found)
+                serena_found=$((serena_found + 1))
+                if [ "$a" = "json" ]; then
+                    warn "serena の MCP 登録があります: ${b}: ${c}。外すには、その key を消す（claude mcp remove でも外せる。Orca のプロファイルは CLAUDE_CONFIG_DIR にそのプロファイルの home を指定し、project スコープはその project のディレクトリで -s local を付ける）"
+                else
+                    warn "serena の MCP 登録があります: ${b}: ${c}。外すには、その server の表（[${c}] と下位表、または [mcp_servers] の下のその名前の行）を消す"
+                fi
+                ;;
+            unreadable)
+                serena_bad=$((serena_bad + 1))
+                warn "${a} を読めないか解釈できません（check 14 はこのファイルの serena の登録を判定できない）"
+                ;;
+            read) serena_read="$a" ;;
+        esac
+    done <<<"$serena_report"
+    if [ "$serena_found" -eq 0 ] && [ "$serena_bad" -eq 0 ]; then
+        pass "serena の MCP 登録はありません（${serena_read} ファイルを確認）"
+    fi
+else
+    warn "check 14 (serena の登録) をスキップしました（python3 が利用できないか、check 14 が異常終了した）"
 fi
 
 # --- 挙動テスト (任意) ---

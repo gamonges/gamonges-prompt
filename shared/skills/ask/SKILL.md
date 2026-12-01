@@ -120,13 +120,13 @@ status: stable
 | 呼び名の分からない概念の入口を探す | 意味検索（claude-context `search_code`） | 上位は seed / mock / fixture に偏りやすい。ヒットから本番コードへたどり直してから引用する |
 | 別名で並存する同じ概念を探す | 意味検索を言い換えて複数回 | 1 回の検索語は 1 つの呼び名の近傍にしか当たらないため |
 | 書込経路・ガード・除外条件の網羅 | grep（ORM の API に加え、生 SQL・バッチ・マイグレーション） | 意味検索は網羅に向かない。網羅の主張は grep の検索語と範囲で裏付ける |
-| 定義・参照・実装・構造の把握 | Serena（`find_symbol` / `find_referencing_symbols` / `get_symbols_overview`）/ LSP | gitignore 対象のパスでは空で返ることがある。空のときは grep で確かめる |
+| 定義・参照・実装・構造の把握 | LSP（`goToDefinition` / `findReferences` / `documentSymbol`） | 言語サーバーが無い型では使えない。動的な呼び出し・文字列での参照は拾わないので、網羅の主張は rg で裏付ける |
 | 件数・分布・実データでの不変条件 | DB 実測 | 実測手段はプロジェクトの CLAUDE.md / rules に記載があれば従う。無ければ実測項目を未確認事項の先頭に置く。コードからの推論は [推測] で書く |
 | 費用・容量・時間の合計 | 一次の出どころ（クラウドのメトリクス・請求） | 集計ツール・監視 SaaS の値は集計の修飾子で変わりうる。照合に使い、一次の値で裏取りする |
 | 仕様の意図・スコープ | `openspec/specs/`・proposal / design・タスク管理・ADR（Notion MCP が使える時） | PR 本文と食い違うときは配布物とコードを正とする。PR 本文は途中の意図のまま更新されないことがあるため |
 | ライブラリ・外部仕様 | Context7 MCP / Web 検索 | 引用には URL を付ける |
 
-- 意味検索を使う前に、対象の絶対パス（`git rev-parse --show-toplevel`）で claude-context `get_indexing_status` を確認する。応答に `✅` を含む（index 済み）なら `search_code(absPath, query)` を使う。`isError`（未 index）や `🔄`（進行中）なら未準備として Serena `search_for_pattern`・grep にフォールバックする（`🔄` は indexing 完了後の再実行で使える）。自動 index はせず、**未 index のときだけ** `/context-index` を案内する
+- 意味検索を使う前に、対象の絶対パス（`git rev-parse --show-toplevel`）で claude-context `get_indexing_status` を確認する。応答に `✅` を含む（index 済み）なら `search_code(absPath, query)` を使う。`isError`（未 index）や `🔄`（進行中）なら未準備として rg にフォールバックする（`🔄` は indexing 完了後の再実行で使える）。自動 index はせず、**未 index のときだけ** `/context-index` を案内する
 - 質問ファイルで参照されたファイルは直接読み、コンテキストを理解する
 
 ### フェーズ 3: 分析・検証

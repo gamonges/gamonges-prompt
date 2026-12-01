@@ -83,7 +83,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 
 調査対象が複数モジュールに渡る・複数の独立した観点を並行調査する場合は、サブエージェントを同一ターンで複数 spawn して並列に調査する。対象が少数の明確なファイルに収まる場合は直接読む。以下の観点を調査する:
 
-- [ ] **既存パターン（検索の使い分け）**: 概念/自然言語検索は、対象の絶対パス（`git rev-parse --show-toplevel`）で claude-context `get_indexing_status` を確認。応答に `✅` を含む（index 済み）なら `search_code(absPath, query)` を優先。`isError`（未 index）/ `🔄`（進行中）は未準備として Serena `search_for_pattern`・grep にフォールバック（claude-context が効くのは index 済みパスのみ。`🔄` は完了後の再実行で使える）。自動 index はせず、**未 index 時のみ** `/context-index` を案内。シンボル精密ナビ・構造把握は Serena（`find_symbol` / `find_referencing_symbols` / `get_symbols_overview`）。新しい比較・正規化・重複判定ロジックを設計する場合は、同種の既存判定関数（`is*Matching`、`normalize*` 等の命名パターン）をプロジェクト全体で grep し、整合・差異を明記する。
+- [ ] **既存パターン（検索の使い分け）**: 概念/自然言語検索は、対象の絶対パス（`git rev-parse --show-toplevel`）で claude-context `get_indexing_status` を確認。応答に `✅` を含む（index 済み）なら `search_code(absPath, query)` を優先。`isError`（未 index）/ `🔄`（進行中）は未準備として rg にフォールバック（claude-context が効くのは index 済みパスのみ。`🔄` は完了後の再実行で使える）。自動 index はせず、**未 index 時のみ** `/context-index` を案内。シンボル精密ナビ・構造把握は LSP（`goToDefinition` / `findReferences` / `documentSymbol`）。言語サーバーが無い型は rg。新しい比較・正規化・重複判定ロジックを設計する場合は、同種の既存判定関数（`is*Matching`、`normalize*` 等の命名パターン）をプロジェクト全体で grep し、整合・差異を明記する。
 - [ ] **影響範囲**: 変更対象ファイル・モジュールの依存関係調査
 - [ ] **外部情報**: Web search で外部ドキュメント・事例検索
 - [ ] **ライブラリ情報**: Context7 MCP で使用方法確認
