@@ -14,7 +14,9 @@ disable-model-invocation: true
 
 指定日の PR 群の振り返りは `retrospective`（別の skill）で行う。
 
-出力先: `./tmp/series-retro/`（`prompt.md`・`prs/`・`run.json`・`self.md`・`review.md`・`retro.md`）。承認されたときだけ auto-memory と gamonges-prompt の issue に書く。
+出力先: `./tmp/series-retro/`（`prompt.md`・`prs/`・`run.json`・`self.md`・`review.md`・`retro.md`）。承認されたときだけ auto-memory と gamonges-prompt の issue に書く。登録簿（`./reference/registry.md`）は、Phase 5 の問題の見直しで測れた結果と見直しの印だけを書く。
+
+振り分け（今回扱う改善）にオーナーが OK を出したら、実施は `/design tmp/series-retro/retro.md` → `/plan-lgtm` → `/series-run`（改善の段の型）に渡す（この skill は実施しない）。
 
 ## 補助ドキュメントへの参照
 
@@ -23,7 +25,8 @@ disable-model-invocation: true
 | 補助ドキュメント | 読むタイミング |
 |------------------|----------------|
 | `./reference/review-prompt.md` | Phase 2 で依頼文を組み立てる時 / Phase 4 で review.md の frontmatter を足す時 |
-| `./reference/output-format.md` | Phase 3 で self.md を書く時 / Phase 5 で突き合わせる時 / Phase 6 で取り込み先を決める時 / Phase 7 で評価記録を書く時 |
+| `./reference/output-format.md` | Phase 3 で self.md を書く時 / Phase 5 で突き合わせる・振り分けの案を埋める時 / Phase 6 で振り分けの OK を取る・取り込み先を決める時 / Phase 7 で評価記録を書く時 |
+| `./reference/registry.md` | Phase 1 で登録簿を読む時 / Phase 5 で問題の見直しを書く時 |
 
 **条件付きで読む**:
 
@@ -52,7 +55,9 @@ disable-model-invocation: true
 
 | # | 状態 | 再開する位置 |
 |---|---|---|
-| 1 | `retro.md` がある | 上書き / キャンセルを確かめる。上書きなら、`$D` の直下のファイルを `prs/` 以外すべて `$D/archive-<YYYYMMDD-HHmm>/` へ移してから Phase 1（残すと、前回の `review.md` が今回の独立レビューとして読まれる） |
+| 0a | `retro.md` の frontmatter が `triage: pending` | Phase 6 の振り分けの OK から（retro.md は書き終えている。上書きを問わない） |
+| 0b | `retro.md` の frontmatter が `triage: approved` | Phase 6 の取り込み（memory・issue）から。振り分けの OK は取り直さない |
+| 1 | `retro.md` がある（`triage: imported`・`triage` の無い古い retro.md） | 上書き / キャンセルを確かめる。上書きなら、`$D` の直下のファイルを `prs/` 以外すべて `$D/archive-<YYYYMMDD-HHmm>/` へ移してから Phase 1（残すと、前回の `review.md` が今回の独立レビューとして読まれる） |
 | 2 | `review.md` か `<out>` がある。かつ `run.json` の `self_done` が true でない（`run.json` が無い・JSON でない・`self_done` が無いを含む） | `review.md` と `<out>` を**読まずに** Phase 3 の手順 4 を行い（書きかけの `self.md` は捨てて書き直す）、`self_after_review` を true にしてから、表を上から当て直す |
 | 3 | `review.md` が空（0 バイト・空白だけ） | 消してから、表を上から当て直す |
 | 4 | `review.md` がある | Phase 5 |
@@ -71,6 +76,7 @@ disable-model-invocation: true
    - 作業ディレクトリと各 worktree の `tmp/` の md（旧版 `*.archived-*` は名前と版の数だけ）。`tmp/series-retro/` は入れない（独立レビューに読ませるのは手順 3 の `prs/` の写しだけ。依頼文の「読む範囲」と同じ）
    - auto-memory の索引（`MEMORY.md`）から、シリーズに関わる記事と、このシリーズで再発した `feedback` の記憶
    - **前回までの評価記録**（`series-retro-*`）
+   - **登録簿の見直していない行**: `test -f ~/.claude/scripts/kaizen-registry.py` を確かめ、`python3 ~/.claude/scripts/kaizen-registry.py list --unreviewed --json` を読む（正典は `./reference/registry.md`）。CLI が無ければ「`./setup.sh install` が要る」、rc=4（登録簿の置き場が無い）なら「登録簿なし」と表に書いて続ける（振り返り自体は止めない）。rc=1（登録簿が読めない）なら理由を表に書いて続ける
    - auto-memory の置き場は、Claude Code では system prompt の Memory 節のディレクトリ、Codex では読み替え表（`~/.codex/AGENTS.md` の Codex 専用のブロック）の置き場
 3. PR は 1 本につき 2 ファイルに写す（独立レビューは read-only で走り、`gh` を呼べるとは限らないため）。先に `mkdir -p tmp/series-retro/prs` を打つ
    - `gh pr view <n> --repo <owner>/<repo> --json title,body,comments,reviews > $D/prs/<owner>-<repo>-<n>-view.json`
@@ -111,19 +117,27 @@ subagent も失敗したら、独立レビュー無しで Phase 5 へ進む（`.
 
 ### Phase 5: 突き合わせ
 
-`./reference/output-format.md` の規則で `retro.md` を書く。実施状況には `run.json` の `after_self`・`self_after_review` を写す。段の分布の表を埋め、(a)・(b) に当たれば要するにに書く。前回までの評価記録があれば、その種類ごとに今回の再発の有無と回数を「前回からの再発」の表にする。
+`./reference/output-format.md` の規則で `retro.md` を書く。実施状況には `run.json` の `after_self`・`self_after_review` を写す。段の分布の表を埋め、(a)・(b) に当たれば要するにに書く。前回までの評価記録があれば、その種類ごとに今回の再発の有無と回数を「前回からの再発」の表にする。評価記録の行が登録キー（`R-<n>@<slug>`）を持てば、`kaizen-registry.py list --key <キー> --json` で登録簿の結果を引く（キーが無ければ「未登録」と読み、評価記録の測り方だけで照合する）。
 
-### Phase 6: 取り込み
+- **問題の見直し**: Phase 1 で読んだ登録簿の行を、output-format の「問題の見直し」の規則で `## 問題の見直し` に書く。測れた `確認日`・`期日切れ` の行は `kaizen-registry.py record` で結果を書く。`不合格`・`不採用`・測れなかった `期日切れ` の行は、同じ種類の新しい処置の案として `## 振り分け` に戻す。見直しを書いた行には `record --id <ID> --reviewed-by <slug>` を書く（次の振り返りが同じ行を二度取り上げない）。測れなかった `確認日` の行には見直しを書かない（次の回がまた拾う）。登録簿の書き込みは `--commit` を付ける（rc=4 なら、書けなかった行と理由を問題の見直しに書いて続ける）
+- **振り分け**: output-format の「振り分け」の規則で、処置の案ごとに `## 振り分け` の行を埋める（案はエージェントが決定的な規則で埋め、オーナーが Phase 6 で行ごとに直す）
+- retro.md を書いた時点で、frontmatter に `triage: pending` を書く（Phase 0 の行 0a の再開の印）
 
-`./reference/output-format.md` の取り込み先の表で下書きを作り、`retro.md` の「取り込み先ごとの下書き」に置く。
+### Phase 6: 振り分けの OK と取り込み
+
+1. **振り分けの OK**（1 回だけ問う）: `## 振り分け` の表を見せ、「このまま OK／行を直す（行 ID と直す中身）／キャンセル」を 1 問で尋ねる。行を直すと答えたら直して見せ直し、OK まで繰り返す。OK の後、frontmatter の `triage` を `approved`（`triage_approved_at` に OK の日時）にする。キャンセルなら `pending` のまま止める（再開は Phase 0 の行 0a）
+2. **取り込み**: `./reference/output-format.md` の取り込み先の表で下書きを作り、`retro.md` の「取り込み先ごとの下書き」に置く。`今回扱う` の行と、`今回` が `下書き` の `チームへ提案` の行は、issue・チケットの下書きにせず実施（`/design`）に渡す
 
 - 承認を取るのは、書き込みを伴う 2 つだけ（memory・gamonges-prompt の issue）。取り込み先ごとにまとめて尋ねる。問いは下書き 1 件ずつ自己完結させる（何の下書きか・書く場所・推奨を先頭に）
 - memory の問いには、段 1 の改善案の記憶（`type: feedback`）と Phase 7 の評価記録（`type: project`）の下書きを**両方**並べ、どちらを書くかを分けて答えられるようにする
 - gamonges-prompt の issue は、作る前に本文を非公開の語（作業ディレクトリのリポジトリ名・組織名・PR 番号・`prs/` の写しに出る人名）で検索して 0 件であることを確かめ、承認の後に `gh issue create --repo <gamonges-prompt の owner/repo>` で作る
 - 製品のリポジトリのチケットは下書きを置くだけで、起票はオーナーが行う（問いを出さない）
 - 承認されなかったものは「未起票（理由）」と書いて残す
+- 取り込み（memory・issue の承認と書き込み）を済ませたら、frontmatter の `triage` を `imported` にする
 
 ### Phase 7: 評価の記録
+
+評価記録の「測り方・次に確かめる時点」の列には、振り分けの行のうち登録簿に載る行（`今回扱う` と、`今回` が `下書き` の行）の登録キー（`R-<n>@<slug>`。`<slug>` は評価記録と同じ）と測り方を書く。登録簿の ID はまだ無い（series-run の register の工程で作られる）ので、ID は書かない。
 
 Phase 6 で評価記録が承認されたときだけ、auto-memory（置き場は Phase 1 と同じ）に `./reference/output-format.md` の雛形で `series-retro-<slug>.md` を書き（既にあれば更新）、`MEMORY.md` に 1 行足す。不承認なら書かず、`retro.md` の現在地に「評価記録は未保存（不承認）。次回の再発の照合はこの回の分が欠ける」と書く。
 
@@ -132,6 +146,8 @@ Phase 6 で評価記録が承認されたときだけ、auto-memory（置き場�
 - 冒頭に「要するに」と決めること（無ければ「決めることなし」）
 - 独立レビューの実施状況（Codex のモデルと所要／subagent に切り替えた理由／未実施）
 - 段の分布の (a)・(b) の結果
+- 振り分けの結果（今回扱う・下書き・後回し・持ち越し・見送りの件数）と、OK の後の次の手順（`/design tmp/series-retro/retro.md` → `/plan-lgtm` → `/series-run`）
+- 問題の見直しの結果（登録簿から取り上げた行・測って書いた行・登録簿なしなら、その旨）
 - 取り込みの結果（書いた memory・作った issue・下書きだけのチケットの件数）
 - 現在地（動いている作業・待っている判断・次にやること）
 - HTML 化を 1 回提案する（`html-view` で `tmp/series-retro/retro.html`）
