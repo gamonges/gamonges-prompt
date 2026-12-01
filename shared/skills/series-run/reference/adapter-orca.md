@@ -29,13 +29,14 @@ Orca の `--json` の応答は `{"ok": …, "result": {…}}` で包まれる。
 | 既存の監督につなぐ（再開） | `orca orchestration run-use --id <run_id> --json` |
 | worker の起動 | `orca orchestration worker-start --spec "<spec>" --worktree path:<worktree> --agent <claude\|codex> [--model <model>] [--effort <effort>] --run <run_id> --json`。段の型の「worker のモデルと advisor」を当ててから起動する。`--model`・`--effort` は agent が claude の工程だけに付ける（codex の工程では付けない: 段の型）。`--model` は `## 運用の約束` にその工程の model があるときだけ付ける。`--effort` は `--model` と組で付ける（Orca の `--effort` は `--model` を要る。effort があって model が無い組は、段の型の「worker のモデルと advisor」の 1 で③になり、ここには来ない）。応答の Task ID・Dispatch ID・terminal の handle を `## adapter` に書く。既存の worktree では setup を再実行しない |
 | 工程の再試行 | `orca orchestration worker-start --task <失敗した Task ID> --retry-of <dispatch_id> --worktree path:<worktree> --agent <claude\|codex> [--model <model>] [--effort <effort>] --run <run_id> --json`。段の型の「worker のモデルと advisor」を当ててから起動する。`--model` と `--effort` は worker の起動と同じ条件で当て直す（付け忘れると、再試行の試行だけ工程の指定から外れる）。失敗の報告（`failed`）か止めた（`stopped`）試行にだけ使う（`references/recovery-and-cleanup.md` の「Retry, stop, and abandon」）。`--retry-of` は `--task` が要り、配置を引き継がないので、worktree と agent を改めて指定する（`worker-start --help` の Notes） |
-| 試行を止める | 終了の積極的な証拠があるときだけ、`worker-list --run <run_id> --json` のその行の `projection.nextAction` が `worker-stop` か `worker-abandon` を指せばそれに従い、argv が無ければ `orca orchestration worker-stop --dispatch <dispatch_id> --json`。`nextAction` がほかの操作を指すとき、`worker-stop` が失敗したとき、`worker-abandon` を使ったとき（試行が stopped にならず、`--retry-of` の対象外になる）は、工程の再試行に進まず③としてユーザーに回す。どれも終了の証拠の無い試行には使わない |
+| 試行を止める | 終了の積極的な証拠があるときだけ、`worker-list --run <run_id> --json` のその行の `projection.nextAction` が `worker-stop` か `worker-abandon` を指せばそれに従い、argv が無ければ `orca orchestration worker-stop --dispatch <dispatch_id> --json`。`nextAction` がほかの操作を指すとき、`worker-stop` が失敗したとき、`worker-abandon` を使ったとき（試行が stopped にならず、`--retry-of` の対象外になる）は、工程の再試行に進まず③としてユーザーに回す。どれも終了の証拠の無い試行には使わない。`worker-stop`・`worker-abandon` で止めたら、`## adapter` のその試行に `終了（止めた）` を書く |
 | 出来事を待つ | `orca orchestration check --wait --run <run_id> --types "worker_done,escalation,question" --timeout-ms 570000 --json`（下の「待ち受けの時間」） |
 | 出来事を処理済みにする（と次を待つ） | `orca orchestration check --ack <delivery_id> --wait --run <run_id> --types "worker_done,escalation,question" --timeout-ms 570000 --json`。ack はバッチ全体に効く |
 | 質問に答える | `orca orchestration reply --id <message_id> --body "<答え>" --run <run_id> --json` |
 | 追加の指示を送る | `orca orchestration send --to dispatch:<dispatch_id> --run <run_id> --subject "<要旨>" --body "<指示>" --json`。成功は受信箱に入ったことしか示さない。worker は区切りのたびにしか読まない（kernel の「Worker obligations」3） |
-| worker の terminal を残す（ユーザーの操作待ち） | `orca orchestration worker-retain --dispatch <dispatch_id> --json` |
-| worker を解放する | `orca orchestration worker-release --dispatch <dispatch_id> --json` |
+| worker の terminal を残す（ユーザーの操作待ち） | `orca orchestration worker-retain --dispatch <dispatch_id> --json`。完了報告を受け入れたので、`## adapter` のその試行に `終了（受け入れ）` を書く |
+| worker を解放する | `orca orchestration worker-release --dispatch <dispatch_id> --json`。完了報告を受け入れたので、`## adapter` のその試行に `終了（受け入れ）` を書く（既に書いてあれば書かない） |
+| 終わっていない試行を数える | コマンドは打たない。`## adapter` の試行のうち、終了の印（下の「状態ファイルの `## adapter` 節に書くもの」）が無いものの数。段の型の「同時の上限」が使う |
 | 生存の確認 | `orca orchestration worker-list --run <run_id> --json` の各行の `projection.liveness`（`live`・`unverifiable`・`exited`。kernel の「Authority and safety floor」）を入口にする。行の中の正確なパスは未確認なので、初回に 1 行を見て確かめる。進んでいるかは `orca orchestration worker-read --dispatch <dispatch_id> --source transcript --json` の最終時刻、入力待ちのプロンプトと権限確認の画面は `--source terminal` で見る（下の「生存の判定」） |
 | 残った terminal を閉じる | `orca terminal close --terminal <handle> --json`。下の「完了の後始末」の確かめの後で、`retained` の terminal にだけ使う |
 | 自分の terminal の識別子 | 環境変数 `ORCA_TERMINAL_HANDLE`（受信箱の `register` の `--terminal` に使う） |
@@ -45,6 +46,7 @@ Orca の `--json` の応答は `{"ok": …, "result": {…}}` で包まれる。
 
 - Run ID
 - 作業単位ごとの Task ID・Dispatch ID・terminal の handle（再試行のたびに新しい Dispatch ID を足し、古いものは消さない）
+- 試行ごとの終了の印: `終了（受け入れ）`・`終了（止めた）`・`終了（完了とみなした）`・`終了（起動し直した）`。書く時は、操作の対応表の「worker を解放する」「worker の terminal を残す」「試行を止める」と、下の「再開」の 3。印の無い試行が、段の型の「同時の上限」で数える終わっていない試行（worker が③を問うて待つ試行・権限確認で止まった試行を含む）。終了を確かめられない試行・起動の結果が不明な試行には書かず、数えたまま残す（下の「起動の失敗の扱い」・「再開」の 3 の③が扱う）
 - ③の問いの番号 → message ID の対応（「質問に答える」の `--id` に使う。再開した後も答えを元の worker に返せるようにする）
 - worker ごとの最後の heartbeat の送信時刻
 - `runtimeId` と、最後の Orca の再起動の時刻（`ready` に戻った時刻。heartbeat の割り引きに使う）
@@ -122,6 +124,7 @@ terminal の末尾（`--source terminal`）は信号に数えない。再描画�
 
 1. 前提の確認（`runtimeId` の比較を含む）と kernel の読み込み
 2. `run-use --id <## adapter の Run ID>` で、既存の Run にこの coordinator をつなぐ。`check` は `--run` を省くと呼び出し元に紐づいた Run を読むため（`run-use --help`）。つながったことを応答で確かめる
-3. `check --run <run_id> --json`（`--wait` を付けない）と `worker-list --run <run_id> --json` で、未処理の出来事と生きている worker を、状態ファイルの作業単位の行に突き合わせる。状態ファイルで `<工程>: 作業中` なのに、その worker が一覧に無い・`exited` で、未処理の出来事にも完了報告が無いなら、まず段の型の完了の証拠を、「完了報告が成功」を除いて確かめる（前のセッションが完了報告を処理済みにした後、状態ファイルを書く前に落ちた場合は、報告が手元に残らないため。残りの証拠は成果物とコミットで確かめられる）。満たせば完了として扱い（`<工程>: 済み`）、`worker-read --dispatch <dispatch_id> --source transcript --json` で失った完了報告を読み直して「残り」を拾う（読めなければ③の表に「前のセッションの完了報告の残りを読めなかった」と添える）。満たさないとき、`exited` の試行は上の「生存の判定」の表の 4 行目へ進む（`exited` は終了の積極的な証拠）。一覧に行が無いだけの試行は、終了の積極的な証拠にしない（表の 4 行目の条件を弱めないため）。③として「前の試行が一覧に無く、完了の証拠も無い。起動し直すか」を回し、起動し直すと答えたら、トランスクリプトの有無で段の型の「死んだ worker」の数え方を当て、「worker の起動」で新しく起動する（試行の終わり方が分からず、`--retry-of` の対象か決まらないため。行が無いので「試行を止める」も使えない）
+3. `check --run <run_id> --json`（`--wait` を付けない）と `worker-list --run <run_id> --json` で、未処理の出来事と生きている worker を、状態ファイルの作業単位の行に突き合わせる。状態ファイルで `<工程>: 作業中` なのに、その worker が一覧に無い・`exited` で、未処理の出来事にも完了報告が無いなら、まず段の型の完了の証拠を、「完了報告が成功」を除いて確かめる（前のセッションが完了報告を処理済みにした後、状態ファイルを書く前に落ちた場合は、報告が手元に残らないため。残りの証拠は成果物とコミットで確かめられる）。満たせば完了として扱い（`<工程>: 済み`。その試行に `終了（完了とみなした）` を書く）、`worker-read --dispatch <dispatch_id> --source transcript --json` で失った完了報告を読み直して「残り」を拾う（読めなければ③の表に「前のセッションの完了報告の残りを読めなかった」と添える）。満たさないとき、`exited` の試行は上の「生存の判定」の表の 4 行目へ進む（`exited` は終了の積極的な証拠）。一覧に行が無いだけの試行は、終了の積極的な証拠にしない（表の 4 行目の条件を弱めないため）。③として「前の試行が一覧に無く、完了の証拠も無い。起動し直すか」を回し、起動し直すと答えたら、前の試行に `終了（起動し直した）` を書き、トランスクリプトの有無で段の型の「死んだ worker」の数え方を当て、段の型の「同時の上限」を当ててから「worker の起動」で新しく起動する（試行の終わり方が分からず、`--retry-of` の対象か決まらないため。行が無いので「試行を止める」も使えない）
+   突き合わせの最後に、終了の印の無い試行のうち、同じ作業単位により新しい Dispatch ID があるものに `終了（受け入れ）` を書く（印より前に作った状態ファイルの補い。1 つの worktree には 1 体だけなので、新しい試行を起動した時点で古い試行は終わっている: 段の型の「起動の前の確認」の「同じ worktree の worker」）
 4. 以後の待ち受け・ack・一覧・返答・送信にも `--run <run_id>` を付ける
 5. **送信前の答えの送り直し**: `## 工程の記録` に「（送信前）」の答え（段の型の「再設計で design に戻す」の 1）が残る行ごとに、3 の後で行う。同じ message ID に 2 度目の `reply` を送ったときの扱いは、kernel にも reference にも書かれていない（2026-11-10 に `reply --help` と reference の 3 本で確かめた）。そこで、送る前に `worker-read --dispatch <dispatch_id> --source transcript --json` で、その答えが worker に届いているかを見る。届いていなければ「質問に答える」で送り、届いていれば送らない。どちらの場合も、要約を「（返答済み・失敗報告待ち）」に書き換える。届いたかを判断できなければ送らず、③でユーザーに回す（推測で送らない）
