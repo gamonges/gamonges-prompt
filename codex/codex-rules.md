@@ -24,7 +24,8 @@
 | Claude の語 | Codex での読み替え |
 |---|---|
 | `Read` / `Grep` / `Glob` / `Edit` / `Write` | シェルでの読み取り・検索と `apply_patch` |
-| `user-Notion:<tool>` などの MCP ツール名、「Serena MCP」「Context7 MCP」 | 同じ役割の MCP ツールが設定されていればそれを使う。無ければ skill に書かれたフォールバック（grep・Read 等）に従う |
+| `user-Notion:<tool>` などの MCP ツール名、「Context7 MCP」 | 同じ役割の MCP ツールが設定されていればそれを使う。無ければ skill に書かれたフォールバック（rg・Read 等）に従う |
+| `LSP`（`findReferences` 等） | 無い。rg で定義・参照を探す |
 | `CLAUDE.md` | `AGENTS.md`（グローバルは `~/.codex/AGENTS.md`） |
 | `~/.claude/skills/<x>` | `~/.agents/skills/<x>`（`~/.claude/scripts/` と `~/.claude/logs/` は両ツール共通なのでそのまま） |
 | Artifact（claude.ai の共有ページ）・artifact-design・dataviz | Codex には無い。読む形にするのは html-view（ローカル HTML）で足りる。共有ページを求められたら作れないと報告し、html-view の HTML を渡す案を示す |

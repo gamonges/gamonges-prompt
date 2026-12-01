@@ -1941,6 +1941,149 @@ assert_eq "C-8 生成に失敗したら、配置先に新しいファイル（�
     "$(find "$HG/.codex/agents" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ' | sed 's/ $//')"
 
 # ===========================================================================
+# C-31: verify-skills.sh の check 14（serena の MCP 登録を warn で知らせる）
+# ===========================================================================
+echo "== C-31: verify-skills.sh の check 14（serena の登録）=="
+
+# 実機の worker は CLAUDE_CONFIG_DIR にプロファイルの home を持つ。check 14 は HOME から導くパスだけを読むので、
+# sandbox の外の serena つきの .claude.json を CLAUDE_CONFIG_DIR に向けたまま回し、外を読まないことを固定する
+C31_OUTSIDE="$WORK/c31-outside-config"
+mkdir -p "$C31_OUTSIDE"
+printf '%s\n' '{"mcpServers":{"serena":{"command":"/x/.local/bin/serena"}}}' >"$C31_OUTSIDE/.claude.json"
+c31_run() {  # $1=HOME → verify の出力全体。終了コードは $WORK/verify.rc
+    CLAUDE_CONFIG_DIR="$C31_OUTSIDE" verify_run "$1"
+}
+c31_failed() {  # $1=出力 → 末尾の「N check(s) failed」の N（無ければ 0）
+    local n
+    n="$(printf '%s\n' "$1" | grep -oE '[0-9]+ check\(s\) failed' | grep -oE '^[0-9]+')"
+    echo "${n:-0}"
+}
+c31_warns() {  # $1=check 14 の節 → WARN の行だけ
+    printf '%s\n' "$1" | grep -F '[WARN]' || true
+}
+
+# C-31a: 登録が無い HOME（基準。.codex 無し）
+H31A="$(new_home c31a)"
+out31a="$(c31_run "$H31A")"; rc31a="$(cat "$WORK/verify.rc")"; failed31a="$(c31_failed "$out31a")"
+sec="$(verify_section "$out31a" 14)"
+assert_contains "C-31a check 14 の見出しがある" "$sec" "== check 14:"
+assert_eq "C-31a 登録が無ければ check 14 は PASS 1 件" "1" "$(count_tag "$sec" '[PASS]')"
+assert_eq "C-31a 登録が無ければ WARN 0 件（CLAUDE_CONFIG_DIR の外の .claude.json を読まない）" "0" "$(count_tag "$sec" '[WARN]')"
+assert_eq "C-31a check 14 に FAIL が無い" "0" "$(count_tag "$sec" '[FAIL]')"
+
+# C-31b: トップの mcpServers
+H31B="$(new_home c31b)"
+printf '%s\n' '{"mcpServers":{"redash":{"command":"npx"},"serena":{"type":"stdio","command":"/x/.local/bin/serena","args":["start-mcp-server"]}}}' >"$H31B/.claude.json"
+out31b="$(c31_run "$H31B")"; rc31b="$(cat "$WORK/verify.rc")"
+sec31b="$(verify_section "$out31b" 14)"
+assert_eq "C-31b トップの serena を 1 件の WARN にする（redash は数えない）" "1" "$(count_tag "$sec31b" '[WARN]')"
+assert_contains "C-31b WARN にファイルと key の経路を書く" "$(c31_warns "$sec31b")" "$H31B/.claude.json: mcpServers.serena"
+assert_eq "C-31b check 14 に FAIL が無い" "0" "$(count_tag "$sec31b" '[FAIL]')"
+
+# C-31c: project スコープ
+H31C="$(new_home c31c)"
+printf '%s\n' '{"projects":{"/w/backend":{"mcpServers":{"serena":{"command":"/x/.local/bin/serena"}}},"/w/front":{"mcpServers":{"notion":{"command":"npx"}}}}}' >"$H31C/.claude.json"
+sec="$(verify_section "$(c31_run "$H31C")" 14)"
+assert_eq "C-31c project スコープの serena を 1 件の WARN にする" "1" "$(count_tag "$sec" '[WARN]')"
+assert_contains "C-31c WARN に project の経路を書く" "$(c31_warns "$sec")" 'projects["/w/backend"].mcpServers.serena'
+
+# C-31d: 名前を変えた登録（command・args で見る）
+H31D="$(new_home c31d)"
+printf '%s\n' '{"mcpServers":{"code-nav":{"command":"/opt/homebrew/bin/uvx","args":["--from","git+https://github.com/oraios/serena","serena","start-mcp-server"]}}}' >"$H31D/.claude.json"
+sec="$(verify_section "$(c31_run "$H31D")" 14)"
+assert_contains "C-31d 改名した登録を args で見つける" "$(c31_warns "$sec")" "mcpServers.code-nav"
+
+# C-31d2: env の値だけに serena がある登録は数えない
+H31D2="$(new_home c31d2)"
+printf '%s\n' '{"mcpServers":{"redash":{"command":"npx","env":{"NOTE":"serena から移行"}}}}' >"$H31D2/.claude.json"
+sec="$(verify_section "$(c31_run "$H31D2")" 14)"
+assert_eq "C-31d2 env の値だけの serena では WARN を出さない" "0" "$(count_tag "$sec" '[WARN]')"
+assert_eq "C-31d2 そのときは PASS 1 件" "1" "$(count_tag "$sec" '[PASS]')"
+
+# C-31e: Orca のプロファイル（空白を含むパス）
+H31E="$(new_home c31e)"
+P31E="$H31E/Library/Application Support/orca/claude-profiles/p1/home"
+mkdir -p "$P31E"
+printf '%s\n' '{"mcpServers":{"serena":{"command":"/x/.local/bin/serena"}}}' >"$P31E/.claude.json"
+sec="$(verify_section "$(c31_run "$H31E")" 14)"
+assert_eq "C-31e プロファイルの serena を 1 件の WARN にする" "1" "$(count_tag "$sec" '[WARN]')"
+assert_contains "C-31e WARN にプロファイルのパスを書く" "$(c31_warns "$sec")" "$P31E/.claude.json: mcpServers.serena"
+
+# C-31f: Codex の [mcp_servers.serena] と下位表（基準は C-31g。どちらも .codex を持つ）
+H31F="$(new_home c31f)"
+mkdir -p "$H31F/.codex"
+printf '%s\n' 'model = "x"' '' '[mcp_servers.serena]' 'command = "/x/.local/bin/serena"' 'args = [ "start-mcp-server" ]' '' '[mcp_servers.serena.env]' 'PATH = "/usr/bin"' >"$H31F/.codex/config.toml"
+out31f="$(c31_run "$H31F")"; rc31f="$(cat "$WORK/verify.rc")"
+sec31f="$(verify_section "$out31f" 14)"
+assert_eq "C-31f server 1 つにつき WARN 1 件（下位表を重ねて数えない）" "1" "$(count_tag "$sec31f" '[WARN]')"
+assert_contains "C-31f WARN に見出しの行番号を書く" "$(c31_warns "$sec31f")" "$H31F/.codex/config.toml:L3: mcp_servers.serena"
+
+# C-31f2〜f5: TOML の書き方の違い
+c31_toml_case() {  # $1=名前, $2=期待する場所, $3...=config.toml の行
+    local name="$1" want="$2" h sec
+    shift 2
+    h="$(new_home "c31$name")"
+    mkdir -p "$h/.codex"
+    printf '%s\n' "$@" >"$h/.codex/config.toml"
+    sec="$(verify_section "$(c31_run "$h")" 14)"
+    assert_eq "C-31${name} WARN 1 件" "1" "$(count_tag "$sec" '[WARN]')"
+    assert_contains "C-31${name} WARN に場所を書く" "$(c31_warns "$sec")" "$h/.codex/config.toml:$want"
+}
+c31_toml_case f2 "L1: mcp_servers.nav" '[mcp_servers.nav]' 'command = "/x/.local/bin/serena"'
+c31_toml_case f3 "L3: mcp_servers.serena" '[mcp_servers]' 'redash.command = "npx"' 'serena.command = "uvx"'
+c31_toml_case f4 "L2: mcp_servers.nav" '[mcp_servers]' 'nav = { command = "uvx", args = ["serena"] }'
+c31_toml_case f5 "L1: mcp_servers.nav" '[mcp_servers.nav]' 'command = "uvx"' 'args = [' '  "--from",' '  "serena",' ']'
+
+# C-31g: TOML の陰性（無効のプラグインの表・コメント・env の値）
+H31G="$(new_home c31g)"
+mkdir -p "$H31G/.codex"
+printf '%s\n' '[plugins."serena@claude-plugins-official"]' 'enabled = false' '' '# serena から移行した' '[mcp_servers.redash]' 'command = "npx" # serena の代わり' '' '[mcp_servers.redash.env]' 'NOTE = "serena"' >"$H31G/.codex/config.toml"
+out31g="$(c31_run "$H31G")"; rc31g="$(cat "$WORK/verify.rc")"
+sec="$(verify_section "$out31g" 14)"
+assert_eq "C-31g プラグインの表・コメント・env の値では WARN を出さない" "0" "$(count_tag "$sec" '[WARN]')"
+assert_eq "C-31g そのときは PASS 1 件" "1" "$(count_tag "$sec" '[PASS]')"
+
+# C-31h: 壊れた JSON
+H31H="$(new_home c31h)"
+printf '%s\n' '{"mcpServers": {' >"$H31H/.claude.json"
+sec="$(verify_section "$(c31_run "$H31H")" 14)"
+assert_eq "C-31h 壊れた JSON は WARN 1 件" "1" "$(count_tag "$sec" '[WARN]')"
+assert_contains "C-31h 解釈できないことをファイル名つきで出す" "$(c31_warns "$sec")" "$H31H/.claude.json を読めないか解釈できません"
+assert_eq "C-31h check 14 に FAIL が無い" "0" "$(count_tag "$sec" '[FAIL]')"
+
+# C-31h2: 読めない config.toml。同じ HOME の .claude.json の判定は続く
+H31H2="$(new_home c31h2)"
+mkdir -p "$H31H2/.codex"
+printf '%s\n' '[mcp_servers.redash]' 'command = "npx"' >"$H31H2/.codex/config.toml"
+chmod 000 "$H31H2/.codex/config.toml"
+printf '%s\n' '{"mcpServers":{"serena":{"command":"/x/.local/bin/serena"}}}' >"$H31H2/.claude.json"
+sec="$(verify_section "$(c31_run "$H31H2")" 14)"
+chmod 600 "$H31H2/.codex/config.toml"
+assert_contains "C-31h2 読めない config.toml をファイル名つきで出す" "$(c31_warns "$sec")" "$H31H2/.codex/config.toml を読めないか解釈できません"
+assert_contains "C-31h2 読めないファイルがあっても、他のファイルの登録は出す" "$(c31_warns "$sec")" "$H31H2/.claude.json: mcpServers.serena"
+assert_eq "C-31h2 check 14 に FAIL が無い" "0" "$(count_tag "$sec" '[FAIL]')"
+
+# C-31i: warn にとどまる。同じ形の HOME どうしで終了コードと fail 件数が同じ（~/.codex の有無で他の check が変わる）
+assert_eq "C-31i .codex 無しの HOME: serena があっても終了コードが変わらない（C-31b と C-31a）" "$rc31a" "$rc31b"
+assert_eq "C-31i .codex 無しの HOME: serena があっても fail 件数が変わらない" "$failed31a" "$(c31_failed "$out31b")"
+assert_eq "C-31i .codex ありの HOME: serena があっても終了コードが変わらない（C-31f と C-31g）" "$rc31g" "$rc31f"
+assert_eq "C-31i .codex ありの HOME: serena があっても fail 件数が変わらない" "$(c31_failed "$out31g")" "$(c31_failed "$out31f")"
+
+# C-31j: 外し方を書く
+assert_contains "C-31j JSON の WARN に外し方（key を消す）を書く" "$(c31_warns "$sec31b")" "その key を消す"
+assert_contains "C-31j TOML の WARN に外し方（server の表を消す）を書く" "$(c31_warns "$sec31f")" "その server の表"
+
+# C-31k: python3 が異常終了したら、check 14 は warn でスキップを知らせて verify を止めない（fail-open の黙った消滅を防ぐ）。
+# 偽の python3 は PATH の先頭に置くので、python3 を使う他の check もスキップするが、ここでは check 14 の節だけを見る
+C31_FAKEBIN="$WORK/c31-fakebin"
+mkdir -p "$C31_FAKEBIN"
+printf '%s\n' '#!/bin/sh' 'exit 1' >"$C31_FAKEBIN/python3"
+chmod +x "$C31_FAKEBIN/python3"
+sec="$(verify_section "$(PATH="$C31_FAKEBIN:$PATH" c31_run "$H31B")" 14)"
+assert_contains "C-31k python3 が異常終了したら check 14 はスキップを warn で知らせる" "$(c31_warns "$sec")" "check 14 (serena の登録) をスキップしました"
+assert_eq "C-31k そのとき check 14 に FAIL・PASS が無い" "0" "$(( $(count_tag "$sec" '[FAIL]') + $(count_tag "$sec" '[PASS]') ))"
+
+# ===========================================================================
 # L-1〜L-6: install・uninstall・migrate のロック（~/.claude/.setup.lock）と、リンクの置き換え
 # ===========================================================================
 echo "== L: ロックとリンクの置き換え =="
