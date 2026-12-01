@@ -26,7 +26,7 @@ series.md の `## 段` に `型` の列があり、値が `kaizen-pr`・`kaizen-
 | triage | coordinator | — | unified.md・横断計画・series.md | `tmp/fixes.md`（`../../fix/reference/category-examples.md:L6-22` の形） | 指摘ごとの仕分け（直す / 後の段 / 直さない）を状態ファイルに記録した | fix（直すものが 0 件なら、下の「仕分け（triage）が 0 件のとき」） |
 | fix | worker | `/fix-lgtm-implement tmp/fixes.md` → push（下の「push の手順」） | `tmp/fixes.md`（fix の実行条件。`../../fix-lgtm-implement/SKILL.md:L22`） | 追加のコミット・リモートのブランチ | implement と同じ（工程の基準の HEAD からの新しいコミットと、`@{u}` と HEAD の一致）。新しいコミットが無いときは、下の「fix が新しいコミットを作らなかったとき」 | checks |
 | fix-light | worker | `/fix tmp/fixes.md` → `/implement tmp/fix-plan.md` → push（下の「push の手順」。plan-lgtm を通さない: 下の「軽い fix」） | `tmp/fixes.md`（coordinator が checks の指摘から書く） | 追加のコミット・リモートのブランチ | fix と同じ（工程の基準の HEAD からの新しいコミットと、`@{u}` と HEAD の一致）。新しいコミットが無いときは、下の「軽い fix」の 7 | checks（`前: fix-light`） |
-| recheck | worker（claude に固定） | `/code-review <強さ> <PR 番号>`（下の「recheck の工程」） | fix か fix-light の完了の証拠（push 済み）と open の PR | `tmp/code-review.md` | 完了報告が成功、かつ `tmp/code-review.md` の更新時刻が試行の起動時刻より後、かつ frontmatter の直後の本文の 1 行目の対象と強さが spec と一致し、2 行目に `指摘: <件数> 件（新規 <n>・既決 <m>）` があって `<n>` と `<m>` の和が `<件数>` と一致し、spec に範囲の指定があるときは 3 行目の `範囲:` の種別（`PR 全体` か差分だけ）が spec と一致する（範囲の指定が無い spec には求めない。件数の行が無ければ、レビューできなかったとみなし、証拠を満たさない。0 件と取り違えない） | 完了（指摘が 1 件以上か、直前の checks（`前: fix` か `前: fix-light`）の `tmp/checks.md` に指摘があれば、下の「recheck の工程」の 4。差分だけの回で `code-review` の指摘が 0 件のときも、4 の「読んでいない疑い」） |
+| recheck | worker（claude に固定） | `/code-review <強さ> <PR 番号>`（下の「recheck の工程」） | fix か fix-light の完了の証拠（push 済み）と open の PR | `tmp/code-review.md` | 完了報告が成功、かつ `tmp/code-review.md` の更新時刻が試行の起動時刻より後、かつ frontmatter の直後の本文の 1 行目の対象と強さが spec と一致し、2 行目に `指摘: <件数> 件（新規 <n>・既決 <m>）` があって `<n>` と `<m>` の和が `<件数>` と一致し、spec に範囲の指定があるときは 3 行目の `範囲:` の種別（`PR 全体` か差分だけ）が spec と一致する（範囲の指定が無い spec には求めない。件数の行が無ければ、レビューできなかったとみなし、証拠を満たさない。0 件と取り違えない） | 完了（kaizen-pr では「merge へ進む確かめ」: 下の「改善の段の型」）（指摘が 1 件以上か、直前の checks（`前: fix` か `前: fix-light`）の `tmp/checks.md` に指摘があれば、下の「recheck の工程」の 4。差分だけの回で `code-review` の指摘が 0 件のときも、4 の「読んでいない疑い」） |
 
 - 前の工程の完了の証拠は、次の工程の入力（実行条件）を含む。implement の push が無いと `/create-pr` が作る PR の head が無く、pr の工程の open の PR が無いと `/review` が止まる
 - review の worker を claude に固定するのは、Codex では `~/.agents/skills/review` に同名の別実装があると `tmp/review/unified.md` が作られないため（この repo の `README.md:L121`。実行時に読む必要は無い）。recheck を claude に固定するのは、組み込みの `code-review` が Claude Code にしか無いため。ほかの工程は claude を既定にし、状態ファイルの `## 運用の約束` で工程ごとに変えられる
@@ -39,32 +39,56 @@ series.md の `## 段` の `型` の列で、作業単位の工程の表を選�
 
 ### kaizen-pr（改善を PR で入れる段）
 
-上の「工程」の表の design から recheck までをそのまま回し、`完了` にできる状態（`完了` にする前の確かめを含む: SKILL.md の 4「`完了` にする前」）になったら、`完了` にせず次の表へ進む。
+上の「工程」の表の design から recheck までをそのまま回す。**kaizen-pr の作業単位を `完了` にする全経路は、`完了` の代わりに「merge へ進む確かめ」に入る**（`完了` にする前の確かめ（SKILL.md の 4「`完了` にする前」）はそのまま当てる）。対象の経路は次のとおりで、ほかの節から `完了` にする経路も同じ:
+
+- 上の工程の表の recheck の「次」（`完了`）
+- 「仕分け（triage）が 0 件のとき」
+- 「recheck の工程」の 4
+- 「fix が新しいコミットを作らなかったとき」（取り込みだけを含む）
+- 「軽い fix」で recheck を飛ばしたとき
+- 「収束の確認」の「止める」「作り直す」
+
+確かめの間の状態は、済んだ工程の名前のまま（例 `recheck: 済み`）。
 
 | 工程 | 担当 | 入力 | 完了の証拠 | 次 |
 |------|------|------|-----------|----|
-| merge へ進む確かめ | coordinator | 状態ファイル | その作業単位の `## ユーザーへの依頼` に直す依頼（recheck の 4 の `R-<n>`）が残っていない、かつ最後の checks に CI の失敗が残っていない。残っていれば③で「直してからマージを頼む（fix へ）／このままマージを頼む」を尋ねる（直す前にマージを頼まないため） | merge |
+| merge へ進む確かめ | coordinator | 状態ファイル | その作業単位の `## ユーザーへの依頼` に直す依頼（recheck の 4 の `R-<n>`）が残っていない、かつ最後の checks に CI の失敗が残っていない。残っていれば③（状態は `<済んだ工程>: 判断待ち`）で「直してからマージを頼む／このままマージを頼む」を尋ねる。「直してから」は、SKILL.md の 4「`完了` にする前」から fix に入る経路と同じ（`tmp/fixes.md` に書き、「収束の確認」の B を当てる）。収束の確認から来たときは、「マージを頼む／止める（`完了` にし、理由を `## 工程の記録` に書く）」を尋ねる（「作り直す」の④はそのまま残す） | merge |
 | merge | ユーザー（④） | open の PR | 横断計画の「反映の手順と証拠」の証拠。gamonges-prompt なら、`gh pr view <番号> --repo <段のリポジトリ> --json state,mergeCommit` が `MERGED` で、install 元の `~/.claude/scripts/.installed-from`（`<パス>\t<ブランチ>\t<短い SHA>` の 3 列）の SHA に対して `git -C <パス> merge-base --is-ancestor <マージのコミット> <SHA>` が成功し、横断計画に書いた対象の資産が install 先と `cmp` で一致する | verify |
-| verify | worker | 反映の証拠 | `tmp/verify.md` の更新時刻が試行の起動時刻より後で、横断計画の「実施の確認」の期待する値の行と、直す前の値・後の値がある | register |
-| register | coordinator | 横断計画の「有効性の確認」 | `python3 ~/.claude/scripts/kaizen-registry.py add --key <登録キー> … --commit` が rc=0 で ID を出した（同じキーのやり直しは同じ ID を返す。正典は `../../series-retro/reference/registry.md`）。rc=4（登録簿の置き場が無い・コミットできない）は③で「有効性の確認の行を retro.md と状態ファイルに残して完了にする／止める」を尋ねる（黙って登録を飛ばさない）。「有効性の確認」が「なし」の段は飛ばし、飛ばした工程として `完了` の根拠に書く | 完了 |
+| verify | worker | 反映の証拠 | `tmp/verify.md` の更新時刻が試行の起動時刻より後で、先頭に `判定: 合格`・`判定: 不合格`・`判定: 測れない` のどれかがある。合格・不合格は、直す前の値・後の値・期待する値があり、coordinator が期待する値と後の値を自分で比べた結果が worker の判定と一致する（一致しなければ③で比べた結果を見せる）。測れないは、欠けた値と理由がある。報告が欠ける・形が崩れるときは証拠を満たさない（「失敗したとき」） | 合格 → register。不合格・測れない → ③（`verify: 判断待ち`） |
+| register | coordinator | 横断計画の「有効性の確認」 | `python3 ~/.claude/scripts/kaizen-registry.py add --key <登録キー> … --commit` が rc=0 で ID を出した（正典は `../../series-retro/reference/registry.md`）。最初の試行の前に、`add` の引数（キー・確認日・期日などすべて）を `## 工程の記録` に控え、やり直しは控えた同じ値で打つ（同じキーで中身が違えば rc=3 になるため）。rc=3 は差分を添えて③。rc=4（登録簿の置き場が無い・コミットできない）は③で「有効性の確認の行を retro.md と状態ファイルに残して完了にする／止める」を尋ねる（黙って登録を飛ばさない）。「有効性の確認」が「なし」の段は飛ばし、飛ばした工程として `完了` の根拠に書く | 完了 |
 
+- verify の③（不合格・測れない）の選択肢は次の 3 つ。PR は MERGED なので fix には戻らない（fix の入口は PR が open であることを求める）
+  - 不合格として有効性の確認に回す（register へ。登録簿の行の処置に「実施の確認で不合格」と書く。直すのは次の振り返りの新しい案。件は開き直さない）
+  - 計測の手順・環境を直して verify をやり直す
+  - 止める（`完了` にし、理由を `## 工程の記録` に書く。`対象外` は使わない）
 - verify の worker は、流す場所が段の worktree の外（別の repo の worktree など）なら、横断計画に書いた場所と許す操作（読み取り・作って消す）だけを使う。spec の Ownership に、その場所と操作を足す
-- merge の④は、マージと反映の両方が済んだら答えてもらう。証拠が揃わなければ（install の前など）、何が足りないかを添えて待ち続ける
+- merge の④の `R-<n>` には、PR の番号と「マージして、横断計画の反映の手順（gamonges-prompt なら、メインのチェックアウトで `./setup.sh install`）を済ませたら答える」を書く
 
 ### kaizen-draft（改善を下書き・提案で出す段）
 
-PR を作らない。上の「工程」の表のうち、design と plan-lgtm だけを使う（計画は下書きの構成と出す先）。
+PR を作らない。上の「工程」の表のうち、design と plan-lgtm だけを使う。
 
 | 工程 | 担当 | 入力 | 完了の証拠 | 次 |
 |------|------|------|-----------|----|
-| design | worker | `tmp/context.md` | 上の表の design と同じ | plan-lgtm |
-| plan-lgtm | worker | `tmp/plan.md` | 上の表の plan-lgtm と同じ | draft |
-| draft | worker | LGTM の `tmp/plan.md` | `tmp/drafts/<段>.md` の更新時刻が試行の起動時刻より後で、計画の構成の見出しがすべてある | submit |
+| design | worker | `tmp/context.md` | 上の表の design と同じで、計画に `## 下書きの構成`（下書きの見出しを `## …` の形で列挙したもの）がある | plan-lgtm |
+| plan-lgtm | worker | `tmp/plan.md` | 上の表の plan-lgtm と同じ（`## 下書きの構成` も承認の対象） | draft |
+| draft | worker | LGTM の `tmp/plan.md` | `tmp/drafts/<段>.md` の更新時刻が試行の起動時刻より後で、計画の `## 下書きの構成` の見出しがすべてある | submit |
 | submit | ユーザー（④） | 下書き | ユーザーの答え「出した（出した先）」 | register |
 | register | coordinator | 横断計画の「有効性の確認」（区分 `採否`） | kaizen-pr の register と同じ | 完了 |
 
 - checks・review・triage・fix・recheck は回さない。`完了` にする前の確かめのうち PR に固有のもの（review thread の取り直し・後の段から回された指摘の PR への反映）は当てない。`完了` の条件は submit と register（または③で飛ばすと答えた）の証拠だけ
-- 下書きは worktree の `tmp/` に置くので、コミットしない（tmp/ はコミットしない）。出すのはユーザー
+- submit の④の `R-<n>` には、下書きのパス・横断計画に書いた出す先・「出したら出した先を答える」を書く
+- 下書きは worktree の `tmp/` に置くので、コミットしない。出すのはユーザー
+
+### ④（merge・submit）の証拠を確かめる時機と、再開
+
+- merge・submit の④の証拠は、次の 3 つのときに確かめる（SKILL.md の 4 の該当箇所から、この節を参照する）
+  - ユーザーの答えが届いたとき（④を `済み` にする前）
+  - 時間切れの巡回
+  - 待つ相手の worker が居ないときの確かめ
+- 揃ったら、④を `済み` にし、`## 工程の記録` と次の状態を同じ書き込みで書く。揃わなければ、足りないもの（例: マージ済みで install がまだ）を添えて④を `依頼中` のまま残す
+- 改善の段の再開は、状態ファイルの `## 作業単位` の工程の現在地と、上の表の「次」から決める。④は、`## ユーザーへの依頼` に同じ作業単位の未完了の `R-<n>`（merge・submit）があれば立て直さない。register は控えた引数でやり直す
+- 状態ファイルが無い引き継ぎで、改善の段の現在地を推定できないときは、推定せず③でユーザーに現在地を確かめる。例えば PR が MERGED、`tmp/verify.md` がある、`tmp/drafts/<段>.md` があるとき
 
 ## 再設計で design に戻す
 

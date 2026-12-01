@@ -897,10 +897,13 @@ run_stage_type_tests() {
     assert_has "SS-K2 段 A に登録し、型の列が残る" "$(cat "$s")" "| A | acme/api | S-1・S-2 | develop | 1 | /wt/api-a | feat/order-import-recv | 40 | kaizen-pr |"
     assert_has "SS-K2 段 B（kaizen-draft）は空のまま" "$(cat "$s")" "| B | acme/api | S-3 | 段 A に積む | 2 | /wt/api-a |  |  | kaizen-draft |"
 
-    # 段 A が登録済みで、残る空いた段が kaizen-draft だけなら、候補なし
-    out="$(ss register "$s" --repo acme/api --branch feat/order-import-x --pr 41 --worktree /wt/api-a 2>&1)"; rc=$?
-    assert_rc "SS-K3 空いた段が kaizen-draft だけなら登録しない（exit 3）" 3 "$rc" "$out"
-    assert_not_has "SS-K3 段 B に PR を入れない" "$(cat "$s")" "| 41 |"
+    # 段 A を空けたまま、段 B（kaizen-draft）のブランチで register しても段 B に入らない
+    mk_typed_series "$WORK/k3-0.md" kaizen-pr kaizen-draft
+    mutate "$WORK/k3-0.md" "$WORK/k3.md" "| 2 | /wt/api-a |  |  | kaizen-draft |" "| 2 | /wt/api-a | feat/draft-b |  | kaizen-draft |"
+    out="$(ss register "$WORK/k3.md" --repo acme/api --branch feat/draft-b --pr 41 2>&1)"; rc=$?
+    assert_rc "SS-K3 kaizen-draft の段のブランチで register しても登録しない（exit 3）" 3 "$rc" "$out"
+    assert_not_has "SS-K3 段 B に PR を入れない" "$(cat "$WORK/k3.md")" "| 41 |"
+    assert_not_has "SS-K3 段 A にも PR を入れない" "$(cat "$WORK/k3.md")" "| feat/draft-b | 41 |"
 
     # 明示の指定でも kaizen-draft の段に PR を付けない
     out="$(ss register "$s" --stage B --repo acme/api --branch feat/order-import-x --pr 41 2>&1)"; rc=$?
@@ -937,6 +940,8 @@ run_stage_type_tests() {
     mk_typed_series "$s" kaizen-pr kaizen-draft 12
     out="$(ss render "$s" --stage B 2>&1)"; rc=$?
     assert_rc "SS-K9 PR の無い kaizen-draft の段も render できる" 0 "$rc" "$out"
+    assert_has "SS-K9 段 B の強調のノード（SAVE）が描かれる" "$out" "SAVE"
+    assert_not_has "SS-K9 型の値が描画に漏れない" "$out" "kaizen-draft"
     gh_reset
     cat >"$FAKE_GH_DIR/graphql/acme__api__12.json" <<'JSON'
 {"data":{"repository":{"pullRequest":{"state":"OPEN","isDraft":false,"mergedAt":null,"headRefName":"feat/order-import-recv","baseRefName":"develop","reviewDecision":null,"reviewThreads":{"totalCount":0,"nodes":[]}}}}}
@@ -946,6 +951,40 @@ JSON
     out="$(PATH="$FAKE_BIN:$PATH" ss status "$s" 2>&1)"; rc=$?
     assert_rc "SS-K10 型の列つきの series.md で status が通る" 0 "$rc" "$out"
     assert_has "SS-K10 status の後も型の列が残る" "$(cat "$s")" "|  |  | kaizen-draft |"
+    assert_has "SS-K10 status の後も段 A の PR と型が残る" "$(cat "$s")" "| feat/order-import-recv | 12 | kaizen-pr |"
+
+    # 改善の段が混ざるリポジトリでは、worktree で kaizen-draft でない段に 1 つ絞れなければ登録しない
+    mk_typed_series "$WORK/k11-0.md" kaizen-pr kaizen-draft
+    mutate "$WORK/k11-0.md" "$s" "| 2 | /wt/api-a |  |  | kaizen-draft |" "| 2 | /wt/api-b |  |  | kaizen-draft |"
+    cp "$s" "$WORK/k.before"
+    out="$(ss register "$s" --repo acme/api --branch feat/x --pr 50 --worktree /wt/api-b 2>&1)"; rc=$?
+    assert_rc "SS-K11 下書きの段の worktree からの register は exit 3（別の worktree の段に入れない）" 3 "$rc" "$out"
+    if cmp -s "$WORK/k.before" "$s"; then pass "SS-K11 series.md は変わらない"; else fail "SS-K11 series.md が変わった"; fi
+    mutate "$WORK/k11-0.md" "$s" "| 2 | /wt/api-a |  |  | kaizen-draft |" "| 2 |  |  |  | kaizen-draft |" \
+        "| 1 | /wt/api-a |  |  | kaizen-pr |" "| 1 | /wt/api-a |  |  | kaizen-pr |"
+    cp "$s" "$WORK/k.before"
+    out="$(ss register "$s" --repo acme/api --branch feat/x --pr 50 --worktree /wt/other 2>&1)"; rc=$?
+    assert_rc "SS-K12 worktree の列が空の下書きの段があり、worktree で絞れなければ exit 3" 3 "$rc" "$out"
+    if cmp -s "$WORK/k.before" "$s"; then pass "SS-K12 series.md は変わらない"; else fail "SS-K12 series.md が変わった"; fi
+    mutate "$WORK/k11-0.md" "$s" "| 2 | /wt/api-a |  |  | kaizen-draft |" "| 2 | /wt/api-b |  |  | kaizen-draft |"
+    out="$(ss register "$s" --repo acme/api --branch feat/x --pr 50 --worktree /wt/api-a 2>&1)"; rc=$?
+    assert_rc "SS-K13 kaizen-pr の段の worktree からなら登録する" 0 "$rc" "$out"
+    assert_has "SS-K13 段 A に入る" "$(cat "$s")" "| /wt/api-a | feat/x | 50 | kaizen-pr |"
+
+    # status は kaizen-draft の段を「PR なし（下書きの段）」と出し、段ごとの PR の探索をしない
+    mk_typed_series "$WORK/k14-0.md" kaizen-pr kaizen-draft 12
+    mutate "$WORK/k14-0.md" "$s" "| 2 | /wt/api-a |  |  | kaizen-draft |" "| 2 | /wt/api-a | feat/draft-b |  | kaizen-draft |"
+    gh_reset
+    cat >"$FAKE_GH_DIR/graphql/acme__api__12.json" <<'JSON'
+{"data":{"repository":{"pullRequest":{"state":"OPEN","isDraft":false,"mergedAt":null,"headRefName":"feat/order-import-recv","baseRefName":"develop","reviewDecision":null,"reviewThreads":{"totalCount":0,"nodes":[]}}}}}
+JSON
+    echo '[{"number":12,"headRefName":"feat/order-import-recv"}]' >"$FAKE_GH_DIR/list/acme__api.json"
+    echo '[]' >"$FAKE_GH_DIR/list/acme__web.json"
+    out="$(PATH="$FAKE_BIN:$PATH" ss status "$s" 2>&1)"; rc=$?
+    assert_rc "SS-K14 status が通る" 0 "$rc" "$out"
+    assert_has "SS-K14 kaizen-draft の段は PR なし（下書きの段）" "$(cat "$s")" "| B | acme/api | — | PR なし（下書きの段） |"
+    assert_not_has "SS-K14 段ごとの探索（--head）をしない" "$(cat "$FAKE_GH_DIR/calls.log")" "--head feat/draft-b"
+    assert_has "SS-K14 接頭辞での探索（--search）は今までどおり" "$(cat "$FAKE_GH_DIR/calls.log")" "--search"
 }
 
 run_plan_tests() {

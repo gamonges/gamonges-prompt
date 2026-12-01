@@ -41,6 +41,12 @@ STAGE_COLUMNS = ["段", "リポジトリ", "含むステップ", "base", "順序
 # 段の型（任意の列「型」）。空は pr と同じ。kaizen-draft は PR を持たない段（下書き・提案を出す）
 STAGE_TYPES = ("", "pr", "kaizen-pr", "kaizen-draft")
 NO_PR_TYPE = "kaizen-draft"
+
+
+def has_no_pr(stage):
+    """PR を持たない段（型 kaizen-draft）か。register の候補・write の引き継ぎ・check・status で同じ判定を使う。"""
+    return stage.get("型", "") == NO_PR_TYPE
+
 PROGRESS_HEADER = ("| 段 | リポジトリ | PR | 状態 | レビュー"
                    " | 未解決スレッド | ブランチ |")
 
@@ -292,8 +298,9 @@ def check(series):
             errors.append("段 %s の PR が数字でない" % name)
         typ = s.get("型", "")
         if typ not in STAGE_TYPES:
-            errors.append("段 %s の型が %s のどれでもない: %s" % (name, "・".join(t for t in STAGE_TYPES if t), typ))
-        elif typ == NO_PR_TYPE and s["PR"]:
+            errors.append("段 %s の型が %s のどれでもない（空も可）: %s"
+                          % (name, "・".join(t for t in STAGE_TYPES if t), typ))
+        elif has_no_pr(s) and s["PR"]:
             errors.append("段 %s は型 %s（PR を持たない段）なのに PR がある: %s" % (name, NO_PR_TYPE, s["PR"]))
     for name in set(names):
         if names.count(name) > 1:
@@ -589,6 +596,7 @@ def cmd_register(args):
             for e in series.errors:
                 print("error: " + e)
             return 1
+        refused_mixed = False
         if args.stage:
             row = series.stage(args.stage)
             if row is None:
@@ -598,25 +606,38 @@ def cmd_register(args):
                 print("conflict: 段 %s のリポジトリは %s（%s ではない）"
                       % (args.stage, row["リポジトリ"], args.repo))
                 return 3
-            if row.get("型", "") == NO_PR_TYPE:
+            if has_no_pr(row):
                 print("conflict: 段 %s は型 %s（PR を持たない段）なので PR を登録しない" % (args.stage, NO_PR_TYPE))
                 return 3
             candidates = [row]
         else:
             # PR を持たない段（kaizen-draft）は候補にしない。/create-pr は --stage なしで呼ぶので、
             # 同じリポジトリ・同じ worktree の下書きの段に PR が入りうる
-            same = [s for s in series.stages if s["リポジトリ"] == args.repo
-                    and s.get("型", "") != NO_PR_TYPE]
+            repo_stages = [s for s in series.stages if s["リポジトリ"] == args.repo]
+            mixed = any(has_no_pr(s) for s in repo_stages)
+            same = [s for s in repo_stages if not has_no_pr(s)]
             candidates = [s for s in same
                           if s["ブランチ"] == args.branch or s["PR"] == str(args.pr)]
+            matched = bool(candidates)
             if not candidates:
                 candidates = [s for s in same if not s["PR"]]
             if args.worktree:
                 narrowed = [s for s in candidates if s["worktree"] == args.worktree]
                 if narrowed:
                     candidates = narrowed
+                elif mixed and not matched:
+                    # 改善の段が混ざるリポジトリでは推測で段を選ばない。下書きの段の worktree から
+                    # 打った・worktree の列が空（handoff）のときに、別の worktree の段へ PR を付けないため
+                    candidates = []
+                    refused_mixed = True
+            elif mixed and not matched:
+                candidates = []
+                refused_mixed = True
         if len(candidates) != 1:
-            if not candidates:
+            if refused_mixed:
+                print("ambiguous: %s には PR を持たない段（%s）が混ざるので、ブランチか worktree で"
+                      "段が 1 つに決まらないときは登録しない。--stage で段を指定する" % (args.repo, NO_PR_TYPE))
+            elif not candidates:
                 print("ambiguous: 候補なし（%s の空いた段が無い）" % args.repo)
             else:
                 print("ambiguous: 段が 1 つに決まらない。候補:")
@@ -688,7 +709,7 @@ def cmd_write(args):
                     reset.append("段 %s のブランチ %s（%s のもの）を引き継がない"
                                  % (row["段"], old["ブランチ"], old["リポジトリ"]))
                 continue
-            if row.get("型", "") == NO_PR_TYPE and old["PR"]:
+            if has_no_pr(row) and old["PR"]:
                 conflicts.append("段 %s を型 %s（PR を持たない段）にするが、PR %s#%s が登録済み"
                                  % (row["段"], NO_PR_TYPE, old["リポジトリ"], old["PR"]))
                 continue
@@ -791,6 +812,11 @@ def cmd_status(args):
     warnings = []
     try:
         for s in series.stages:
+            if has_no_pr(s):
+                # PR を持たない段なので、段ごとの PR の探索をしない（接頭辞での探索は下で今までどおり）
+                rows.append([s["段"], s["リポジトリ"], "—", "PR なし（下書きの段）", "—", "—",
+                             s["ブランチ"] or "—"])
+                continue
             if not s["PR"]:
                 rows.append([s["段"], s["リポジトリ"], "—", "未作成", "—", "—",
                              s["ブランチ"] or "—"])
