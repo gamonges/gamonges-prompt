@@ -13,6 +13,8 @@ series-init は同じリポジトリでスタックになる段を 1 つの work
 
 ## 工程
 
+series.md の `## 段` に `型` の列があり、値が `kaizen-pr`・`kaizen-draft` の段は、下の「改善の段の型」に従う（この表を土台にした別の並び）。
+
 | 工程 | 担当 | 起動する skill | 入力（その skill の実行条件を満たす状態） | 出力 | 完了の証拠 | 次 |
 |------|------|---------------|------------------------------------------|------|-----------|----|
 | design | worker | `/design` | `tmp/context.md`（series-init の引き継ぎ。`outline:`・`series:` を持つ） | `tmp/plan.md` | 完了報告が成功、かつ `tmp/plan.md` の更新時刻が試行の起動時刻より後（前の試行・既存の worktree の残骸で通さない） | plan-lgtm |
@@ -30,6 +32,39 @@ series-init は同じリポジトリでスタックになる段を 1 つの work
 - review の worker を claude に固定するのは、Codex では `~/.agents/skills/review` に同名の別実装があると `tmp/review/unified.md` が作られないため（この repo の `README.md:L121`。実行時に読む必要は無い）。recheck を claude に固定するのは、組み込みの `code-review` が Claude Code にしか無いため。ほかの工程は claude を既定にし、状態ファイルの `## 運用の約束` で工程ごとに変えられる
 - 1 つの worktree には同時に 1 体の worker だけを入れる。工程は `tmp/` の成果物を前の工程が書いて次の工程が読むので、並列にするのは worktree の間だけ
 - design と plan-lgtm を別の worker に分けるのは、計画を作るモデルと、レビュー・修正を反復するモデルを別にするため（既定の理由は「worker のモデルと advisor」）。plan-lgtm の worker の問いへの答えでループを抜けるときは、下の「再設計で design に戻す」「plan-lgtm を中断で抜ける」に従う
+
+## 改善の段の型（kaizen-pr・kaizen-draft）
+
+series.md の `## 段` の `型` の列で、作業単位の工程の表を選ぶ。列が無い・空・`pr` なら上の「工程」の表。`kaizen-pr`・`kaizen-draft` は、振り返り（series-retro）でオーナーが OK を出した改善を実施する段で、下の表を使う。段の基準値・実施の確認・反映の手順・有効性の確認は、横断計画の `## 改善の段の確認` のその段の行にある（worker と coordinator はそこを直接読む）。Kaka 経由でも工程は同じで、coordinator のセッションを Kaka が起こすだけ。
+
+### kaizen-pr（改善を PR で入れる段）
+
+上の「工程」の表の design から recheck までをそのまま回し、`完了` にできる状態（`完了` にする前の確かめを含む: SKILL.md の 4「`完了` にする前」）になったら、`完了` にせず次の表へ進む。
+
+| 工程 | 担当 | 入力 | 完了の証拠 | 次 |
+|------|------|------|-----------|----|
+| merge へ進む確かめ | coordinator | 状態ファイル | その作業単位の `## ユーザーへの依頼` に直す依頼（recheck の 4 の `R-<n>`）が残っていない、かつ最後の checks に CI の失敗が残っていない。残っていれば③で「直してからマージを頼む（fix へ）／このままマージを頼む」を尋ねる（直す前にマージを頼まないため） | merge |
+| merge | ユーザー（④） | open の PR | 横断計画の「反映の手順と証拠」の証拠。gamonges-prompt なら、`gh pr view <番号> --repo <段のリポジトリ> --json state,mergeCommit` が `MERGED` で、install 元の `~/.claude/scripts/.installed-from`（`<パス>\t<ブランチ>\t<短い SHA>` の 3 列）の SHA に対して `git -C <パス> merge-base --is-ancestor <マージのコミット> <SHA>` が成功し、横断計画に書いた対象の資産が install 先と `cmp` で一致する | verify |
+| verify | worker | 反映の証拠 | `tmp/verify.md` の更新時刻が試行の起動時刻より後で、横断計画の「実施の確認」の期待する値の行と、直す前の値・後の値がある | register |
+| register | coordinator | 横断計画の「有効性の確認」 | `python3 ~/.claude/scripts/kaizen-registry.py add --key <登録キー> … --commit` が rc=0 で ID を出した（同じキーのやり直しは同じ ID を返す。正典は `../../series-retro/reference/registry.md`）。rc=4（登録簿の置き場が無い・コミットできない）は③で「有効性の確認の行を retro.md と状態ファイルに残して完了にする／止める」を尋ねる（黙って登録を飛ばさない）。「有効性の確認」が「なし」の段は飛ばし、飛ばした工程として `完了` の根拠に書く | 完了 |
+
+- verify の worker は、流す場所が段の worktree の外（別の repo の worktree など）なら、横断計画に書いた場所と許す操作（読み取り・作って消す）だけを使う。spec の Ownership に、その場所と操作を足す
+- merge の④は、マージと反映の両方が済んだら答えてもらう。証拠が揃わなければ（install の前など）、何が足りないかを添えて待ち続ける
+
+### kaizen-draft（改善を下書き・提案で出す段）
+
+PR を作らない。上の「工程」の表のうち、design と plan-lgtm だけを使う（計画は下書きの構成と出す先）。
+
+| 工程 | 担当 | 入力 | 完了の証拠 | 次 |
+|------|------|------|-----------|----|
+| design | worker | `tmp/context.md` | 上の表の design と同じ | plan-lgtm |
+| plan-lgtm | worker | `tmp/plan.md` | 上の表の plan-lgtm と同じ | draft |
+| draft | worker | LGTM の `tmp/plan.md` | `tmp/drafts/<段>.md` の更新時刻が試行の起動時刻より後で、計画の構成の見出しがすべてある | submit |
+| submit | ユーザー（④） | 下書き | ユーザーの答え「出した（出した先）」 | register |
+| register | coordinator | 横断計画の「有効性の確認」（区分 `採否`） | kaizen-pr の register と同じ | 完了 |
+
+- checks・review・triage・fix・recheck は回さない。`完了` にする前の確かめのうち PR に固有のもの（review thread の取り直し・後の段から回された指摘の PR への反映）は当てない。`完了` の条件は submit と register（または③で飛ばすと答えた）の証拠だけ
+- 下書きは worktree の `tmp/` に置くので、コミットしない（tmp/ はコミットしない）。出すのはユーザー
 
 ## 再設計で design に戻す
 
@@ -78,7 +113,7 @@ implement・fix・fix-light の worker が使う。初回かどうかの判定�
 - **`<branch>` の書き方**: 下の手順の `<branch>` は、`git -C <wt> branch --show-current` の値を、コマンド置換（`$(...)`）を使わずにそのままコマンドに書く。コマンド置換は、破壊的な git を確かめる hook が押す先を判定できず、確認で止まる。押す先を `HEAD:<branch>` で明示するのは、`@{push}`（upstream と `push.default`）の解決に頼らないため（refspec の無い `git push` は、upstream の無いブランチで hook が押す先を求められずに確認で止まる）
 - **push の前の検査**（手順の番号は付けない）: `## 運用の約束` の「検査のコマンド」を worktree で回す。落ちたら直してからもう一度回し、通ってから下の 1 へ進む。直すのに計画の変更対象の外に触れる必要があるとき、または直せないときは、push せず、番号を書かずに失敗で報告する（push の手順で止めた③ではなく、通常の失敗として再試行する）。「要らない」なら飛ばす。重い検査（typecheck など）は書かず、checks の CI に任せる（運用の約束で決める）
 1. **前の段の取り込みの確認**: 自分の段の base が、シリーズの別の段を指す（指す先の段のブランチ名か、`段 <名> に積む` の形）ときだけ行う。指す段のブランチは、その段の worktree で `git -C <その wt> branch --show-current` で引く（coordinator が spec の Change に書く）。`git -C <wt> fetch origin` の後に `git -C <wt> log HEAD..origin/<そのブランチ>` が空であることを確かめる。空でなければ push せず、完了報告の「残り」に「手順 1: 前の段の取り込み漏れ」と書く。ブランチが引けなければ、確認を省かずに push せず、「残り」に「手順 1: 前の段のブランチが引けない」と書く
-2. `git -C <wt> rev-parse --abbrev-ref @{u}` が失敗する（upstream が無い。series-init は upstream を外す。`../../series-init/SKILL.md:L97`・L101）なら、`git -C <wt> rev-parse --show-toplevel` が spec の Target の worktree と一致し、`git -C <wt> remote get-url origin` から取り出した `<owner>/<repo>`（`github.com[:/]<owner>/<repo>(.git)?` の形）が spec の Target のリポジトリと一致することを確かめてから `git -C <wt> push -u origin HEAD:<branch>`。一致しなければ push せず、「残り」に「手順 2: 照合の不一致」と書く
+2. `git -C <wt> rev-parse --abbrev-ref @{u}` が失敗する（upstream が無い。series-init は upstream を外す。`../../series-init/SKILL.md:L98`・L102）なら、`git -C <wt> rev-parse --show-toplevel` が spec の Target の worktree と一致し、`git -C <wt> remote get-url origin` から取り出した `<owner>/<repo>`（`github.com[:/]<owner>/<repo>(.git)?` の形）が spec の Target のリポジトリと一致することを確かめてから `git -C <wt> push -u origin HEAD:<branch>`。一致しなければ push せず、「残り」に「手順 2: 照合の不一致」と書く
 3. upstream があれば、`git -C <wt> rev-parse --abbrev-ref @{u}` が `origin/<git -C <wt> branch --show-current の値>` であることを確かめてから `git -C <wt> push origin HEAD:<branch>`（handoff から作った worktree は、base のブランチを追跡していることがある）。違えば push せず、「残り」に「手順 3: upstream が今のブランチを向いていない」と書く
 4. 強制の push はしない（④）。必要なら完了報告の「残り」に「手順 4: 強制の push が要る」と書く
 

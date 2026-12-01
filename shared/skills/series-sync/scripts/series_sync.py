@@ -38,6 +38,9 @@ FENCE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 
 STAGE_COLUMNS = ["段", "リポジトリ", "含むステップ", "base", "順序",
                  "worktree", "ブランチ", "PR"]
+# 段の型（任意の列「型」）。空は pr と同じ。kaizen-draft は PR を持たない段（下書き・提案を出す）
+STAGE_TYPES = ("", "pr", "kaizen-pr", "kaizen-draft")
+NO_PR_TYPE = "kaizen-draft"
 PROGRESS_HEADER = ("| 段 | リポジトリ | PR | 状態 | レビュー"
                    " | 未解決スレッド | ブランチ |")
 
@@ -287,6 +290,11 @@ def check(series):
             errors.append("段 %s のリポジトリが owner/repo でない" % name)
         if s["PR"] and not s["PR"].isdigit():
             errors.append("段 %s の PR が数字でない" % name)
+        typ = s.get("型", "")
+        if typ not in STAGE_TYPES:
+            errors.append("段 %s の型が %s のどれでもない: %s" % (name, "・".join(t for t in STAGE_TYPES if t), typ))
+        elif typ == NO_PR_TYPE and s["PR"]:
+            errors.append("段 %s は型 %s（PR を持たない段）なのに PR がある: %s" % (name, NO_PR_TYPE, s["PR"]))
     for name in set(names):
         if names.count(name) > 1:
             errors.append("段名が重複している: " + name)
@@ -590,9 +598,15 @@ def cmd_register(args):
                 print("conflict: 段 %s のリポジトリは %s（%s ではない）"
                       % (args.stage, row["リポジトリ"], args.repo))
                 return 3
+            if row.get("型", "") == NO_PR_TYPE:
+                print("conflict: 段 %s は型 %s（PR を持たない段）なので PR を登録しない" % (args.stage, NO_PR_TYPE))
+                return 3
             candidates = [row]
         else:
-            same = [s for s in series.stages if s["リポジトリ"] == args.repo]
+            # PR を持たない段（kaizen-draft）は候補にしない。/create-pr は --stage なしで呼ぶので、
+            # 同じリポジトリ・同じ worktree の下書きの段に PR が入りうる
+            same = [s for s in series.stages if s["リポジトリ"] == args.repo
+                    and s.get("型", "") != NO_PR_TYPE]
             candidates = [s for s in same
                           if s["ブランチ"] == args.branch or s["PR"] == str(args.pr)]
             if not candidates:
@@ -673,6 +687,10 @@ def cmd_write(args):
                     # 古いリポジトリのブランチなので、新しいリポジトリの行には引き継がない
                     reset.append("段 %s のブランチ %s（%s のもの）を引き継がない"
                                  % (row["段"], old["ブランチ"], old["リポジトリ"]))
+                continue
+            if row.get("型", "") == NO_PR_TYPE and old["PR"]:
+                conflicts.append("段 %s を型 %s（PR を持たない段）にするが、PR %s#%s が登録済み"
+                                 % (row["段"], NO_PR_TYPE, old["リポジトリ"], old["PR"]))
                 continue
             took = []
             # worktree は series-init の持ち分なので、引き継がずに下書きの値（空を含む）を書く。

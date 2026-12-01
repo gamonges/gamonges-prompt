@@ -863,6 +863,91 @@ setup_sync() {
     mk_pull acme/web 5 open false null null
 }
 
+# ============================================================ SS-K: 段の型（改善の段。kaizen-pr・kaizen-draft）
+
+# 型の列つきの series.md を作る。$1=出力 $2=段 A の型 $3=段 B の型 $4=段 A の PR（空なら未登録）
+mk_typed_series() {
+    local out="$1" ta="$2" tb="$3" apr="${4:-}"
+    mk_series "$WORK/typed0.md" "$apr" "" ""
+    local arow
+    if [[ -n "$apr" ]]; then
+        arow="| A | acme/api | S-1・S-2 | develop | 1 | /wt/api-a | feat/order-import-recv | ${apr} |"
+    else
+        arow="| A | acme/api | S-1・S-2 | develop | 1 | /wt/api-a |  |  |"
+    fi
+    mutate "$WORK/typed0.md" "$out" \
+        "| 段 | リポジトリ | 含むステップ | base | 順序 | worktree | ブランチ | PR |" \
+        "| 段 | リポジトリ | 含むステップ | base | 順序 | worktree | ブランチ | PR | 型 |" \
+        "|----|-----------|-------------|------|------|----------|---------|----|" \
+        "|----|-----------|-------------|------|------|----------|---------|----|----|" \
+        "$arow" "$arow ${ta} |" \
+        "| B | acme/api | S-3 | 段 A に積む | 2 | /wt/api-a |  |  |" "| B | acme/api | S-3 | 段 A に積む | 2 | /wt/api-a |  |  | ${tb} |" \
+        "| C | acme/web | S-4 | main | 3 |  |  |  |" "| C | acme/web | S-4 | main | 3 |  |  |  |  |"
+}
+
+run_stage_type_tests() {
+    local s="$WORK/k.md" f="$WORK/k-draft.md" out rc
+    mk_typed_series "$s" kaizen-pr kaizen-draft
+    out="$(ss check "$s" 2>&1)"; rc=$?
+    assert_rc "SS-K1 型の列つきの series.md は check が通る" 0 "$rc" "$out"
+
+    # /create-pr と同じ引数（--stage なし）の register は kaizen-draft の段に入らない
+    out="$(ss register "$s" --repo acme/api --branch feat/order-import-recv --pr 40 --worktree /wt/api-a 2>&1)"; rc=$?
+    assert_rc "SS-K2 段 A・B が同じ worktree でも、register は kaizen-pr の段に決まる" 0 "$rc" "$out"
+    assert_has "SS-K2 段 A に登録し、型の列が残る" "$(cat "$s")" "| A | acme/api | S-1・S-2 | develop | 1 | /wt/api-a | feat/order-import-recv | 40 | kaizen-pr |"
+    assert_has "SS-K2 段 B（kaizen-draft）は空のまま" "$(cat "$s")" "| B | acme/api | S-3 | 段 A に積む | 2 | /wt/api-a |  |  | kaizen-draft |"
+
+    # 段 A が登録済みで、残る空いた段が kaizen-draft だけなら、候補なし
+    out="$(ss register "$s" --repo acme/api --branch feat/order-import-x --pr 41 --worktree /wt/api-a 2>&1)"; rc=$?
+    assert_rc "SS-K3 空いた段が kaizen-draft だけなら登録しない（exit 3）" 3 "$rc" "$out"
+    assert_not_has "SS-K3 段 B に PR を入れない" "$(cat "$s")" "| 41 |"
+
+    # 明示の指定でも kaizen-draft の段に PR を付けない
+    out="$(ss register "$s" --stage B --repo acme/api --branch feat/order-import-x --pr 41 2>&1)"; rc=$?
+    assert_rc "SS-K4 register --stage <kaizen-draft の段> は exit 3" 3 "$rc" "$out"
+    assert_has "SS-K4 理由は kaizen-draft" "$out" "kaizen-draft"
+
+    # PR のある段の型を kaizen-draft に変える下書きの write は exit 3
+    mk_typed_series "$s" kaizen-pr kaizen-draft 12
+    mk_typed_series "$f" kaizen-draft kaizen-draft
+    cp "$s" "$WORK/k.before"
+    out="$(ss write "$s" --from "$f" 2>&1)"; rc=$?
+    assert_rc "SS-K5 PR のある段を kaizen-draft に変える write は exit 3" 3 "$rc" "$out"
+    if cmp -s "$WORK/k.before" "$s"; then pass "SS-K5 series.md は変わらない"; else fail "SS-K5 series.md が変わった"; fi
+
+    # 型の列を保つ write（PR の無い段の型の変更は通る）
+    mk_typed_series "$s" kaizen-pr kaizen-draft 12
+    mk_typed_series "$f" kaizen-pr pr
+    out="$(ss write "$s" --from "$f" 2>&1)"; rc=$?
+    assert_rc "SS-K6 PR の無い段の型の変更は write が通る" 0 "$rc" "$out"
+    assert_has "SS-K6 段 A は PR を引き継ぎ、型が残る" "$(cat "$s")" "| feat/order-import-recv | 12 | kaizen-pr |"
+    assert_has "SS-K6 段 B は下書きの型" "$(cat "$s")" "| B | acme/api | S-3 | 段 A に積む | 2 | /wt/api-a |  |  | pr |"
+
+    # 型の値の検査・kaizen-draft の段の PR
+    mk_typed_series "$WORK/k-bad0.md" kaizen-pr kaizen-draft
+    mutate "$WORK/k-bad0.md" "$WORK/k-bad.md" "|  |  | kaizen-draft |" "|  |  | kaizen-drft |"
+    out="$(ss check "$WORK/k-bad.md" 2>&1)"; rc=$?
+    assert_rc "SS-K7 型の値が pr・kaizen-pr・kaizen-draft・空のどれでもなければ exit 1" 1 "$rc" "$out"
+    assert_has "SS-K7 理由は型" "$out" "型"
+    mutate "$WORK/k-bad0.md" "$WORK/k-bad.md" "| 2 | /wt/api-a |  |  | kaizen-draft |" "| 2 | /wt/api-a | feat/x | 77 | kaizen-draft |"
+    out="$(ss check "$WORK/k-bad.md" 2>&1)"; rc=$?
+    assert_rc "SS-K8 kaizen-draft の段に PR があれば exit 1" 1 "$rc" "$out"
+
+    # render・status も型の列を消さない
+    mk_typed_series "$s" kaizen-pr kaizen-draft 12
+    out="$(ss render "$s" --stage B 2>&1)"; rc=$?
+    assert_rc "SS-K9 PR の無い kaizen-draft の段も render できる" 0 "$rc" "$out"
+    gh_reset
+    cat >"$FAKE_GH_DIR/graphql/acme__api__12.json" <<'JSON'
+{"data":{"repository":{"pullRequest":{"state":"OPEN","isDraft":false,"mergedAt":null,"headRefName":"feat/order-import-recv","baseRefName":"develop","reviewDecision":null,"reviewThreads":{"totalCount":0,"nodes":[]}}}}}
+JSON
+    echo '[{"number":12,"headRefName":"feat/order-import-recv"}]' >"$FAKE_GH_DIR/list/acme__api.json"
+    echo '[]' >"$FAKE_GH_DIR/list/acme__web.json"
+    out="$(PATH="$FAKE_BIN:$PATH" ss status "$s" 2>&1)"; rc=$?
+    assert_rc "SS-K10 型の列つきの series.md で status が通る" 0 "$rc" "$out"
+    assert_has "SS-K10 status の後も型の列が残る" "$(cat "$s")" "|  |  | kaizen-draft |"
+}
+
 run_plan_tests() {
     local s="$WORK/sync.md" out rc dir
     setup_sync
@@ -1374,6 +1459,7 @@ for PY in "${PYS[@]}"; do
     run_review_regression_tests
     run_code_review_regression_tests
     run_code_review2_regression_tests
+    run_stage_type_tests
 done
 
 echo
