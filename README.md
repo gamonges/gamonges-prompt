@@ -281,7 +281,7 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 
 振り返り（`/series-retro`）で採った処置のうち、期間を置かないと効いたか分からないもの（「次の 5 本の worktree で 0 件」など）を、登録簿 1 つに載せて手放す。書式・状態・読み手の契約の正典は `shared/skills/series-retro/reference/registry.md`、書き手は `shared/scripts/kaizen-registry.py`（install 先は `~/.claude/scripts/`）だけ。
 
-- **置き場**: 行に製品の固有名が入るので、この repo にはコミットしない。非公開の作業 repo のメインのチェックアウトに置き、その repo にコミットする。パスは `~/.zshrc` で `export KAIZEN_REGISTRY=<絶対パス>`（コミットするブランチは `KAIZEN_REGISTRY_BRANCH`、既定 `main`）。未設定の環境では表示も登録もしない
+- **置き場**: 行に製品の固有名が入るので、この repo にはコミットしない。非公開の作業 repo のメインのチェックアウトに置き、その repo にコミットする。パスは `~/.zshrc` で `export KAIZEN_REGISTRY=<絶対パス>`（コミットするブランチは `KAIZEN_REGISTRY_BRANCH`、既定 `main`）。未設定の環境では表示も登録もしない。hook には Claude Code・Codex を起動したプロセスの環境が渡るので、`~/.zshrc` を読まない起動経路（GUI のランチャー・別のプロファイル）では届かず、未設定と同じく黙る。届いているかはセッションの中で `echo $KAIZEN_REGISTRY` で確かめる
 - **セッション開始の表示**: `hook-kaizen-due.sh`（SessionStart）が、確認日に届いた行・期日を過ぎた行の件数と先頭 3 件を知らせる。登録簿は書き換えない。壊れた登録簿は「読めない」の 1 行を出す
 - **入れたら**: Codex の hooks.json の SessionStart の自前グループに 1 本増える（グループの数は変わらないので、Orca・Muxy の位置は動かない）。Codex の `/hooks` で新しい 1 本を信頼する
 

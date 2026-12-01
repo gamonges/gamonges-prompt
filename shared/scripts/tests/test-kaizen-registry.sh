@@ -260,18 +260,21 @@ run_record_tests() {
 # ============================================================ script の契約（Kaka が回す手順）
 
 # Kaka と同じ手順: due --json の script: の行を回し、0 → 合格・1 → 不合格・それ以外 → 記録しない
-kaka_round() {  # $1=ファイル $2=今日
-    local file="$1" today="$2" line id proc rc value
+kaka_round() {  # $1=ファイル $2=今日。record の失敗は KAKA_FAILS に数える
+    local file="$1" today="$2" id proc rc out value verdict
+    KAKA_FAILS=0
     while IFS=$'\t' read -r id proc; do
         [[ "$proc" == script:* ]] || continue
-        value="$(bash -c "${proc#script:}" 2>/dev/null | head -1)"; rc=$?
-        # パイプの rc は head のものになるので、スクリプトの rc を取り直す
-        bash -c "${proc#script:}" >/dev/null 2>&1; rc=$?
+        # スクリプトは 1 回だけ回し、出力と rc を同じ実行から取る（状態を持つ計測を 2 回回さない）
+        out="$(bash -c "${proc#script:}" 2>/dev/null)"; rc=$?
+        value="${out%%$'\n'*}"
         case "$rc" in
-            0) kr --file "$file" --today "$today" record --id "$id" --verdict 合格 --value "$value" --by kaka >/dev/null ;;
-            1) kr --file "$file" --today "$today" record --id "$id" --verdict 不合格 --value "$value" --by kaka >/dev/null ;;
-            *) : ;;
+            0) verdict=合格 ;;
+            1) verdict=不合格 ;;
+            *) continue ;;
         esac
+        kr --file "$file" --today "$today" record --id "$id" --verdict "$verdict" --value "$value" --by kaka >/dev/null 2>&1 \
+            || KAKA_FAILS=$((KAKA_FAILS + 1))
     done < <(kr --file "$file" --today "$today" due --json \
         | "$PY" -c 'import json,sys; [print("%s\t%s" % (r["id"], r["procedure"])) for r in json.load(sys.stdin)]')
 }
@@ -285,6 +288,7 @@ run_script_tests() {
         add_row "$f" "R-$s@s" --procedure "script:$d/m$s.sh" >/dev/null
     done
     kaka_round "$f" 2026-12-08
+    assert_eq "S-1 record はどれも失敗しない" "0" "$KAKA_FAILS"
     out="$(kr --file "$f" --today 2026-12-08 list --json | states_of)"
     assert_eq "S-1 スクリプトの 0・1・それ以外が 合格・不合格・待ち（記録しない）になる" "K-1=合格 K-2=不合格 K-3=確認日" "$out"
     assert_has "S-2 結果に標準出力の 1 行目" "$(grep '^| K-1' "$f")" "measured-0"
@@ -405,14 +409,231 @@ run_hook_tests() {
     assert_rc "H-4 KAIZEN_REGISTRY 未設定でも rc=0" 0 "$rc" "$out"
     assert_eq "H-4 KAIZEN_REGISTRY 未設定なら何も出さない" "" "$out"
     out="$(echo "$claude_in" | KAIZEN_REGISTRY="$d/no-dir/registry.md" bash "$HOOK" 2>&1)"; rc=$?
+    assert_rc "H-5 指す先のディレクトリが無くても rc=0" 0 "$rc" "$out"
     assert_eq "H-5 指す先のディレクトリが無ければ何も出さない" "" "$out"
     printf -- '---\ntype: Kaizen Registry\n---\n# x\n\n## 行\n\n| ID | 壊れた |\n|---|---|\n| K-1 | x |\n' > "$d/broken.md"
     out="$(echo "$claude_in" | KAIZEN_REGISTRY="$d/broken.md" bash "$HOOK" 2>/dev/null)"; rc=$?
     assert_rc "H-6 壊れた登録簿でも rc=0" 0 "$rc" "$out"
     assert_has "H-6 壊れた登録簿は「読めない」の 1 行を出す（黙って 0 件にしない）" "$out" "読めない"
-    out="$(echo "$claude_in" | KAIZEN_REGISTRY="$f" PATH="$d/empty-path" /bin/bash "$HOOK" 2>&1)"; rc=$?
+    # 読めない実ファイル（不正な UTF-8）は「読めない」を出す
+    cp "$f" "$d/badutf8.md"; printf '\xff\xfe\n' >> "$d/badutf8.md"
+    out="$(echo "$claude_in" | KAIZEN_REGISTRY="$d/badutf8.md" bash "$HOOK" 2>/dev/null)"; rc=$?
+    assert_rc "H-8 不正な UTF-8 の登録簿でも rc=0" 0 "$rc" "$out"
+    assert_has "H-8 不正な UTF-8 の登録簿は「読めない」を出す" "$out" "読み取りに失敗"
+    # CLI の想定外の失敗（rc=5）は登録簿のせいと言えないので黙る（偽の CLI を hook の隣に置いたコピーで）
+    mkdir -p "$d/fakecli"; cp "$HOOK" "$d/fakecli/hook-kaizen-due.sh"
+    printf 'import sys\nprint("x")\nsys.exit(5)\n' > "$d/fakecli/kaizen-registry.py"
+    out="$(echo "$claude_in" | KAIZEN_REGISTRY="$f" bash "$d/fakecli/hook-kaizen-due.sh" 2>&1)"; rc=$?
+    assert_rc "H-9 CLI が rc=5 で落ちても rc=0" 0 "$rc" "$out"
+    assert_eq "H-9 CLI が rc=5 で落ちたら何も出さない" "" "$out"
+    # CDPATH があっても、相対パスでの起動で届いた行が出る
+    out="$(cd "$REPO_ROOT/shared" && echo "$claude_in" | CDPATH=. KAIZEN_REGISTRY="$f" bash scripts/hook-kaizen-due.sh 2>/dev/null)"
+    assert_has "H-10 CDPATH=. の相対パスの起動でも届いた行が出る" "$out" "K-2"
+
+    # python3 だけが無い PATH（hook が使う cat・dirname はある）で、command -v python3 の分岐を通す
+    mkdir -p "$d/nopy"
+    ln -sf "$(command -v cat)" "$d/nopy/cat"; ln -sf "$(command -v dirname)" "$d/nopy/dirname"
+    out="$(echo "$claude_in" | KAIZEN_REGISTRY="$f" PATH="$d/nopy" /bin/bash "$HOOK" 2>&1)"; rc=$?
     assert_rc "H-7 python3 が見つからなくても rc=0" 0 "$rc" "$out"
     assert_eq "H-7 python3 が見つからなければ何も出さない" "" "$out"
+}
+
+# ============================================================ 読み込みの検証（壊れた表を書き戻さない）
+
+# 登録簿の行のセルを 1 つ書き換える。$1=ファイル $2=ID $3=列名 $4=値
+set_cell() {
+    "$PY" - "$1" "$2" "$3" "$4" <<'PY'
+import sys
+p, rid, col, val = sys.argv[1:5]
+lines = open(p, encoding="utf-8").read().split("\n")
+header = None
+for i, ln in enumerate(lines):
+    if not ln.startswith("|"):
+        continue
+    cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+    if header is None:
+        header = cells
+        continue
+    if cells[0] == rid:
+        cells[header.index(col)] = val
+        lines[i] = "| " + " | ".join(cells) + " |"
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PY
+}
+
+run_structure_tests() {
+    local d f out rc
+    d="$BASE/struct-${run_no}"; mkdir -p "$d"
+
+    # 区切り行の欠けた 1 件入りの登録簿
+    f="$d/nosep.md"; add_row "$f" R-1@x >/dev/null
+    grep -v '^|---' "$f" > "$d/tmp.md" && mv "$d/tmp.md" "$f"; cp "$f" "$d/before.md"
+    out="$(kr --file "$f" check 2>&1)"; rc=$?
+    assert_rc "V-1 区切り行の欠けた登録簿は check が rc=1" 1 "$rc" "$out"
+    assert_has "V-1 理由は区切り行" "$out" "区切り行"
+    out="$(add_row "$f" R-2@x 2>&1)"; rc=$?
+    assert_rc "V-2 区切り行の欠けた登録簿への add は rc=1" 1 "$rc" "$out"
+    if cmp -s "$d/before.md" "$f"; then pass "V-2 元のファイルは変わらない"; else fail "V-2 元のファイルを書き換えた"; fi
+
+    # 表の後ろの注記
+    f="$d/note.md"; add_row "$f" R-1@x >/dev/null
+    printf '\nメモ: 手で足した注記\n' >> "$f"; cp "$f" "$d/before.md"
+    out="$(kr --file "$f" check 2>&1)"; rc=$?
+    assert_rc "V-3 表の後ろに注記がある登録簿は check が rc=1" 1 "$rc" "$out"
+    assert_has "V-3 理由は表の外の行" "$out" "表の外"
+    out="$(kr --file "$f" --today 2026-12-10 record --id K-1 --verdict 合格 --value v --by owner 2>&1)"; rc=$?
+    assert_rc "V-4 注記のある登録簿への record は rc=1" 1 "$rc" "$out"
+    if cmp -s "$d/before.md" "$f"; then pass "V-4 注記は消えない"; else fail "V-4 注記のある登録簿を書き換えた"; fi
+    f="$d/blank.md"; add_row "$f" R-1@x >/dev/null; printf '\n\n' >> "$f"
+    out="$(kr --file "$f" check 2>&1)"; rc=$?
+    assert_rc "V-5 表の後ろが空行だけなら通る" 0 "$rc" "$out"
+
+    # 保存済みの日付の異常: check と due の両方が rc=1
+    local case_ val
+    for case_ in "期日=2027-02-30" "確認日=2027-02-25" "確認日=２０２６-12-08"; do
+        f="$d/date-${run_no}-$(printf '%s' "$case_" | cksum | cut -d' ' -f1).md"
+        add_row "$f" R-1@x >/dev/null
+        set_cell "$f" K-1 "${case_%%=*}" "${case_#*=}"
+        out="$(kr --file "$f" check 2>&1)"; rc=$?
+        assert_rc "V-6 保存済みの ${case_} は check が rc=1" 1 "$rc" "$out"
+        out="$(kr --file "$f" --today 2027-03-10 due --json 2>&1)"; rc=$?
+        assert_rc "V-6 保存済みの ${case_} は due も rc=1（黙って待ち・期日切れにしない）" 1 "$rc" "$out"
+    done
+
+    # 手で書いた「採否＋script:」の行
+    f="$d/adopt-script.md"; add_adopt_row "$f" R-1@x >/dev/null
+    set_cell "$f" K-1 手順 "script:/bin/true"
+    out="$(kr --file "$f" check 2>&1)"; rc=$?
+    assert_rc "V-7 手で書いた採否＋script: の行は check が rc=1" 1 "$rc" "$out"
+    assert_has "V-7 理由は採否と script" "$out" "採否"
+
+    # 読めない登録簿は理由つきの rc=1（rc=5 にしない）
+    f="$d/badutf8.md"; add_row "$f" R-1@x >/dev/null; printf '\xff\xfe\n' >> "$f"
+    out="$(kr --file "$f" check 2>&1)"; rc=$?
+    assert_rc "V-8 不正な UTF-8 の登録簿は check が rc=1" 1 "$rc" "$out"
+    assert_has "V-8 理由は読み取りの失敗" "$out" "読み取りに失敗"
+    f="$d/noperm.md"; add_row "$f" R-1@x >/dev/null; chmod 000 "$f"
+    out="$(kr --file "$f" check 2>&1)"; rc=$?
+    assert_rc "V-9 読み取り権限の無い登録簿は check が rc=1" 1 "$rc" "$out"
+    chmod 600 "$f"
+
+    # 権限: 新しいファイルは 0600、既存の 0644 は保つ
+    f="$d/perm-new.md"; add_row "$f" R-1@x >/dev/null
+    assert_eq "V-10 新しく作った登録簿は 0600" "600" "$(stat -f '%Lp' "$f")"
+    chmod 644 "$f"; add_row "$f" R-2@x >/dev/null
+    assert_eq "V-11 既存の 0644 は書き戻しの後も 0644" "644" "$(stat -f '%Lp' "$f")"
+}
+
+# ============================================================ やり直しと引数の組み合わせ
+
+run_retry_tests() {
+    local repo f out rc
+    repo="$(make_repo)"; f="$repo/registry.md"
+    add_row "$f" R-1@r --commit >/dev/null 2>&1
+
+    # record --commit の失敗 → 別の日に同じ引数でやり直す
+    printf '#!/bin/sh\nexit 1\n' > "$repo/.git/hooks/pre-commit"; chmod +x "$repo/.git/hooks/pre-commit"
+    out="$(kr --file "$f" --today 2026-12-10 record --id K-1 --verdict 合格 --value "0 件" --by owner --commit 2>&1)"; rc=$?
+    assert_rc "Y-1 record のコミットに失敗すると rc=4" 4 "$rc" "$out"
+    assert_has "Y-1 結果は書かれて未コミット" "$(git -C "$repo" status --porcelain)" "registry.md"
+    rm -f "$repo/.git/hooks/pre-commit"
+    # ほかの staged の変更がある間は、やり直しでもコミットしない
+    echo other > "$repo/other.txt"; git -C "$repo" add other.txt
+    out="$(kr --file "$f" --today 2026-12-11 record --id K-1 --verdict 合格 --value "0 件" --by owner --commit 2>&1)"; rc=$?
+    assert_rc "Y-2 やり直しでも precheck が効く（ほかの staged で rc=4）" 4 "$rc" "$out"
+    git -C "$repo" reset -q other.txt; rm -f "$repo/other.txt"
+    out="$(kr --file "$f" --today 2026-12-11 record --id K-1 --verdict 合格 --value "0 件" --by owner --commit 2>&1)"; rc=$?
+    assert_rc "Y-3 同じ引数のやり直しは rc=0" 0 "$rc" "$out"
+    assert_eq "Y-3 コミットされて作業ツリーがきれい" "" "$(git -C "$repo" status --porcelain)"
+    assert_has "Y-3 結果の日付は最初の日のまま" "$(grep '^| K-1' "$f")" "0 件（2026-12-10・owner）"
+    out="$(kr --file "$f" --today 2026-12-11 record --id K-1 --verdict 不合格 --value "0 件" --by owner 2>&1)"; rc=$?
+    assert_rc "Y-4 違う判定での再実行は rc=3" 3 "$rc" "$out"
+    out="$(kr --file "$f" --today 2026-12-11 record --id K-1 --verdict 合格 --value "1 件" --by owner 2>&1)"; rc=$?
+    assert_rc "Y-5 違う値での再実行は rc=3" 3 "$rc" "$out"
+
+    # 測った人の禁止文字
+    add_row "$f" R-2@r --commit >/dev/null 2>&1
+    out="$(kr --file "$f" --today 2026-12-10 record --id K-2 --verdict 合格 --value v --by "B（2026-12-01・C" 2>&1)"; rc=$?
+    assert_rc "Y-6 測った人に（・を含めると rc=2" 2 "$rc" "$out"
+    assert_has "Y-6 理由は測った人" "$out" "測った人"
+
+    # 見直しのやり直し
+    out="$(kr --file "$f" --today 2026-12-10 record --id K-2 --reviewed-by s1 --commit 2>&1)"; rc=$?
+    assert_rc "Y-7 見直しを書く" 0 "$rc" "$out"
+    out="$(kr --file "$f" --today 2026-12-12 record --id K-2 --reviewed-by s1 --commit 2>&1)"; rc=$?
+    assert_rc "Y-8 同じ slug の見直しのやり直しは rc=0" 0 "$rc" "$out"
+    assert_has "Y-8 見直しの日付は最初の日のまま" "$(grep '^| K-2' "$f")" "s1 2026-12-10"
+    out="$(kr --file "$f" --today 2026-12-12 record --id K-2 --reviewed-by s2 2>&1)"; rc=$?
+    assert_rc "Y-9 違う slug での見直しの上書きは rc=3" 3 "$rc" "$out"
+    out="$(kr --file "$f" --today 2026-12-12 record --id K-2 --reviewed-by s1 --verdict 合格 2>&1)"; rc=$?
+    assert_rc "Y-10 --reviewed-by と --verdict の併用は rc=2" 2 "$rc" "$out"
+    assert_has "Y-10 理由に併用の引数" "$out" "--verdict"
+
+    # 採否＋script: の add は、ほかの引数を完全にそろえて区分の組み合わせだけを崩す
+    printf '#!/bin/sh\nexit 0\n' > "$repo/m.sh"; chmod +x "$repo/m.sh"
+    out="$(kr --file "$f" --today 2026-12-01 add --key R-9@r --kind k --action a --place p --class 採否 \
+        --count c --pass p --baseline なし --check-date 2026-12-15 --deadline 2027-02-28 \
+        --procedure "script:$repo/m.sh" --source s 2>&1)"; rc=$?
+    assert_rc "Y-11 採否の行に script: の手順は rc=2" 2 "$rc" "$out"
+    assert_has "Y-11 理由は区分と手順の組み合わせ" "$out" "区分 採否"
+    out="$(kr --file "$f" --today 2026-12-01 add --key R-9@r --kind k --action a --place p --class 有効性 \
+        --count c --pass p --baseline "0（2026-12-01）" --check-date 2026-12-15 --deadline 2027-02-28 \
+        --procedure "script:$repo/m.sh" --source s 2>&1)"; rc=$?
+    assert_rc "Y-12 同じ引数で区分が有効性なら通る" 0 "$rc" "$out"
+}
+
+# ============================================================ 見直し済みの行・境界
+
+run_due_boundary_tests() {
+    local d f out
+    d="$BASE/due-${run_no}"; mkdir -p "$d"; f="$d/registry.md"
+    add_row "$f" R-1@b --check-date 2026-12-02 --deadline 2026-12-05 >/dev/null
+    add_row "$f" R-2@b --check-date 2026-12-02 --deadline 2026-12-05 >/dev/null
+    out="$(kr --file "$f" --today 2026-12-05 due --json | states_of)"
+    assert_eq "B-1 期日の当日は確認日（期日切れではない）" "K-1=確認日 K-2=確認日" "$out"
+    kr --file "$f" --today 2026-12-06 record --id K-1 --reviewed-by s >/dev/null
+    out="$(kr --file "$f" --today 2026-12-06 due --json | states_of)"
+    assert_eq "B-2 見直し済みの期日切れの行は due に出ない" "K-2=期日切れ" "$out"
+    out="$(kr --file "$f" --today 2026-12-06 list --json | states_of)"
+    assert_eq "B-3 list には見直し済みの行も出る" "K-1=期日切れ K-2=期日切れ" "$out"
+
+    # 月末からの 3 か月の上限
+    out="$(add_row "$f" R-3@b 2>/dev/null >/dev/null; kr --file "$f" --today 2026-12-31 add --key R-4@b --kind k --action a --place p --class 有効性 --count c --pass p --baseline "0（2026-12-31）" --check-date 2027-01-10 --deadline 2027-03-31 --procedure manual --source s 2>&1)"
+    assert_has "B-4 12/31 からは 3/31 まで通る" "$out" "K-"
+    out="$(kr --file "$f" --today 2026-12-31 add --key R-5@b --kind k --action a --place p --class 有効性 --count c --pass p --baseline "0（2026-12-31）" --check-date 2027-01-10 --deadline 2027-04-01 --procedure manual --source s 2>&1)"; local rc=$?
+    assert_rc "B-5 12/31 からの 4/1 は rc=2" 2 "$rc" "$out"
+    out="$(kr --file "$f" --today 2026-11-30 add --key R-6@b --kind k --action a --place p --class 有効性 --count c --pass p --baseline "0（2026-11-30）" --check-date 2026-12-10 --deadline 2027-02-28 --procedure manual --source s 2>&1)"; rc=$?
+    assert_rc "B-6 11/30 からは 2/28 まで通る（2 月の末日に丸める）" 0 "$rc" "$out"
+    out="$(kr --file "$f" --today 2026-11-30 add --key R-7@b --kind k --action a --place p --class 有効性 --count c --pass p --baseline "0（2026-11-30）" --check-date 2026-12-10 --deadline 2027-03-01 --procedure manual --source s 2>&1)"; rc=$?
+    assert_rc "B-7 11/30 からの 3/1 は rc=2" 2 "$rc" "$out"
+}
+
+# ============================================================ ロック（TMPDIR に依存しない）
+
+run_lock_tests() {
+    local d f lp holder marker
+    d="$BASE/lock-${run_no}"; mkdir -p "$d/locks" "$d/t1" "$d/t2"; f="$d/registry.md"
+    export KAIZEN_REGISTRY_LOCK_DIR="$d/locks"
+    lp="$(kr --file "$f" lock-path)"
+    marker="$d/held"
+    "$PY" -c 'import fcntl,sys,time; f=open(sys.argv[1],"a"); fcntl.flock(f,fcntl.LOCK_EX); open(sys.argv[2],"w").close(); time.sleep(2)' "$lp" "$marker" &
+    holder=$!
+    # ロックを握れなかった（lock-path が無いなど）ときに固まらないよう、待ちは 5 秒で打ち切る
+    local i=0
+    while [[ ! -f "$marker" ]] && (( i < 50 )); do sleep 0.1; i=$((i + 1)); done
+    if [[ ! -f "$marker" ]]; then
+        fail "L-0 テストがロックを握れない（lock-path: ${lp}）"
+        kill "$holder" 2>/dev/null; wait 2>/dev/null
+        unset KAIZEN_REGISTRY_LOCK_DIR
+        return
+    fi
+    TMPDIR="$d/t1" add_row "$f" R-1@l >/dev/null 2>&1 &
+    TMPDIR="$d/t2" add_row "$f" R-2@l >/dev/null 2>&1 &
+    sleep 1
+    assert_eq "L-1 ロックを握っている間は、TMPDIR の違う書き手も書かない" "0" "$(row_count "$f")"
+    wait
+    assert_eq "L-2 解放の後に両方の行が入る" "2" "$(row_count "$f")"
+    unset KAIZEN_REGISTRY_LOCK_DIR
 }
 
 # ============================================================ 実行
@@ -439,6 +660,10 @@ for PY in "${PYS[@]}"; do
     run_script_tests
     run_concurrent_tests
     run_commit_tests
+    run_structure_tests
+    run_retry_tests
+    run_due_boundary_tests
+    run_lock_tests
 done
 # hook は python3 を PATH から呼ぶので 1 回だけ回す
 LABEL="[hook] "

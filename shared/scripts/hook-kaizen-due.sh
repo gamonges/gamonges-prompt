@@ -24,18 +24,24 @@ cat >/dev/null 2>&1 || true
 command -v python3 >/dev/null 2>&1 || exit 0
 
 # CLI は hook と同じディレクトリにある（repo の shared/scripts/ と、install 先の ~/.claude/scripts/ の両方）
-CLI="${BASH_SOURCE[0]%/*}/kaizen-registry.py"
+# CDPATH を空にする（CDPATH があると cd がパスを出力し、改行を含むパスになって黙る）
+HERE="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || exit 0
+CLI="$HERE/kaizen-registry.py"
 [ -f "$CLI" ] || exit 0
 
 check_out="$(python3 "$CLI" check 2>/dev/null)"
 check_rc=$?
-if [ "$check_rc" -eq 4 ]; then
-    exit 0  # 置き場が無い（ディレクトリが無い）
+# 「読めない」は check の欠け（rc=1: 表の崩れ・暦に無い日付・読み取りの失敗）のときだけ出す。
+# 置き場が無い（rc=4）・CLI の想定外の失敗（rc=5 など）は、登録簿のせいと言えないので黙る
+if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 1 ]; then
+    exit 0
 fi
-if [ "$check_rc" -ne 0 ]; then
+if [ "$check_rc" -eq 1 ]; then
     python3 - "$check_out" <<'PY' 2>/dev/null || true
 import json, os, sys
 first = (sys.argv[1].splitlines() or ["(理由なし)"])[0]
+if first.startswith("欠け: "):
+    first = first[len("欠け: "):]
 print(json.dumps({"hookSpecificOutput": {
     "hookEventName": "SessionStart",
     "additionalContext": "⚠️ [有効性の確認] 登録簿が読めない（%s）: %s。期間の計測を拾えないので、"
