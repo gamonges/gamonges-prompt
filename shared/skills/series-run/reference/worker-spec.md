@@ -64,6 +64,7 @@ coordinator が worker を起動するときに渡す指示（spec）の雛形�
 ## 埋め方
 
 - **Change** と **Observable acceptance** は、段の型（`./stage-type.md`）の工程の行から写す。言い換えない（coordinator が完了の証拠を確かめるときに、worker と同じ基準を使うため）。push がある工程（implement・fix・fix-light）では、段の型の「push の手順」を、番号の無い項目（`<branch>` の書き方・push の前の検査）も含めて Change に写す。fix-light では、段の型の「軽い fix」の 4 の Change に書く文も写す。worker は段の型を読まない
+- 改善の段（`./stage-type.md` の「改善の段の型」）の worker の Change: verify は「横断計画（`outline:`）の `## 改善の段の確認` のこの段の『実施の確認』の手順を、同じ条件で流す。`tmp/verify.md` の先頭に `判定: 合格`・`判定: 不合格`・`判定: 測れない` のどれかを書き、続けて直す前の値・後の値・期待する値を書く（測れないときは欠けた値と理由）。コミットしない」。流す場所が段の worktree の外なら、Ownership にその場所と許す操作（読み取り・作って消す）を足す。draft は「LGTM の `tmp/plan.md` の `## 下書きの構成` の見出しをすべて使って `tmp/drafts/<段>.md` を書く。コミットしない。出すのはユーザー」
 - **作業の制約** の最後の行は、状態ファイルの `## 運用の約束` から写す。リポジトリに依存しない制約は雛形の行で足りる
 - **作業の制約** の「差分は最小」の行は、fix と fix-light の spec にだけ書く（他の工程では行ごと消す）
 - **これまでに直さないと決めた指摘** は、recheck の worker が `code-review` の指摘に `[既決 K-<n>]` を付ける照合の相手（段の型の「recheck の工程」の 3）。fix-light の worker には、その挙動を変えないための制約（変える必要があれば質問で聞く）。番号を変えずに写す

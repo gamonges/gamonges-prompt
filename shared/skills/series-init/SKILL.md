@@ -51,6 +51,7 @@ disable-model-invocation: true
 2. 作業用 clone ごとに `git -C <作業用 clone> fetch origin` を 1 回行い、既存の worktree を `git -C <作業用 clone> worktree list --porcelain` で探して、段との対応と `branch_prefix`（既存のブランチの共通の接頭辞）を提案する。接頭辞が決まらなければ、3 の前に 1 回だけ尋ねる（作るブランチの名前が接頭辞に依存するため）
 3. worktree の無い段には、新しく作る worktree を次の規則で提案する（作るのは手順 6）:
    - 同じリポジトリで worktree の無い段は、まとめて 1 つの worktree にする（スタックの段は 1 つの worktree で積む）。ユーザーは確認で分けられる
+   - ただし計画の `## PR の段` に `型` の列がある（改善の計画）ときは、段ごとに worktree を分ける（改善の段は互いに積まず、series-run は作業単位の段が 1 つのときだけ工程を回すため: `../series-run/reference/stage-type.md` の「前提: 作業単位の段は 1 つ」）
    - 名前は `<branch_prefix の / を - にしたもの><先頭の段名の小文字>`、ブランチは `<branch_prefix><先頭の段名の小文字>`（`branch_prefix` が複数なら 1 つ目）、base はその先頭の段の base
    - パスは手順 6 で実際に使う経路で決める:
      - **orca の経路**（`orca` があり、作業用 clone のパスが `orca repo list --json` の `path` に一致する）: `<Orca の workspaces>/<その repo の displayName>/<名前>`。Orca の workspaces は同じ repo の既存の worktree の親の親（既存が無ければ尋ねる）
@@ -72,12 +73,12 @@ disable-model-invocation: true
 
 ### 4. 下書き → check → write
 
-1. 組んだ内容を下書き `./tmp/series.draft.md` に Write する。frontmatter は `../series-sync/reference/series-format.md` の雛形どおりに書く（`description`・`status: stable` を含む。write は下書きの frontmatter をそのまま series.md に写すので、`status: draft` にしない）。`## 段` のブランチ・PR の列は**空にする**（今の値は write が引き継ぐ。下書きに値を写すと、古い値で今の登録を上書きしうるため write が exit 3 で止める）。worktree の列には手順 2 で確認したパス（既存の worktree、または手順 6 で作るパス）を書く（worktree 列は series-init の持ち分で、`register --worktree` が段を絞るのに使う）。対象外にした段と handoff に回す段は空にする（write は worktree を引き継がないので、空がそのまま書かれる）。手順 6 で作れなかった段の列には作らなかったパスが残るが、`register --worktree` の絞り込みに当たらないだけで害は無い（直すなら手順 4 をやり直す）
+1. 組んだ内容を下書き `./tmp/series.draft.md` に Write する。計画の `## PR の段` に `型` の列があれば、`## 段` の表の最後に `型` の列を足し、計画の値をそのまま写す（空は `pr` と同じ。値は `../series-sync/reference/series-format.md` の「文法」）。frontmatter は `../series-sync/reference/series-format.md` の雛形どおりに書く（`description`・`status: stable` を含む。write は下書きの frontmatter をそのまま series.md に写すので、`status: draft` にしない）。`## 段` のブランチ・PR の列は**空にする**（今の値は write が引き継ぐ。下書きに値を写すと、古い値で今の登録を上書きしうるため write が exit 3 で止める）。worktree の列には手順 2 で確認したパス（既存の worktree、または手順 6 で作るパス）を書く（worktree 列は series-init の持ち分で、`register --worktree` が段を絞るのに使う）。対象外にした段と handoff に回す段は空にする（write は worktree を引き継がないので、空がそのまま書かれる）。手順 6 で作れなかった段の列には作らなかったパスが残るが、`register --worktree` の絞り込みに当たらないだけで害は無い（直すなら手順 4 をやり直す）
 2. `$SYNC check ./tmp/series.draft.md`。通らなければ下書きを直す。直しても 3 巡で通らなければ、残る `error:` を報告して止める
 3. `$SYNC write "$S" --from ./tmp/series.draft.md [--drop <手順 1 で外すと決めた段> …]` で書く
    - **series.md を Write・Edit で直接書かない。** 同時に走る別の worktree の `register` の登録を消すため。ブランチ・PR・`## 進捗`・`## メモ`・`timestamp` の引き継ぎも write がロックの中で行う（規則は series-format.md の「書き込みの規則」）
    - exit 1 で `error: 今の series.md: …` が出たら、下書きではなく今の series.md の表が壊れている。その行を報告して止める（series.md を直してから再実行する）
-   - exit 3 の原因は 4 つ: 手順 1 の後に別の worktree が登録した段が下書きにも `--drop` にも無い／下書きのブランチ・PR が今の値と違う（1 の空にする指示が守られていない）／PR が登録済みの段のリポジトリを変えた／引き継いだ後に同じ PR が 2 つの段に入る（下書きの PR 列に値がある。これも 1 の指示が守られていない。または今の series.md に既に重複がある）。1 つ目はその段と PR を見せ、手順 1 と同じ 3 択で尋ねて、下書きか `--drop` を直して再実行する。2 つ目と 4 つ目は下書きのその列を空にして再実行する（4 つ目で下書きの PR 列が空なら、今の series.md の重複を `$SYNC check "$S"` で確かめて報告する）。3 つ目は、下書きではその段を新しい段名にし、旧い段名を `--drop` に渡して書いてから、新しい段名へ `register --stage` で登録し直す（下書きに旧い段名が残っていると `--drop` は効かない）。またはリポジトリを戻す
+   - exit 3 の原因は 5 つ（5 つ目: PR が登録済みの段を下書きで型 `kaizen-draft` にした。下書きの型を直すか、その段を外して `--drop` する）: 手順 1 の後に別の worktree が登録した段が下書きにも `--drop` にも無い／下書きのブランチ・PR が今の値と違う（1 の空にする指示が守られていない）／PR が登録済みの段のリポジトリを変えた／引き継いだ後に同じ PR が 2 つの段に入る（下書きの PR 列に値がある。これも 1 の指示が守られていない。または今の series.md に既に重複がある）。1 つ目はその段と PR を見せ、手順 1 と同じ 3 択で尋ねて、下書きか `--drop` を直して再実行する。2 つ目と 4 つ目は下書きのその列を空にして再実行する（4 つ目で下書きの PR 列が空なら、今の series.md の重複を `$SYNC check "$S"` で確かめて報告する）。3 つ目は、下書きではその段を新しい段名にし、旧い段名を `--drop` に渡して書いてから、新しい段名へ `register --stage` で登録し直す（下書きに旧い段名が残っていると `--drop` は効かない）。またはリポジトリを戻す
    - `dropped:`・`reset:` が出たら報告に含める（`reset:` はリポジトリを変えた段の古いブランチを外した印。新しいリポジトリで `/create-pr` が登録し直す）
 4. 成功したら下書きを消す
 
@@ -106,7 +107,7 @@ disable-model-invocation: true
 
 ### 7. 各 worktree の context.md
 
-既存の worktree と手順 6 で作った worktree ごとに `tmp/context.md` を書く（形は series-format.md の「各 worktree への引き継ぎ」）。対象外にした段だけを持つ worktree には書かない。
+既存の worktree と手順 6 で作った worktree ごとに `tmp/context.md` を書く（形は series-format.md の「各 worktree への引き継ぎ」。改善の計画では `## シリーズでの担当` の表に `型` の列を足し、横断計画の `## 改善の段の確認` を読む旨を書く。行は写さない）。対象外にした段だけを持つ worktree には書かない。
 
 - 既存の context.md があれば「上書き／追記／キャンセル」を確認する（複数あれば 1 回の質問にまとめる）。追記は、既存の frontmatter に `series:`・`outline:` を足し（frontmatter が無ければ先頭に作る）、末尾に `## シリーズでの担当` を足す。`mode:` などの既存のキーは触らない
 - 手順 6 で作った worktree には context.md が無いので、確認は要らない
