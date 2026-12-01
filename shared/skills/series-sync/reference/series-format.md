@@ -120,6 +120,8 @@ flowchart LR
   class SRC ext
 ```
 
+<details><summary>この対応の PR の一覧</summary>
+
 | | PR | リポジトリ | 領域 | 直すもの | 解決する事象 | 順序 |
 |---|---|---|---|---|---|---|
 | {{mark:A}} | {{prcell:A}} | api | 受付・検証 | … | … | 1 |
@@ -128,6 +130,8 @@ flowchart LR
 
 - 順序の理由: …
 - このシリーズの外: …
+
+</details>
 ````
 `````
 

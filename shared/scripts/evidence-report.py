@@ -8,7 +8,7 @@
                                [--claim "<[Read]|[grep]|[subagent]|[推測]> <文>"]... [--unverified <文>]...
                                [--title <題名>] [--plan <p> [--plan-hash <h>]] [--run <ID>]
                                [--verdict <値>] [--head <SHA> --range <k> --range-hash <h>]
-    evidence-report.py check   [--require a,b] [--verify] [--remote] [--summary]
+    evidence-report.py check   [--require a,b] [--verify] [--remote]
     evidence-report.py verdict --skill review-plan --plan <p> --run <ID> [--plan-hash <h>]
     evidence-report.py verdict --skill plan-lgtm --plan <p> [--plan-hash <h>] [--after <ISO 8601>]
     evidence-report.py hash    --plan <p>
@@ -44,9 +44,9 @@ VERDICTS = {
     "fix-lgtm-implement": PLAN_VERDICTS,
     "verify": ("PASS", "FAIL"),
 }
-# /create-pr の要約で節の有無を並べる標準の工程
+# 標準の工程（append で書ける名前の基本の集合）
 STANDARD = ("ask", "design", "review-plan", "plan-lgtm", "implement", "review", "fix-lgtm-implement")
-# grill は任意の工程なので要約の表（STANDARD）には出さず、節を書けるようにだけする
+# grill は任意の工程なので標準の工程（STANDARD）には数えず、節を書けるようにだけする
 KNOWN = STANDARD + ("verify", "grill")
 DASH = " — "
 HEADER = re.compile(r"^## (\S+) — (\S+) — (.+)$")
@@ -610,60 +610,8 @@ def remote_problems(root):
     sha = line.split()[0]
     now = head_of(root)
     if sha != now:
-        return ["リモートのブランチの head（{}）がローカルの HEAD（{}）と違う。PR の中身と要約の版がずれる".format(sha[:12], now[:12])]
+        return ["リモートのブランチの head（{}）がローカルの HEAD（{}）と違う。PR の中身と報告の版がずれる".format(sha[:12], now[:12])]
     return []
-
-
-SECRET_NAME = r"[A-Za-z0-9_-]*(?:token|key|secret|password|passwd|auth|credential)[A-Za-z0-9_-]*"
-REDACTIONS = [
-    # URL の userinfo（https://u:p@host）
-    (re.compile(r"(://)[^/\s:@]+:[^/\s@]+@"), r"\1***@"),
-    # -H / --header の値（引用の有無の両方）
-    (re.compile(r"((?:^|[\s`'\x22(])(?:-H|--header)[=\s]+)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1***"),
-    # 秘密らしい名前のオプションの値（--x=値 と --x 値）
-    (re.compile(r"((?:^|[\s`'\x22(])--?" + SECRET_NAME + r")(=|\s+)(\"[^\"]*\"|'[^']*'|[^\s-][^\s]*)", re.I), r"\1\2***"),
-    # NAME=値（環境変数への代入など）
-    (re.compile(r"((?:^|[\s`'\x22(])[A-Za-z_][A-Za-z0-9_]*=)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1***"),
-]
-
-
-def redact(line):
-    for pat, rep_ in REDACTIONS:
-        line = pat.sub(rep_, line)
-    return line
-
-
-def summary(sections, problems):
-    """PR 本文の ## Verification 用。公開されるので、全行に伏せ字をかける（ローカルの報告ファイルには伏せずに残す）"""
-    out = ["### 工程の節", "", "| 工程 | 節 |", "|---|---|"]
-    for name in STANDARD:
-        n = sum(1 for s in sections if s["skill"] == name)
-        out.append("| {} | {} |".format(name, "あり（{}）".format(n) if n else "なし"))
-    out += ["", "### コマンドと終了コード", ""]
-    any_cmd = False
-    for s in sections:
-        c = s["fields"].get("コマンド")
-        if c and c["items"]:
-            for item in c["items"]:
-                out.append("- {}: {}".format(s["skill"] or "?", item))
-                any_cmd = True
-    if not any_cmd:
-        out.append("- なし")
-    out += ["", "### 段 P", ""]
-    vs = [s for s in sections if s["skill"] == "verify"]
-    if vs:
-        last = vs[-1]
-        out.append("- 判定: {}（HEAD: {}）".format(last["fields"].get("判定", {}).get("value", "?"),
-                                              last["fields"].get("HEAD", {}).get("value", "?")[:12]))
-    else:
-        out.append("- 段 P の節なし")
-    out += ["", "### 欠け", ""]
-    out += ["- " + p for p in problems] if problems else ["- なし"]
-    out += ["", "証拠の全文は作業した worktree の `tmp/report.md`（PR には含めない）"]
-    red = [redact(x) for x in out]
-    if red != out:
-        red.append("コマンドの値の一部（認証情報になりうるもの）を伏せた")
-    return "\n".join(red)
 
 
 def cmd_check(a):
@@ -728,11 +676,8 @@ def cmd_check(a):
     if a.remote:
         # ネットワーク待ちの間に append・rotate を待たせないよう、ロックの外で呼ぶ（読むのは git の refs だけ）
         problems += remote_problems(root)
-    if a.summary:
-        print(summary(sections, problems))
-    else:
-        for p in problems:
-            print("欠け: " + p)
+    for p in problems:
+        print("欠け: " + p)
     if problems:
         print("欠け: {} 件".format(len(problems)), file=sys.stderr)
         return 1
@@ -862,7 +807,6 @@ def main(argv):
     cp.add_argument("--require-lgtm", action="append")
     cp.add_argument("--verify", action="store_true")
     cp.add_argument("--remote", action="store_true")
-    cp.add_argument("--summary", action="store_true")
 
     vp = sub.add_parser("verdict")
     common(vp)

@@ -18,7 +18,7 @@ series-init は同じリポジトリでスタックになる段を 1 つの work
 | design | worker | `/design` | `tmp/context.md`（series-init の引き継ぎ。`outline:`・`series:` を持つ） | `tmp/plan.md` | 完了報告が成功、かつ `tmp/plan.md` の更新時刻が試行の起動時刻より後（前の試行・既存の worktree の残骸で通さない） | plan-lgtm |
 | plan-lgtm | worker | `/plan-lgtm tmp/plan.md` | design の完了の証拠（`tmp/plan.md`） | `tmp/plan-review.md`（revise が `tmp/plan.md` を直す） | 完了報告が成功、かつ `python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan <wt>/tmp/plan.md --file <wt>/tmp/report.md --after <試行の起動時刻>` の出力が LGTM（rc=0）。hash が「今の `tmp/plan.md` への判定か」を、`--after` が「今回の試行の節か」（前の試行・既存の worktree の残骸で通さない）を受け持つ。確かめる前に CLI の存在を確かめる（`test -f ~/.claude/scripts/evidence-report.py`。無ければ証拠を満たさず、「`./setup.sh install` が要る」をユーザーに伝える）。rc=1・4（今回の試行の LGTM の節が無い・報告ファイルが無いを含む）は証拠を満たさない（失敗の通常の扱い）。rc=3（別のブランチの報告ファイル）は再試行しても同じ rc=3 になるので、再試行せず③（ユーザーへの問い）で「退避（`rotate`）して plan-lgtm を回し直す／止める」を確かめる。rc=2・5 は引数の誤りか CLI の不具合なので、証拠の判定をせずに止めて報告する（rc の扱いは正典の終了コードの表）（書式と終了コードは `../../brief/reference/report.md`） | implement |
 | implement | worker | `/implement tmp/plan.md` → push（下の「push の手順」） | LGTM の `tmp/plan.md` | コミット・リモートのブランチ | 完了報告が成功、かつ `git -C <wt> log <工程の基準の HEAD>..HEAD` が空でなく、`git -C <wt> rev-parse @{u}` が HEAD と一致 | pr |
-| pr | ユーザー（④） | `/create-pr` | リモートのブランチ（`/create-pr` は push の手順を持たず、`gh pr create --head <今のブランチ>` を打つだけ。`../../create-pr/SKILL.md:L254-262`） | open のドラフト PR | `gh pr list --repo <段のリポジトリ> --head <ブランチ> --state open` に PR があり、series.md の `## 段` のその段に PR が登録された。`<ブランチ>` は `git -C <wt> branch --show-current`（series.md のブランチ列は、この登録で初めて埋まる）。coordinator は別のリポジトリで動くことがあるので `--repo` を付ける | checks |
+| pr | ユーザー（④） | `/create-pr` | リモートのブランチ（`/create-pr` は push の手順を持たず、`gh pr create --head <今のブランチ>` を打つだけ。`../../create-pr/SKILL.md:L269-277`） | open のドラフト PR | `gh pr list --repo <段のリポジトリ> --head <ブランチ> --state open` に PR があり、series.md の `## 段` のその段に PR が登録された。`<ブランチ>` は `git -C <wt> branch --show-current`（series.md のブランチ列は、この登録で初めて埋まる）。coordinator は別のリポジトリで動くことがあるので `--repo` を付ける | checks |
 | checks | coordinator | — | open の PR と push 済みの HEAD | `tmp/checks.md`（CI の失敗と bot の P0/P1、`## 参考` の thread） | 下の「checks の工程」の判定が済んだ | review（`前: implement`）。`前: fix` は下の「checks の工程」の 5 の取り込みだけの判定の後に recheck か③。`前: fix-light` は下の「軽い fix」の 6 |
 | review | worker（claude に固定） | `/review` | 今のブランチに open の PR がある（`../../review/SKILL.md:L98-105`。無いと止まる） | `tmp/review/unified.md` | 完了報告が成功、かつ unified.md の更新時刻が試行の起動時刻より後（review はコミットを作らないので HEAD では判定できない。recheck のような件数の行は求めない。unified.md は review の skill が決まった書式で書き、件数のサマリーを持つため） | triage |
 | triage | coordinator | — | unified.md・横断計画・series.md | `tmp/fixes.md`（`../../fix/reference/category-examples.md:L6-22` の形） | 指摘ごとの仕分け（直す / 後の段 / 直さない）を状態ファイルに記録した | fix（直すものが 0 件なら、下の「仕分け（triage）が 0 件のとき」） |
@@ -146,7 +146,7 @@ push の後に、CI の結果を coordinator が待ち、PR に既に付いた�
 1. **入口**（`pr: 済み`・`fix: 済み`・`fix-light: 済み` を確かめた時）
    - `## 工程の記録` に checks の行を足す: 起動時刻＝入口の時刻、起動時の HEAD＝`git -C <wt> rev-parse HEAD`、要約の先頭に `前: implement`・`前: fix`・`前: fix-light` のどれか。作業単位を `checks: 確認中` にする
    - 前の `tmp/checks.md` があれば `tmp/checks.archived-<日時>.md` に移す（triage の fixes.md と同じ暫定。下の「工程の境目での `tmp/` の退避」）
-   - `前: fix` なら意味のカードを書き直す（`./meaning-card.md`。`round: fix-<巡>`。`前: fix-light` では書き直さない: 下の「軽い fix」）。HTML は html-view に `--no-open` を付けて作り（開かない）、パスを状態の表と受信箱に出す。書き直しで (d)(e) が前のカードから変わったら、PR 本文の「前提」の項目とケースの動作確認の項目を、下の「PR 本文の更新」の手順で書き換える（実装に即した記述なので coordinator が書く。`/create-pr` は implement の時点のカードを写したきりのため）
+   - `前: fix` なら意味のカードを書き直す（`./meaning-card.md`。`round: fix-<巡>`。`前: fix-light` では書き直さない: 下の「軽い fix」）。HTML は html-view に `--no-open` を付けて作り（開かない）、パスを状態の表と受信箱に出す。書き直しで (b)(d)(e) が前のカードから変わったら、PR 本文のレビューで見てほしい点の (b) の項目（行番号は新しい HEAD で取り直す）・「前提」の項目・ケースの動作確認の項目を、下の「PR 本文の更新」の手順で書き換える（実装に即した記述なので coordinator が書く。`/create-pr` は implement の時点のカードを写したきりのため）
    - bot（Greptile など）を PR へのコメントで起動しない。checks は fix の巡ごとに入るので、起動すると巡の数だけ bot の課金が発生するため。bot が自動でレビューしていれば、その指摘を 3 で拾う
    - `## 運用の約束` に dispatch する workflow があれば、workflow ごとに `gh workflow run <ファイル名> --ref <ブランチ> --repo <段のリポジトリ>` を打ち、`gh api repos/<owner>/<repo>/actions/workflows/<ファイル名> --jq .name` で表示名を引いて checks の行の要約に控える（`gh pr checks` の `workflow` は表示名で、運用の約束に書くのはファイル名のため）
 2. **確かめる時**: pr の工程の 3 と同じ（出来事を 1 つ処理するたび・時間切れのたび・worker が 0 体でターンを終える前とユーザーの返事が来るたび。SKILL.md の 4）。判定が済むまで毎回 3〜4 を当てる
@@ -244,12 +244,12 @@ coordinator が PR 本文を書くときの手順（何を書くかの仕分け�
 
 `stack-pr-submit` の再実行は既存の PR の本文を上書きしない（タイトルだけを更新する）ので、ここで書き足した分は残る。
 
-### 節「意図した挙動・受け入れた残差」
+### 節「既知の軽い点」
 
-状態ファイルの `## 直さないと決めた指摘` に行を足したら、上の 1〜4 の手順で、その作業単位の PR 本文の節「意図した挙動・受け入れた残差」に 1 行足し、その行の「PR 本文」の列を `済み` にする。ただし、出どころが `推奨で進めた`（③の 3 段目）で「PR 本文」が `未（推奨）` の行は書かない。ユーザーが推奨どおりと確かめて `未` になった時点で書く（SKILL.md の 4 の「答えが出たら」。確かめていない判断を、人のレビュアーへの説明として残さないため）。人のレビュアーと外部のレビューの bot に、同じ指摘を繰り返させないための説明である（組み込みの `code-review` が PR 本文を読むかは確かめていないので、上の recheck の照合の代わりにはしない）。
+状態ファイルの `## 直さないと決めた指摘` に行を足したら、上の 1〜4 の手順で、その作業単位の PR 本文の節「既知の軽い点」に 1 行足し、その行の「PR 本文」の列を `済み` にする。ただし、出どころが `推奨で進めた`（③の 3 段目）で「PR 本文」が `未（推奨）` の行は書かない。ユーザーが推奨どおりと確かめて `未` になった時点で書く（SKILL.md の 4 の「答えが出たら」。確かめていない判断を、人のレビュアーへの説明として残さないため）。人のレビュアーと外部のレビューの bot に、同じ指摘を繰り返させないための説明である（組み込みの `code-review` が PR 本文を読むかは確かめていないので、上の recheck の照合の代わりにはしない）。
 
-- 節が無ければ、本文の末尾の署名（`🤖 Generated with` の行など）の前に `## 意図した挙動・受け入れた残差` を作る
-- 1 行に書くのは、どのコードの何についてか（`path` を含む）と、直さない理由だけ。状態ファイルの番号（`Q-<n>`・`K-<n>`）は書かない（PR の読者には意味が無い）
+- 節が無ければ、本文の末尾の署名（`🤖 Generated with` の行など）の前に `## 既知の軽い点` を作る。既存の PR に旧名の節（`## 意図した挙動・受け入れた残差`）があれば、見出しを書き換えずにその節に足す（既存の本文を変えないため）
+- 1 行の形は `` `path:L{n}` — <中身>。<直さない理由> ``（`../../create-pr/reference/pr-description-template.md` の「既知の軽い点」）。行番号は書く時点の HEAD で取り直す。書かないものは同じファイルの「書かないもの」に従う: 状態ファイルの番号（`Q-<n>`・`K-<n>`）、レビューの記号（`M-<n>` など）と巡の回数、誰が判断したか（coordinator・worker・ユーザー）。PR の読者には意味が無い
 - 直さないという判断は③か triage で済んでいるので、ここで書くことに改めて③は要らない
 - PR がまだ無い段（design・plan-lgtm の③で決まったものなど）は、pr の工程の後に、「PR 本文」が `未` の行をまとめて書く
 
@@ -266,7 +266,7 @@ checks の 5 の取り込みだけ（fix のコミットが base の merge だ�
 どちらの経路でも、次を同じく当てる。
 
 - この③の間は、作業単位を `fix: 判断待ち` にする。答えは、この節に従って処理する
-- 「完了にしてよい」は直さない判断なので、`tmp/fixes.md` の直す指摘を `## 直さないと決めた指摘` に 1 指摘 1 行で足す（出どころは指摘の元のもの — `review`・`recheck`・`外部（<アカウントか login>）<thread の URL>`、後の段から届いた指摘はその元 — で、`fix` という出どころは作らない。根拠は `Q-<n>`）。理由の欄には、新しいコミット無しの経路では worker の完了報告の対応不要の理由を、取り込みだけの経路では「base の取り込みで足りるとユーザーが判断（`Q-<n>`）」を写す（coordinator が理由を作文しない）。足したら「PR 本文の更新」の節「意図した挙動・受け入れた残差」に書く
+- 「完了にしてよい」は直さない判断なので、`tmp/fixes.md` の直す指摘を `## 直さないと決めた指摘` に 1 指摘 1 行で足す（出どころは指摘の元のもの — `review`・`recheck`・`外部（<アカウントか login>）<thread の URL>`、後の段から届いた指摘はその元 — で、`fix` という出どころは作らない。根拠は `Q-<n>`）。理由の欄には、新しいコミット無しの経路では worker の完了報告の対応不要の理由を、取り込みだけの経路では「base の取り込みで足りるとユーザーが判断（`Q-<n>`）」を写す（coordinator が理由を作文しない）。足したら「PR 本文の更新」の節「既知の軽い点」に書く
 - 同じ③に並べた checks の指摘のうち thread のもの（bot の P0/P1）は、答えを `## 工程の記録` の `### thread の判断` にラベル `fix（取り込みだけ）` で書き、「直さない」なら `## 直さないと決めた指摘` にも足す（書かないと、`完了` にする前の取り直しで同じ thread をもう一度聞く）。thread でない CI の失敗を残して「完了にしてよい」と答えたら、SKILL.md の 7 の 1 の報告の「CI を見ずに進めた」に出す。「fix を起動し直す」なら、checks の指摘も `tmp/fixes.md` に足して起動する
 - 「fix を起動し直す」は、起動する直前に「同時の上限」を当てる。試行が上限の 2 回を超えるときは、この③の答えをもって 1 回だけ足す（工程の記録の試行の番号は前と続けて数える）
 

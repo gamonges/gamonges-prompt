@@ -596,24 +596,18 @@ for _ in range(100):
     assert_has "ロック 離した後も前の節が残る" "$all" "## ask — "
     if [[ "$(ls tmp/report-*.md 2>/dev/null | wc -l | tr -d ' ')" == 1 ]]; then pass "ロック 離した後に rotate が退避した"; else fail "ロック rotate の退避: $(ls tmp)"; fi
 
-    # ---------------------------------------------------- summary・remote（C-9）
+    # ---------------------------------------------------- summary の削除・remote（C-9）
     new_repo || return
     ok_append implement
+    # PR 本文用の要約（--summary）は消した。オプションが戻ると公開の本文に工程の記録を出す経路が戻る
     er check --summary
-    assert_rc "summary そろっている rc=0" 0
-    assert_has "summary 工程の節の有無" "$OUT" "implement"
-    assert_has "summary コマンドと終了コード" "$OUT" "echo ok"
-    assert_has "summary 全文の場所" "$OUT" "tmp/report.md"
-    # grill は append でき、要約の工程の表（STANDARD）には出ない
+    assert_rc "summary 消したオプションは rc=2" 2
+    assert_has "summary rc=2 は未知のオプションの拒否" "$ERR" "unrecognized arguments: --summary"
+    # grill は append でき、標準の工程（STANDARD）には数えない
     er append --skill grill --artifact a.txt --no-cmd --claim "[Read] 試作 2 本を回した（tmp/proto/x-a-1.sh、rc=0）" --unverified なし
     assert_rc "append grill rc=0" 0
-    er check --summary
-    assert_rc "summary grill の節があっても rc=0" 0
-    assert_not_has "summary 工程の表に grill の行が無い" "$OUT" "| grill |"
-    sed -e 's/ → 終了コード 0$//' tmp/report.md >"$BASE/sm.tmp" && cp "$BASE/sm.tmp" tmp/report.md
-    er check --summary
-    assert_rc "summary 欠けがあると rc=1" 1
-    assert_has "summary 欠けも本文に出す" "$OUT" "欠け"
+    er check
+    assert_rc "check grill の節があっても rc=0" 0
     # remote
     new_repo || return
     ok_append implement
@@ -733,28 +727,6 @@ run_fix() {
     er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 --claim "[Read] x" --unverified なし
     assert_rc "verify 最後の記録どおりの 0 で PASS rc=0" 0
 
-    # ---------------------------------------------------- 要約の伏せ字（ステップ 3）
-    new_repo || return
-    er append --skill implement --artifact a.txt --cmd 'FOO_TOKEN=abc123 curl -H "Authorization: Bearer xyz" --password=p1 --api-key k2 https://u:pw9@example.com' --rc 0 --cmd "bash shared/scripts/tests/t.sh" --rc 0 --claim "[Read] x" --unverified なし
-    er check --summary
-    assert_rc "summary 伏せ字 rc=0" 0
-    local w
-    for w in abc123 xyz p1 k2 pw9; do assert_not_has "summary 伏せ字 $w が出ない" "$OUT" "$w"; done
-    assert_has "summary 伏せた旨の 1 行" "$OUT" "伏せた"
-    assert_has "summary 普通のコマンドはそのまま" "$OUT" "bash shared/scripts/tests/t.sh"
-    new_repo || return
-    er append --skill implement --artifact a.txt --cmd "bash shared/scripts/tests/t.sh" --rc 0 --claim "[Read] x" --unverified なし
-    er check --summary
-    assert_not_has "summary 秘密の無い要約に伏せた旨を出さない" "$OUT" "伏せた"
-    new_repo || return
-    er append --skill implement --artifact a.txt --cmd 'FOO_TOKEN=abc123 curl -H "Authorization: Bearer xyz" --password=p1 --api-key k2 https://u:pw9@example.com' --rc 0 --cmd "bash shared/scripts/tests/t.sh" --rc 0 --claim "[Read] x" --unverified なし
-    assert_has "summary 報告ファイル本体は伏せない" "$(cat tmp/report.md)" "abc123"
-    # 欠けの診断（終了コードの書式を崩した行）にも伏せ字がかかる
-    sed -e 's/ → 終了コード 0$//' tmp/report.md >"$BASE/f3.tmp" && cp "$BASE/f3.tmp" tmp/report.md
-    er check --summary
-    assert_rc "summary 欠けの経路 rc=1" 1
-    for w in abc123 xyz p1 k2 pw9; do assert_not_has "summary 欠けの経路でも $w が出ない" "$OUT" "$w"; done
-
     # ---------------------------------------------------- 節 0 個の --verify（ステップ 4）
     new_repo || return
     printf -- '---\ntype: Evidence Report\ntitle: x\ndescription: x\nstatus: stable\nbranch: feat/x\n---\n# 証拠の報告: x\n' >tmp/report.md
@@ -872,6 +844,68 @@ PYEOF
 # 壊れても何も失敗しない（skill の文言から CLI の呼び出しが落ちる・旧方式の判定が残る）ので、
 # 最も安い独立のガードとして、正典と CLI の名前の存在と、旧方式の語の不在だけを見る。手順の中身は見ない
 
+# 見出しの行（行全体の一致）から、次の同じ深さ以上の見出しの手前までを出す。節の外の同じ語に当たらないよう、節に絞って見るため
+section_of() {  # $1=ファイル $2=見出しの行頭（# の並びと空白を含む）
+    awk -v h="$2" '
+        index($0, h) == 1 && !on { on = 1; split(h, a, " "); lvl = length(a[1]); print; next }
+        on && /^#+ / { split($0, b, " "); if (length(b[1]) <= lvl) exit }
+        on { print }
+    ' "$1"
+}
+
+# PR 本文の雛形と、それを書く・読む手順の配線（レビュアー向けの本文。工程の記録を本文に出さない）
+pr_description_wiring() {
+    local tpl="$SK/create-pr/reference/pr-description-template.md" cp="$SK/create-pr/SKILL.md" sec line
+    assert_not_has "create-pr の雛形に Verification が無い" "$(cat "$tpl")" "## Verification"
+    assert_not_has "create-pr の雛形が CLI の名前を書かない" "$(cat "$tpl")" "evidence-report.py"
+    # 冒頭の 3 つと新しい欄。見出しと枠は行全体で、本文の行は行頭で縛る（1 か所消したら落ちるように）
+    for line in "> [!IMPORTANT]" "> **レビューで見てほしい点**" "## 既知の軽い点"; do
+        if grep -q -x -F -e "$line" "$tpl"; then pass "雛形の行: $line"; else fail "雛形に $line の行が無い"; fi
+    done
+    for line in "**要するに**: " "**読む順番**:" "- **テストで確かめたこと**:"; do
+        if grep -q -F -e "$line" <(cut -c1-"${#line}" "$tpl"); then pass "雛形の行頭: $line"; else fail "雛形に $line で始まる行が無い"; fi
+    done
+    # 4.5.5 は報告ファイルの検査をゲートとして持つ（Phase 6 の check --remote に当たらないよう節に絞る）
+    sec="$(section_of "$cp" "#### 4.5.5")"
+    assert_has "create-pr 4.5.5 が報告ファイルの検査の節" "$(printf '%s\n' "$sec" | head -1)" "報告ファイルの検査"
+    if printf '%s\n' "$sec" | grep -F -e 'evidence-report.py check' | grep -v -e '--summary' -e '--remote' | grep -q .; then
+        pass "create-pr 4.5.5 が要約なしの check を回す"
+    else
+        fail "create-pr 4.5.5 に要約なしの evidence-report.py check の行が無い"
+    fi
+    assert_has "create-pr 4.5.5 が rc=1 を確かめる" "$sec" "rc=1"
+    assert_has "create-pr 4.5.5 が rc=3 を確かめる" "$sec" "rc=3"
+    assert_has "create-pr 4.5.5 が push を確かめる" "$sec" "@{u}"
+    assert_has "series-format の表が details に畳まれる" "$(grep -x -F -e '<details><summary>この対応の PR の一覧</summary>' "$SK/series-sync/reference/series-format.md")" "<details>"
+    # 図と凡例は畳まない（全体を掴む入口なので開かずに見える）。完成形の例で、mermaid の囲みと凡例が details より前にある
+    local sf="$SK/series-sync/reference/series-format.md" ld lm ll
+    ld="$(grep -n -x -F -e '<details><summary>この対応の PR の一覧</summary>' "$sf" | head -1 | cut -d: -f1)"
+    lm="$(grep -n -x -F -e '```mermaid' "$sf" | head -1 | cut -d: -f1)"
+    ll="$(grep -n -F -e '**この PR（{{this}}）が担う部分を黄色で示しています。**' "$sf" | head -1 | cut -d: -f1)"
+    if [[ -n "$ld" && -n "$lm" && -n "$ll" && "$lm" -lt "$ld" && "$ll" -lt "$ld" ]]; then pass "series-format の図と凡例は details の外"; else fail "series-format の図（L${lm}）・凡例（L${ll}）が details（L${ld}）より前にない"; fi
+    assert_has "meaning-card の (b) を create-pr が写す" "$(grep -F -e '/create-pr` が PR 本文に写す' "$SK/series-run/reference/meaning-card.md")" "(b)"
+    local rp; rp="$(cat "$SK/brief/reference/report.md")"
+    assert_not_has "report.md に --summary が無い" "$rp" "--summary"
+    assert_has "report.md が主張に秘密を書かないと書く" "$rp" "主張・未確認には秘密を書かない"
+    assert_has "report.md が remote の時間切れを書く" "$rp" "EVIDENCE_REPORT_REMOTE_TIMEOUT"
+    # 既知の軽い点: fix-plan の印 → implement の Phase 7.5 → PR 本文。series-run の節も同じ名前
+    if grep -q -x -F -e "## 直さないと決めた指摘" "$SK/fix/reference/fix-plan-template.md"; then pass "fix-plan の雛形に直さないと決めた指摘の節"; else fail "fix-plan の雛形に ## 直さないと決めた指摘 の行が無い"; fi
+    sec="$(section_of "$SK/implement/SKILL.md" "### Phase 7.5")"
+    for line in "fix-plan.md" "series:" "@{u}" "## 既知の軽い点" "PR 本文の更新"; do
+        assert_has "implement の Phase 7.5 が $line を見る" "$sec" "$line"
+    done
+    assert_has "stage-type に既知の軽い点の節" "$(cat "$SK/series-run/reference/stage-type.md")" "### 節「既知の軽い点」"
+    # 旧い節名は、既存の PR の本文に足す互換の 1 行にだけ残る（範囲は skill。このテスト自身の文字列を数えない）
+    local old="意図した挙動""・受け入れた残差" hits
+    hits="$(grep -rn -F -e "$old" "$SK")"
+    if [[ "$(printf '%s' "$hits" | grep -c .)" == 1 && "$hits" == "$SK/series-run/reference/stage-type.md:"*"既存の PR"* ]]; then
+        pass "旧い節名は stage-type の互換の 1 行だけ"
+    else
+        fail "旧い節名の残り: $(printf '%s' "$hits" | grep -c .) 件"
+    fi
+    assert_has "stage-type のカードの書き直しが (b) も反映する" "$(grep -F -e '意味のカードを書き直す' "$SK/series-run/reference/stage-type.md")" "(b)"
+}
+
 wiring() {
     LABEL="配線 "
     local f
@@ -888,7 +922,7 @@ wiring() {
         assert_not_has "$f に「計画より新しい」の判定が残っていない" "$(cat "$SK/$f")" "plan-review.md が計画より新しい"
     done
     assert_not_has "stage-type の plan-lgtm の行に旧判定が残っていない" "$(grep '^| plan-lgtm |' "$SK/series-run/reference/stage-type.md")" "plan.md より新しい"
-    assert_has "create-pr が check --summary を回す" "$(cat "$SK/create-pr/SKILL.md")" "check --summary"
+    assert_not_has "create-pr が check --summary を回さない" "$(cat "$SK/create-pr/SKILL.md")" "check --summary"
     assert_has "create-pr が check --remote を回す" "$(cat "$SK/create-pr/SKILL.md")" "check --remote"
     # 試作の正典・4 問・reframe への参照（D-5・D-7・D-8）。参照元のディレクトリから解いたパスが実在する（壊れても何も失敗しない配線）
     local pair src ref
@@ -915,15 +949,15 @@ wiring() {
     assert_has "report.md が grill の例外を書く" "$(cat "$SK/brief/reference/report.md")" "grill だけは、append の rc が 0 以外"
     assert_has "report.md の grill の例外は止めず問いも足さない" "$(cat "$SK/brief/reference/report.md")" "でも止めず、問いも足さない"
     assert_has "grill が rc≠0 でも止めず問いも足さない" "$(cat "$SK/grill/SKILL.md")" "でも止めず問いも足さず、「証拠の節を書けなかった"
-    assert_has "create-pr の雛形に Verification" "$(cat "$SK/create-pr/reference/pr-description-template.md")" "## Verification"
+    pr_description_wiring
     assert_has "正典がスクリプトの存在の確認を書く" "$(cat "$SK/brief/reference/report.md")" "test -f ~/.claude/scripts/evidence-report.py"
     # CLI を呼ぶすべての skill が、呼ぶ前の存在の確認と、正典の終了コードの表を書く
     # （書き漏れると、無いスクリプトの rc=2 を引数不正と取り違えるか、rc=3・5 を「LGTM なし」で続ける）
     local caller rel
     while IFS= read -r caller; do
         rel="${caller#"$SK"/}"
-        # 検証役への依頼文・worker の指示書・PR 本文の雛形は skill の手順ではない（CLI の名前を書くだけ）
-        [[ "$rel" == brief/reference/verify-request.md || "$rel" == brief/reference/worker-request.md || "$rel" == create-pr/reference/pr-description-template.md ]] && continue
+        # 検証役への依頼文・worker の指示書は skill の手順ではない（CLI の名前を書くだけ）
+        [[ "$rel" == brief/reference/verify-request.md || "$rel" == brief/reference/worker-request.md ]] && continue
         assert_has "$rel が呼ぶ前に CLI の存在を確かめる" "$(cat "$caller")" "test -f ~/.claude/scripts/evidence-report.py"
         [[ "$rel" == brief/reference/report.md ]] && continue
         if grep -q -E '終了コードの(表|扱いは正典の表)' "$caller"; then pass "$rel が正典の終了コードの表に従う"; else fail "$rel が正典の終了コードの表を参照していない"; fi
