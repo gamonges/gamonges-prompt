@@ -109,6 +109,7 @@ bash shared/scripts/tests/test-knowledge.sh      # knowledge.py の規則・目�
 bash shared/scripts/tests/test-series-inbox.sh   # series-run の横断の受信箱の挙動（SERIES_RUN_STATE_DIR。python3 と /usr/bin/python3）。series_inbox.py を編集したら
 bash shared/scripts/tests/test-review-to-atlas-notes.sh  # review-to-atlas-notes.py の挙動（偽の gh・偽の atlas-notes。python3 と /usr/bin/python3）。スクリプトを編集したら
 bash shared/scripts/tests/test-disk-cleanup.sh   # disk-cleanup.sh の挙動（偽のコマンド。/bin/bash 3.2 でも）。disk-cleanup.sh を編集したら
+bash shared/scripts/tests/test-kaizen-registry.sh  # 有効性の確認の登録簿の CLI（kaizen-registry.py。偽の git repo。python3 と /usr/bin/python3）とセッション開始の表示の hook。CLI・hook・正典（series-retro/reference/registry.md）を編集したら
 bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル検査の hook（偽の gh・実物と同じ構成の偽のロック。/bin/bash 3.2）。hook-pr-local-checks.sh を編集したら
 bash shared/scripts/tests/test-heavy-lock.sh     # マシン全体の重い処理のロック（偽の処理 sleep・repo 側のロックと同じ取り方の偽の持ち主）。heavy-lock.sh を編集したら
 bash shared/scripts/tests/test-pr-explain-overview.sh  # pr-explain の図解の流し込み（埋め込みのエスケープ・データの検証。python3 と /usr/bin/python3）。render_overview.py か図解の雛形を編集したら
@@ -275,6 +276,14 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 - **設定の値の注意**: 値の中の ` #` 以降はコメントとして落ちる（コマンドに ` #` を含めない）
 - **既知の制限**: `-p`（print）のセッションでは hook が終わるまでツールの結果が返らない（実測。対話のセッションと `--input-format stream-json` の Orca の worker はすぐ返る）。Codex は async の hook を同期で走らせるので、入力に `turn_id` があれば何もしない。Orca のプロファイルの settings.json（通常のファイル）への反映は install の後
 - **入れたら**: Codex の hooks.json の PostToolUse の自前グループに 1 本増える（グループの数は変わらない）。Codex では何もしない hook なので、`/hooks` で信頼しなくてもよい（未信頼の hook はスキップされるだけで、動いても入力に `turn_id` があれば即 exit 0 する）
+
+### 有効性の確認の登録簿（期間を置いた計測）
+
+振り返り（`/series-retro`）で採った処置のうち、期間を置かないと効いたか分からないもの（「次の 5 本の worktree で 0 件」など）を、登録簿 1 つに載せて手放す。書式・状態・読み手の契約の正典は `shared/skills/series-retro/reference/registry.md`、書き手は `shared/scripts/kaizen-registry.py`（install 先は `~/.claude/scripts/`）だけ。
+
+- **置き場**: 行に製品の固有名が入るので、この repo にはコミットしない。非公開の作業 repo のメインのチェックアウトに置き、その repo にコミットする。パスは `~/.zshrc` で `export KAIZEN_REGISTRY=<絶対パス>`（コミットするブランチは `KAIZEN_REGISTRY_BRANCH`、既定 `main`）。未設定の環境では表示も登録もしない。hook には Claude Code・Codex を起動したプロセスの環境が渡るので、`~/.zshrc` を読まない起動経路（GUI のランチャー・別のプロファイル）では届かず、未設定と同じく黙る。届いているかはセッションの中で `echo $KAIZEN_REGISTRY` で確かめる
+- **セッション開始の表示**: `hook-kaizen-due.sh`（SessionStart）が、確認日に届いた行・期日を過ぎた行の件数と先頭 3 件を知らせる。登録簿は書き換えない。壊れた登録簿は「読めない」の 1 行を出す
+- **入れたら**: Codex の hooks.json の SessionStart の自前グループに 1 本増える（グループの数は変わらないので、Orca・Muxy の位置は動かない）。Codex の `/hooks` で新しい 1 本を信頼する
 
 ### 重い処理のロック（マシン全体で 1 本）
 
