@@ -1031,7 +1031,9 @@ wiring() {
     for pair in "ask/SKILL.md|../brief/reference/prototype.md" "grill/SKILL.md|../brief/reference/prototype.md" \
         "design/SKILL.md|../brief/reference/prototype.md" "sharpen/SKILL.md|../brief/reference/prototype.md" \
         "reframe/SKILL.md|../brief/reference/prototype.md" "ask/SKILL.md|../sharpen/SKILL.md" \
-        "brief/reference/modes/concept.md|../../../reframe/SKILL.md"; do
+        "brief/reference/modes/concept.md|../../../reframe/SKILL.md" "ask/SKILL.md|../reframe/SKILL.md" \
+        "grill/SKILL.md|../brief/reference/goal-first.md" "design/SKILL.md|../brief/reference/goal-first.md" \
+        "design/reference/plan-template.md|../../brief/reference/goal-first.md"; do
         src="${pair%%|*}"; ref="${pair#*|}"
         assert_has "$src が $ref を指す" "$(cat "$SK/$src")" "$ref"
         if [[ -f "$(dirname "$SK/$src")/$ref" ]]; then pass "$src から $ref が解ける"; else fail "$src から $ref が解けない"; fi
@@ -1042,6 +1044,26 @@ wiring() {
     if [[ "$(count_outside_fence "$SK/sharpen/SKILL.md" "## 4 問")" == 1 ]]; then pass "sharpen が 4 問の節を持つ（フェンスの外の見出し）"; else fail "sharpen のフェンスの外に ## 4 問 の見出しが 1 つでない"; fi
     assert_has "ask が事実確認型にも毎回当てると書く" "$(cat "$SK/ask/SKILL.md")" "事実確認型の軽い問いにも毎回当てる"
     assert_has "design が ask の 4 問の出典を書く" "$(cat "$SK/design/SKILL.md")" "（ask の 4 問から）"
+    # reframe を ask で毎回当てる（工程の中では正典の節をパスで読み、subagent に渡す）。concept の観点の reframe は同じ 1 本で満たす
+    if grep -q -x -F -e "## 専門用語と隣の分野" "$SK/ask/SKILL.md"; then pass "ask が reframe の答えの節を書く（雛形の行）"; else fail "ask の雛形に ## 専門用語と隣の分野 の行が無い"; fi
+    assert_has "ask が reframe も毎回当てると書く" "$(cat "$SK/ask/SKILL.md")" "reframe も毎回当てる"
+    assert_has "ask がリンクを確かめられない経路の出力を書く" "$(cat "$SK/ask/SKILL.md")" "リンク未確認"
+    assert_has "concept の観点が ask の 1 本で満たすと書く" "$(cat "$SK/brief/reference/modes/concept.md")" "ask の reframe の 1 本"
+    # 目的と方向（goal-first.md）。grill は手順 2 と resume の照合の 2 か所、design はフェーズ 1、plan は必須の節
+    if grep -q -x -F -e "## 目的と方向" "$SK/design/reference/plan-template.md"; then pass "plan-template が ## 目的と方向 の節を持つ"; else fail "plan-template に ## 目的と方向 の行が無い"; fi
+    # 「2. 」で始まる行は Phase 0 の判定の帰結にもあるので、ワークフローの節の中の手順 2 に絞る
+    assert_has "grill の手順 2 が根の分岐の未決の語を書く" \
+        "$(awk '/^## ワークフロー/{f=1; next} f && /^## /{f=0} f && /^2\. /' "$SK/grill/SKILL.md")" "目的と方向の比較が無い"
+    assert_has "grill の resume の照合が根の分岐の未決の語を書く" \
+        "$(awk '/^\*\*resume での状態の決定の照合\*\*/{f=1} /^## コア原則/{f=0} f' "$SK/grill/SKILL.md")" "目的と方向の比較が無い"
+    assert_has "design のフェーズ 1 が目的と方向を立てる" \
+        "$(awk '/^### フェーズ 1:/{f=1; print; next} f && /^###/{f=0} f' "$SK/design/SKILL.md")" "目的と方向"
+    # sharpen・reframe はモデルから呼べる（frontmatter だけを見る。本文に語があっても反応しない）。openai.yaml の不在は verify-skills の check 9 が組みで見る
+    local fm_skill
+    for fm_skill in sharpen reframe; do
+        assert_not_has "$fm_skill の frontmatter に disable-model-invocation が無い" \
+            "$(awk 'NR==1 && /^---$/{f=1; next} f && /^---$/{exit} f' "$SK/$fm_skill/SKILL.md")" "disable-model-invocation"
+    done
     # reframe は自身で試作せず、試作して確かめる候補を添える（/reframe は会話に返すだけ）。手順 4 の行で見る
     local rf4; rf4="$(grep -F -e '4. **書き直し**' "$SK/reframe/SKILL.md")"
     assert_has "reframe の手順 4 が試作の候補を添える" "$rf4" "試作して確かめる候補"
