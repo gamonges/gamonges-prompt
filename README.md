@@ -287,6 +287,21 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 - **セッション開始の表示**: `hook-kaizen-due.sh`（SessionStart）が、確認日に届いた行・期日を過ぎた行の件数と先頭 3 件を知らせる。登録簿は書き換えない。壊れた登録簿は「読めない」の 1 行を出す
 - **入れたら**: Codex の hooks.json の SessionStart の自前グループに 1 本増える（グループの数は変わらないので、Orca・Muxy の位置は動かない）。Codex の `/hooks` で新しい 1 本を信頼する
 
+### worker の起動の検査（手書きの指示書・段 P を飛ばした PR の後）
+
+Kaka の worker の手順（`worker-spec.py` の context・spec・gate・verify-spec。手順書は `shared/skills/brief/reference/worker-launch.md`）を、注意書きでなく仕組みで守らせる。`hook-require-worker-spec.sh`（PreToolUse・matcher `Bash`）が `orchestration worker-start` の `--spec-file` を `worker-spec.py launch-check` に通し、通らなければ deny して、回すべき手順を理由に出す。
+
+- **止めるもの**: 印の行（`<!-- worker-spec: … -->`）も段 P の依頼文の形（雛形の 1 文目）も無い指示書（手書き）／印の worktree と違う起動先（`--worktree` が `path:<印の worktree>` でない）／段 P の PASS が今の HEAD に届いていない PR の後の指示書（`evidence-report.py check --verify-pr`）。PR の後の指示書は `worker-spec.py spec` も同じ前提で作らない
+- **通すもの**: CLI が書いた指示書・段 P の依頼文（印が無くても形で見分ける。起動先は照合しない）・インラインの `--spec`（series-run・短い依頼）・`--task`・`--retry-of`
+- **段 P の前提（`--verify-pr`）**: 最後の verify が PASS、確かめた範囲が崩れていない、範囲と verify の間に節が無い、verify の後の最初の節が無ければ HEAD が同じ・review なら HEAD が祖先・それ以外なら止める。PR の後の巡は必ず review から始まるので、段 P の直後の節で「PR の後の巡」と「段 P の後の PR の前の直し」を分ける。`--verify` をそのまま使うと 2 巡目の PR の後を止める（段 P の後の節を欠けにするため）
+- **語の分割は shlex**。引用の中の語は 1 語になるので、インラインの依頼の本文や検索の引数の中の `--spec-file` は当たらない。コマンド置換の中は引用の中でも読み直す。コマンド名（`orca`・変数・絶対パス）と場所（cd の後か）は見ない
+- **`--spec-file` は絶対パスだけ**（`~`・`$HOME` は展開する）。相対パスは cd の後に別の場所で解決されうるので止める。`-`（標準入力）は中身を読めないので止める。`$` を含む値は、その名前のファイルが在れば検査し、無ければ止める（CLI の出力名は `$` を含みえて単引用される）
+- **fail-closed**: `worker-spec.py` が無い・python3 が落ちた・閉じない引用は deny。足切りで `worker-start` と `--spec-file` を含むコマンドだけが来るので、開くと検査が黙って消える方が高くつく
+- **create-pr は変えない**: オーナーが直接動かす `/create-pr` は段 P を通さない。Kaka の流れを見分ける印が repo の中に無いので、段 P の強制は PR の後の指示書の作成と起動で行う
+- **既知の抜け道**: インラインの `--spec "$(cat 指示書)"`・Bash 以外からの起動・印の行の写し（PR の前の指示書は印の形だけを見る。消えた worktree の指示書もあるため中身を実物と突き合わせない）・review の節の後の無関係なコミット（節に HEAD が無く由来を辿れない。PR の後の変更は段 P の対象外で、gate の `--remote` と PR のレビューが見る）
+- **既知の誤検出**: ヒアドキュメントの本文に例として書いた `orca orchestration worker-start --spec-file <相対パス>` も止まる（本文がシェルに渡るかを区別しない）。文書はファイルの編集ツールで書く
+- **入れたら**: Codex の hooks.json の PreToolUse の自前グループに 1 本増える。Codex の `/hooks` で新しい 1 本を信頼する。Orca のプロファイルの settings.json（`~/Library/Application Support/orca/claude-profiles/*/home/settings.json`）は `hooks` のキーを `~/.claude/settings.json` から同期するので、Kaka のセッションを開き直して入ったことを確かめる
+
 ### 重い処理のロック（マシン全体で 1 本）
 
 型検査・vitest・build・cdk の synth などメモリを大量に使う処理が、worktree・セッションをまたいで同時に走ると PC が落ちる。`heavy-lock.sh` がマシン全体で枠（既定 1 本）を取って子として流し、`hook-require-heavy-lock.sh`（PreToolUse・matcher `Bash`）が、設定に書いた重いコマンドをロックの外で流そうとした Bash を deny して、ロックで包んだコマンドを案内する。

@@ -87,6 +87,8 @@ export OTEL_EXPORTER_OTLP_HEADERS="DD-API-KEY=$CLAUDE_CODE_TELEMETRY_DD_API_KEY"
 
 `hook-require-heavy-lock.sh`（PreToolUse / Bash）: 重い処理をマシン全体のロックの外で流す Bash を `deny` する。判断（自動で包まない・包めるものを絞る・python3 の失敗で開く・末尾に足した）は README の「重い処理のロック」
 
+`hook-require-worker-spec.sh`（PreToolUse / Bash）: worker-start の手書きの指示書と、段 P を飛ばした PR の後の指示書を `deny` する。判断（`--spec-file` だけ・fail-closed・create-pr は変えない・抜け道）は README の「worker の起動の検査」
+
 ### hook の判断記録（Codex）
 
 `~/.codex/hooks.json` の自前エントリ（command が `/.claude/scripts/` を含む hook）は、`claude/settings.json` から生成する。定義の正本は 1 か所。

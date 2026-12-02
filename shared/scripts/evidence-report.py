@@ -8,7 +8,7 @@
                                [--claim "<[Read]|[grep]|[subagent]|[推測]> <文>"]... [--unverified <文>]...
                                [--title <題名>] [--plan <p> [--plan-hash <h>]] [--run <ID>]
                                [--verdict <値>] [--head <SHA> --range <k> --range-hash <h>]
-    evidence-report.py check   [--require a,b] [--verify] [--remote]
+    evidence-report.py check   [--require a,b] [--verify] [--verify-pr] [--remote]
     evidence-report.py verdict --skill review-plan --plan <p> --run <ID> [--plan-hash <h>]
     evidence-report.py verdict --skill plan-lgtm --plan <p> [--plan-hash <h>] [--after <ISO 8601>]
     evidence-report.py hash    --plan <p>
@@ -573,20 +573,62 @@ def verify_problems(sections, root):
     now = head_of(root)
     if h != now:
         out.append("段 P の HEAD（{}）が今の HEAD（{}）と違う。段 P の後に変更がある".format((h or "")[:12], now[:12]))
-    k, rh = range_of(last)
-    if k is None or k > idx[-1]:
-        out.append("段 P の確かめた範囲を読めない")
-    elif range_hash(sections, k) != rh:
-        out.append("段 P の確かめた範囲（節 1〜{}）の中身が、段 P の後に書き換わった".format(k))
-    else:
-        ran = {c for _, c, _ in recorded_cmds([last])}
-        need = [c for sk, c, _ in recorded_cmds(sections[:k]) if sk in ("implement", "fix-lgtm-implement")]
-        missing = [c for c in dict.fromkeys(need) if c not in ran]
-        if missing:
-            out.append("段 P で回していないコマンドがある（{}）".format("、".join(missing)))
+    k, problems = range_problems(sections, idx[-1])
+    out += problems
+    if k is not None:
         after = [s for s in sections[k:] if s["skill"] != "verify"]
         if after:
             out.append("段 P の後に証拠の節が足された（{}）。段 P をやり直す".format(", ".join(s["skill"] or "?" for s in after)))
+    return out
+
+
+def range_problems(sections, v):
+    """最後の verify の節（位置 v）が確かめた範囲 k と、範囲の検査の欠け。範囲を読めない・中身が変わったなら k は None"""
+    last = sections[v]
+    k, rh = range_of(last)
+    if k is None or k > v:
+        return None, ["段 P の確かめた範囲を読めない"]
+    if range_hash(sections, k) != rh:
+        return None, ["段 P の確かめた範囲（節 1〜{}）の中身が、段 P の後に書き換わった".format(k)]
+    ran = {c for _, c, _ in recorded_cmds([last])}
+    need = [c for sk, c, _ in recorded_cmds(sections[:k]) if sk in ("implement", "fix-lgtm-implement")]
+    missing = [c for c in dict.fromkeys(need) if c not in ran]
+    return k, ["段 P で回していないコマンドがある（{}）".format("、".join(missing))] if missing else []
+
+
+def verify_pr_problems(sections, root):
+    """PR の後の工程の前提: 段 P の PASS が今の HEAD に届いているか（worker-spec.py の spec・launch-check が呼ぶ）。
+    PR の後の巡は必ず review から始まるので、段 P の直後の節で「PR の後の巡」と「段 P の後の PR の前の直し」を分ける"""
+    idx = [i for i, s in enumerate(sections) if s["skill"] == "verify"]
+    if not idx:
+        return ["段 P の節（verify）が無い"]
+    v = idx[-1]
+    last = sections[v]
+    out = []
+    verdict = last["fields"].get("判定", {}).get("value")
+    if verdict != "PASS":
+        out.append("段 P の判定が PASS でない（{}）".format(verdict))
+    k, problems = range_problems(sections, v)
+    out += problems
+    if k is not None:
+        # append は範囲の hash が合えば、範囲を取った後に足された節があっても書ける。その節は段 P が見ていない
+        between = [s for s in sections[k:v] if s["skill"] != "verify"]
+        if between:
+            out.append("段 P の確かめた範囲の後、段 P の前に証拠の節が足された（{}）。段 P をやり直す".format(
+                ", ".join(s["skill"] or "?" for s in between)))
+    h = last["fields"].get("HEAD", {}).get("value") or ""
+    now = head_of(root)
+    nxt = [s for s in sections[v + 1:] if s["skill"] != "verify"][:1]
+    if not nxt:
+        if h != now:
+            out.append("段 P の HEAD（{}）が今の HEAD（{}）と違う。段 P の後に変更がある".format(h[:12], now[:12]))
+    elif nxt[0]["skill"] == "review":
+        # 2 巡目以降の PR の後は fix で HEAD が進む。段 P の版から辿れればよい（SHA が無い rc=128 も止める側）
+        rc, _ = git(root, "merge-base", "--is-ancestor", h, now) if re.fullmatch(r"[0-9a-f]{40}", h) else (1, "")
+        if rc != 0:
+            out.append("段 P の HEAD（{}）が今の HEAD（{}）の祖先でない（または SHA が無い）".format(h[:12], now[:12]))
+    else:
+        out.append("段 P の後に PR の前の工程の節（{}）がある。段 P をやり直す".format(nxt[0]["skill"] or "?"))
     return out
 
 
@@ -673,6 +715,8 @@ def cmd_check(a):
                 problems.append("{} の対象の計画が {}（{} のはず）".format(st, got or "なし", want))
         if a.verify and exists:
             problems += verify_problems(sections, root)
+        if a.verify_pr and exists:
+            problems += verify_pr_problems(sections, root)
     if a.remote:
         # ネットワーク待ちの間に append・rotate を待たせないよう、ロックの外で呼ぶ（読むのは git の refs だけ）
         problems += remote_problems(root)
@@ -806,6 +850,7 @@ def main(argv):
     cp.add_argument("--after")
     cp.add_argument("--require-lgtm", action="append")
     cp.add_argument("--verify", action="store_true")
+    cp.add_argument("--verify-pr", action="store_true")
     cp.add_argument("--remote", action="store_true")
 
     vp = sub.add_parser("verdict")

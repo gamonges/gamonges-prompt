@@ -4,7 +4,7 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 
 使う CLI は 2 つ。
 
-- `~/.claude/scripts/worker-spec.py`: 指示書・context.md・段 P の依頼文を書き、指示書の工程で証拠を検査する（`gate`）
+- `~/.claude/scripts/worker-spec.py`: 指示書・context.md・段 P の依頼文を書き、指示書の工程で証拠を検査する（`gate`）。起動の前の hook が呼ぶ `launch-check` もある（下の「起動の検査」）
 - `~/.claude/scripts/evidence-report.py`: 報告ファイル（`tmp/report.md`）の CLI。正典は `./report.md`
 
 どちらも orca・gh を叩かない。stdout に出たコマンドを Kaka が回す。
@@ -25,7 +25,7 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 | 1 | 欠け（必須欄が空・common.md が 0 項目・gate で工程の節が無い・plan-lgtm／fix-lgtm-implement の判定が LGTM でない・対象の計画が違う・未コミット・未 push） | `欠け:` | gate なら欠けを添えて worker に戻す。spec・context なら値を足して回し直す |
 | 2 | 引数不正（工程の並び・push の行・空白を含むパス・短い SHA・印の壊れた指示書・外部の情報の書式／host／秘密／置き場など） | `引数:` | 止めて理由を読む。並びを変えて通すときは、オーナーの工程の規則（`memory/dev-cycle.md`）に合うかを先に確かめる |
 | 3 | 書き出し先が既にある（起動時に固定する。上書きしない） | `既にある:` | spec・verify-spec は新しい `--out` で書く（前の指示書は消さない。gate が読む）。context は既にある `tmp/context.md` を読んで足りるか確かめ、足りなければ worktree を作り直す（書き先が固定なので、別のパスには書けない） |
-| 4 | 前提が成り立たない（雛形・禁止事項のファイルが無い・雛形に `既知の前提` が無いのに外部の情報を渡した・起動先の前提・段 P の版が固まっていない） | `前提:` | 止めて理由を読む。起動先を選び直すか、worker に戻す |
+| 4 | 前提が成り立たない（雛形・禁止事項のファイルが無い・雛形に `既知の前提` が無いのに外部の情報を渡した・起動先の前提・PR の後の並びで段 P の PASS が無い・段 P の版が固まっていない） | `前提:` | 止めて理由を読む。起動先を選び直すか、worker に戻す |
 | 5 | 想定外 | `想定外:` | 止めて報告する |
 
 **gate だけは例外**: 中で回す `evidence-report.py check` の rc が 0・1 以外なら、その rc をそのまま返す。gate の rc=3 は「別のブランチの報告ファイル」（前の作業の残骸。`./report.md` の「題材の鍵」の手順で退避かキャンセルを確かめる）、rc=4 は evidence-report.py の前提（`--since` が節の数より大きい＝報告ファイルが退避・差し替えされた・`git ls-remote` の失敗など。止めて報告する）。上の表の「既にある」と取り違えない
@@ -39,7 +39,7 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 | ask・design | 新しく作る（`orca worktree create --repo … --name … [--base-branch …] --json`。`--agent` は付けない） | `tmp/context.md` がある（下の 2 で書く） |
 | plan-lgtm | 前の工程を回した worktree | `tmp/plan.md` がある |
 | implement | 前の工程を回した worktree | `tmp/plan.md` があり、今の計画に plan-lgtm の LGTM がある。implement を回し直すなら plan-lgtm から（`--steps plan-lgtm,implement`。implement が計画のチェックボックスを書き換えるので、LGTM の hash と合わなくなる） |
-| review・fix-lgtm-implement（PR の後） | PR のブランチの worktree | ブランチが `--pr-branch`、HEAD が `--pr-head` と同じ（`gh pr view <番号> --json headRefOid --jq .headRefOid` で取って渡す） |
+| review・fix-lgtm-implement（PR の後） | PR のブランチの worktree | ブランチが `--pr-branch`、HEAD が `--pr-head` と同じ（`gh pr view <番号> --json headRefOid --jq .headRefOid` で取って渡す）。報告ファイルの段 P の PASS が今の HEAD に届いている（`evidence-report.py check --verify-pr`。段 P の後の最初の節が無ければ HEAD が同じ、review なら HEAD が祖先。段 P を飛ばした PR の後の指示書は作らない） |
 
 工程の並びは、正しい順（ask → design → plan-lgtm → implement → review → fix-lgtm-implement）の中で途中を抜かない並びだけを書ける。先頭から始めなくても、途中で切ってもよい。PR の前（implement まで）と後（review から）はまたげない（PR の作成にオーナーの /create-pr が挟まるため）。
 
@@ -99,6 +99,7 @@ python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指�
 - 完了条件の 4 問目: 結果の正しさを示すもの（エージェントでも人でもない判定。テスト・実測・外部の判定など。`/sharpen` の 4 問の 4 問目）を思いついたときだけ `--done` に書く。4 問を Kaka が毎回通すことはしない（worker の ask が毎回当てる）
 - `spec` は印の行に、起動時の報告ファイルの節の数（`since`）とその範囲の hash（`since_hash`。`evidence-report.py range` の値）、起動の時刻（`started`）、起動時のブランチ（`branch`）を自動で書く（4 の gate が、起動の後の節だけで工程を数え、報告ファイルの差し替えとブランチの切り替えを見つけるため。手で書かない）
 - stdout の `orca orchestration worker-start --spec-file … --worktree path:… --agent <agent>` で起こす
+- **起動の検査**: PreToolUse の hook（`hook-require-worker-spec.sh`）が、Bash の `orchestration worker-start` の `--spec-file` を `python3 ~/.claude/scripts/worker-spec.py launch-check --spec-file <指示書> --launch-worktree <path: の値>` に通す。印の行も段 P の依頼文の形も無い指示書（手書き）・印と違う起動先（`--worktree` が `path:<印の worktree>` でない）・段 P の PASS が今の HEAD に届いていない PR の後の指示書は deny され、理由に回すべき手順が出る。`--spec-file` は stdout のとおり絶対パスで渡す（相対パス・`-` は止まる）。インラインの `--spec` と `--task`・`--retry-of` は検査しない。launch-check の rc は hook が読む（0 以外は deny。1 は欠け、2 は印の壊れ、4 は指示書・印の worktree が無いか段 P を確かめられない）
 
 ### 禁止事項のファイル（Kaka が作る）
 
@@ -137,6 +138,7 @@ python3 ~/.claude/scripts/worker-spec.py verify-spec --worktree <書いた側の
 - 未コミット・未追跡の変更がある・detached・報告ファイルが無いときは rc=4（検証する版が固まっていない。worker に戻す）
 - 依頼文（`./verify-request.md` を埋めたもの）を書き、stdout に起動の 2 つのコマンドと、その間の head の確認を出す。`orca worktree create --repo path:<メインチェックアウト> --base-branch <SHA>` で作り、応答の `head` が SHA と一致することを確かめてから `worker-start` で起こす
 - 検証役の報告の後に `python3 ~/.claude/scripts/evidence-report.py check --verify --file <書いた側の worktree>/tmp/report.md`。rc=0（PASS）ならオーナーに /create-pr を頼む。FAIL・欠けなら書いた側に戻す（段 P の中身は `./report.md` の「段 P」）
+- 段 P を飛ばして PR の後へ進めない: PR の後の並びの `spec` は段 P の PASS が無ければ rc=4 で書かず、起動の検査も同じ指示書を止める。段 P の後に直したら段 P をやり直す（PR の後の巡は review から始まるので、段 P の直後が review でない節は「PR の前の工程」とみなして止まる）
 - 検証役の worktree は、検証が終わったら消す
 
 ## 6. 効果の測定で数えるもの

@@ -151,6 +151,14 @@ rules() {
     printf '# repo\n\n- vitest を全件で実行しない\n' >"$RULES/demo.md"
 }
 
+# stage_p_pass: implement の節を書き、今の HEAD で段 P の PASS を足す（PR の後の spec の前提。cwd の repo）
+stage_p_pass() {
+    ok_append implement
+    local line; line="$("$PY" "$ER" range)"
+    er append --skill verify --head "$(git rev-parse HEAD)" --range "${line%% *}" --range-hash "${line##* }" \
+        --verdict PASS --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+}
+
 SPECN=0
 SPEC=""
 # spec_args: 1 回ごとに新しい --out を SPEC に置く（worktree の外）
@@ -268,6 +276,15 @@ run_all() {
     # ---------------------------------------------------- spec の出力（PR の後）（C-8）
     new_repo || return; rules
     H="$(git rev-parse HEAD)"
+    # 段 P の PASS が無いと PR の後の指示書を作らない（段 P を飛ばした PR の後の工程を止める）
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review,fix-lgtm-implement \
+        --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
+    assert_rc "spec PR の後 段 P が無い rc=4" 4
+    assert_has "spec PR の後 段 P が無い 理由" "$ERR" "段 P の PASS が無い"
+    assert_has "spec PR の後 段 P が無い 手順" "$ERR" "verify-spec"
+    assert_no_file "spec PR の後 段 P が無い 書かない" "$SPEC"
+    stage_p_pass
     next_spec
     ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review,fix-lgtm-implement \
         --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
@@ -540,6 +557,7 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     git remote add origin "$BASE/origin$N.git"
     git push -q origin feat/x 2>/dev/null
     H="$(git rev-parse HEAD)"
+    stage_p_pass
     next_spec
     # fix-lgtm-implement の節は計画と判定の欄が要るので、review だけの並びで --remote を見る
     ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
@@ -829,8 +847,10 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     git remote add origin "$BASE/origin$N.git"
     git push -q origin feat/x 2>/dev/null
     H="$(git rev-parse HEAD)"
+    stage_p_pass
     next_spec
     ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
+    assert_rc "gate PR の後 別のブランチ spec rc=0" 0
     local SP_POST="$SPEC"
     git checkout -q -b feat/other-pr
     git push -q origin feat/other-pr 2>/dev/null
@@ -844,8 +864,10 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     git remote add origin "$BASE/origin$N.git"
     git push -q origin feat/x 2>/dev/null
     H="$(git rev-parse HEAD)"
+    stage_p_pass
     next_spec
     ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review,fix-lgtm-implement --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
+    assert_rc "gate fix-lgtm-implement spec rc=0" 0
     local SP_FLI="$SPEC"
     ok_append review
     printf 'other\n' >tmp/other-plan.md
@@ -868,6 +890,80 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
 
     # ---------------------------------------------------- orca・gh を叩かない（C-20）
     if [[ ! -s "$CALLS" ]]; then pass "orca・gh を叩かない"; else fail "orca・gh を叩いた: $(cat "$CALLS")"; fi
+}
+
+# ============================================================ 起動の検査（launch-check）
+
+run_launch() {
+    local SP OTHER VS SPP
+    # PR の前: CLI で作った指示書は通す。起動先の照合
+    new_repo || return; rules
+    printf '# 計画\n' >tmp/plan.md
+    spec_pre plan-lgtm
+    assert_rc "launch spec PR の前 rc=0" 0
+    SP="$SPEC"
+    ws launch-check --spec-file "$SP"
+    assert_rc "launch 印 PR の前 rc=0" 0
+    ws launch-check --spec-file "$SP" --launch-worktree "$R"
+    assert_rc "launch 起動先が印と同じ rc=0" 0
+    ln -s "$R" "$BASE/alias$N"
+    ws launch-check --spec-file "$SP" --launch-worktree "$BASE/alias$N"
+    assert_rc "launch 起動先が symlink の別名 rc=0" 0
+    OTHER="$BASE/other$N"; mkdir -p "$OTHER"
+    ws launch-check --spec-file "$SP" --launch-worktree "$OTHER"
+    assert_rc "launch 起動先が印と違う rc=1" 1
+    assert_has "launch 起動先が印と違う 理由" "$OUT" "起動先の worktree"
+    assert_has "launch 起動先が印と違う 正しい起動先" "$OUT" "--worktree path:$R"
+    ws launch-check --spec-file "$SP" --launch-worktree -
+    assert_rc "launch 起動先が path: でない rc=1" 1
+    assert_has "launch 起動先が path: でない 理由" "$OUT" "path: で渡されていない"
+    # 手書き（印を消した写し）
+    grep -v '^<!-- worker-spec:' "$SP" >"$BASE/hand$N.md"
+    ws launch-check --spec-file "$BASE/hand$N.md"
+    assert_rc "launch 手書き rc=1" 1
+    assert_has "launch 手書き 理由" "$OUT" "手書きの指示書"
+    assert_has "launch 手書き 手順" "$OUT" "worker-spec.py context"
+    assert_has "launch 手書き 手順書" "$OUT" "worker-launch.md"
+    # 印の解析は gate と共有（壊れた印の rc=2 をそのまま返す）
+    { cat "$SP"; grep '^<!-- worker-spec:' "$SP"; } >"$BASE/two$N.md"
+    ws launch-check --spec-file "$BASE/two$N.md"
+    assert_rc "launch 印が 2 つ rc=2" 2
+    assert_has "launch 印が 2 つ 理由" "$ERR" "印の行が 2 個"
+    ws launch-check --spec-file "$BASE/no-such-spec.md"
+    assert_rc "launch 指示書が無い rc=4" 4
+    # 段 P の依頼文（verify-spec が書いたもの）は印が無くても通す。起動先は照合しない
+    new_repo || return
+    ok_append implement
+    VS="$BASE/verify-l$N.md"
+    ws verify-spec --worktree "$R" --out "$VS"
+    assert_rc "launch verify-spec rc=0" 0
+    ws launch-check --spec-file "$VS" --launch-worktree "$OTHER"
+    assert_rc "launch 段 P の依頼文 rc=0" 0
+    # PR の後: 段 P の PASS が今の HEAD に届いていれば通す
+    new_repo || return; rules
+    stage_p_pass
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --pr 61 --pr-branch feat/x --pr-head "$(git rev-parse HEAD)" --rules-dir "$RULES" --repo demo
+    assert_rc "launch spec PR の後 rc=0" 0
+    SPP="$SPEC"
+    ws launch-check --spec-file "$SPP" --launch-worktree "$R"
+    assert_rc "launch PR の後 段 P PASS rc=0" 0
+    # 段 P の後にコミットした（PR の後の節なし）→ 止める
+    echo c >c.txt; git add c.txt; git commit -q -m c
+    ws launch-check --spec-file "$SPP" --launch-worktree "$R"
+    assert_rc "launch PR の後 段 P の後の変更 rc=1" 1
+    assert_has "launch PR の後 段 P の後の変更 理由" "$OUT" "段 P の後に変更がある"
+    assert_has "launch PR の後 段 P の手順" "$OUT" "verify-spec"
+    # 印の worktree が無い
+    sed -e "s#worktree=[^ ]*#worktree=$BASE/gone$N#" "$SPP" >"$BASE/gone-spec$N.md"
+    ws launch-check --spec-file "$BASE/gone-spec$N.md"
+    assert_rc "launch PR の後 worktree が無い rc=4" 4
+    # 段 P を確かめられない（報告ファイルが別のブランチの作業 → check --verify-pr が rc=3）は前提で止める
+    git checkout -q -b feat/other-l
+    ws launch-check --spec-file "$SPP" --launch-worktree "$R"
+    assert_rc "launch PR の後 段 P を確かめられない rc=4" 4
+    assert_has "launch PR の後 段 P を確かめられない 理由" "$ERR" "check --verify-pr が rc=3"
+    git checkout -q feat/x
 }
 
 # ============================================================ 外部の情報（K-2）
@@ -1179,6 +1275,8 @@ wiring() {
         assert_has "worker-launch の次の一手の表が gate の文と同じ: ${n:0:20}" "$T" "$n"
     done
     assert_has "worker-launch の禁止事項に push を書かない" "$T" "push の行を書かない"
+    assert_has "worker-launch が起動の検査（launch-check）を書く" "$T" "worker-spec.py launch-check --spec-file"
+    assert_has "worker-launch が PR の後の段 P の前提（--verify-pr）を書く" "$T" "check --verify-pr"
     # 試作の行が指す正典（D-5・D-6）と、完了条件の 4 問目（D-10 K-c）
     if [[ -f "$TPL/prototype.md" ]]; then pass "prototype.md がある"; else fail "prototype.md が無い"; fi
     # 語は他の行にも出るので、行で縛る（1 か所を消したら落ちるように）
@@ -1223,6 +1321,7 @@ if [[ -x /usr/bin/python3 ]] && [[ "$(command -v python3)" != "/usr/bin/python3"
 for PY in "${PYS[@]}"; do
     LABEL="[$PY] "
     run_all
+    run_launch
     cd "$REPO_ROOT" || exit 1
     run_external
     cd "$REPO_ROOT" || exit 1

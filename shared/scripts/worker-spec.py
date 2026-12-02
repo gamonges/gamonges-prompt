@@ -8,6 +8,7 @@
                                --rules-dir <dir> --repo <名前> [--pr <n> --pr-branch <b> --pr-head <SHA>]
     worker-spec.py gate        --spec <指示書>
     worker-spec.py verify-spec --worktree <wt> --out <path>
+    worker-spec.py launch-check --spec-file <指示書> [--launch-worktree <絶対パス>|-]
 
 orca・gh は叩かない（起動・後始末は Kaka が行う）。stdout に次に回すコマンドを出す。
 雛形は --templates-dir（既定 ~/.claude/skills/brief/reference）から読む。
@@ -15,7 +16,7 @@ orca・gh は叩かない（起動・後始末は Kaka が行う）。stdout に
 
 終了コード（番号の割り当ては evidence-report.py にならう。3 だけは意味が違う）:
   0 成功 / 1 欠け / 2 引数不正 / 3 書き出し先が既にある / 4 前提が成り立たない / 5 想定外
-理由は stderr に 1 行。gate の欠けは 1 件ごとの行を stdout に出す。
+理由は stderr に 1 行。gate・launch-check の欠けは 1 件ごとの行を stdout に出し、件数を stderr に出す。
 gate だけは、中で回す evidence-report.py check の rc が 0・1 以外なら、その rc（3=別のブランチ・4=前提）をそのまま返す。
 
 python3（mise）と /usr/bin/python3（3.9）の両方で動かす前提で書く。
@@ -61,6 +62,13 @@ ODD_BULLET = re.compile(r"^(?:[*+]\s|\d+[.)]\s|-\t|\s+[-*+]\s)")
 PLACEHOLDER = re.compile(r"\{([^{}\n]+)\}")
 SHA40 = re.compile(r"[0-9a-f]{40}")
 UNSAFE_PATH = re.compile(r"""[\s'"`$\\]""")
+
+# 段 P の依頼文（verify-request.md を埋めたもの）の 1 文目。印の行を持たないので、この形で見分ける
+VERIFY_HEAD = re.compile(r"\A## 目標\nブランチ \S+ の SHA [0-9a-f]{40} で、報告ファイル /\S+/tmp/report\.md の implement と fix-lgtm-implement の節")
+HOW_SPEC = ("  正しい手順: 指示書は CLI で作る。worker-spec.py context（ask・design から始めるとき）→ worker-spec.py spec → "
+            "stdout の起動コマンド（~/.claude/skills/brief/reference/worker-launch.md の 2・3）。段 P の依頼文は worker-spec.py verify-spec で作る")
+HOW_STAGE_P = ("  正しい手順: 段 P を通す。worker-spec.py verify-spec → 検証役 → evidence-report.py check --verify が PASS → "
+               "オーナーの /create-pr → PR の後の spec（~/.claude/skills/brief/reference/worker-launch.md の 5）")
 
 NEXT_IMPL = "次の一手: 段 P。worker-spec.py verify-spec で依頼文を作り、出たコマンドで検証役を起こす"
 NEXT_PARTIAL = "次の一手: 同じ worktree で、続きの工程の指示書を作る"
@@ -600,6 +608,23 @@ def check_start(wt, steps, a, branch):
         rc, out, err = git(wt, "rev-parse", "HEAD")
         if rc != 0 or out.strip() != a.pr_head:
             die(4, "前提: worktree の HEAD（{}）が PR の head（{}）と違う".format(out.strip()[:12], a.pr_head[:12]))
+        problems = stage_p_problems(wt)
+        if problems:
+            die(4, "前提: 段 P の PASS が無い（{}）。段 P を通してから PR の後の指示書を作る: worker-spec.py verify-spec → 検証役 → "
+                   "evidence-report.py check --verify が PASS → オーナーの /create-pr".format(problems[0]))
+
+
+def stage_p_problems(wt):
+    """PR の後の工程の前提（段 P の PASS が今の HEAD に届いているか）の欠け。evidence-report.py check --verify-pr に任せる"""
+    rc, out, err = er("check", "--verify-pr", "--file", os.path.join(wt, "tmp", "report.md"))
+    if rc == 0:
+        return []
+    if rc == 1:
+        lines = [l[len("欠け: "):] if l.startswith("欠け: ") else l for l in out.splitlines() if l.strip()]
+        return lines or ["check --verify-pr が rc=1（欠けの行なし）: {}".format(one_line(err))]
+    # rc=2（--verify-pr を知らない古い evidence-report.py など）・rc=3（別のブランチの報告ファイル）を含め、どれも段 P を
+    # 確かめられないので前提で止める（worker-spec.py の rc=3 は「書き出し先が既にある」で意味が違う）
+    die(4, "前提: check --verify-pr が rc={}（{}）".format(rc, one_line(err or out)))
 
 
 def build_spec(steps, a, goals, dones, rules, mark):
@@ -720,11 +745,9 @@ def cmd_spec(a):
 
 # ------------------------------------------------------------ gate
 
-def cmd_gate(a):
-    if not a.spec or not os.path.isfile(a.spec):
-        die(4, "前提: 指示書が無い（{}）".format(a.spec))
-    with open(a.spec, encoding="utf-8") as f:
-        marks = MARK.findall(f.read())
+def parse_mark(marks):
+    """指示書の印の行（MARK.findall の結果）を検査し、(steps, phase, since, since_hash, started, branch, worktree) を返す。
+    印の書式の正本はここだけ（gate と launch-check が共有する）"""
     if len(marks) != 1:
         die(2, "引数: 指示書の印の行が {} 個（1 個のはず。worker-spec.py spec が書いた指示書を渡す）".format(len(marks)))
     steps_text, phase, since, since_hash, started, branch, wt = marks[0]
@@ -743,6 +766,15 @@ def cmd_gate(a):
         die(2, "引数: 印の started に時差が無い（{}）".format(started))
     if not branch:
         die(2, "引数: 印の branch が空")
+    return steps, phase, since, since_hash, started, branch, wt
+
+
+def cmd_gate(a):
+    if not a.spec or not os.path.isfile(a.spec):
+        die(4, "前提: 指示書が無い（{}）".format(a.spec))
+    with open(a.spec, encoding="utf-8") as f:
+        marks = MARK.findall(f.read())
+    steps, _phase, since, since_hash, started, branch, wt = parse_mark(marks)
     if not os.path.isabs(wt) or not os.path.isdir(wt):
         die(4, "前提: 印の worktree が無い（{}）".format(wt))
 
@@ -837,6 +869,41 @@ def cmd_verify_spec(a):
     return 0
 
 
+# ------------------------------------------------------------ launch-check
+
+def cmd_launch_check(a):
+    """起動してよい指示書か（worker-start の前の hook が呼ぶ）。欠けは stdout に 1 件 1 行、件数を stderr に出す"""
+    if not a.spec_file or not os.path.isfile(a.spec_file):
+        die(4, "前提: 指示書が無い（{}）".format(a.spec_file))
+    with open(a.spec_file, encoding="utf-8") as f:
+        text = f.read()
+    marks = MARK.findall(text)
+    problems = []
+    if marks:
+        steps, phase, since, since_hash, started, branch, wt = parse_mark(marks)
+        if a.launch_worktree is not None:
+            where = "" if a.launch_worktree == "-" else os.path.realpath(a.launch_worktree)
+            if where != os.path.realpath(wt):
+                # gate と段 P は印の worktree を見る。worker が動く worktree と揃えないと、見ていない worktree で工程が進む
+                problems.append("欠け: 起動先の worktree（{}）が指示書の worktree と違う。--worktree path:{} で起こす".format(
+                    a.launch_worktree if a.launch_worktree != "-" else "path: で渡されていない", wt))
+        if phase == "post-pr":
+            if not os.path.isdir(wt):
+                die(4, "前提: 印の worktree が無い（{}）".format(wt))
+            stage = stage_p_problems(wt)
+            problems += ["欠け: 段 P の PASS が無い（{}）".format(p) for p in stage]
+            if stage:
+                problems.append(HOW_STAGE_P)
+    elif not VERIFY_HEAD.match(text):
+        problems += ["欠け: 手書きの指示書（worker-spec の印の行も、段 P の依頼文の形も無い）: {}".format(a.spec_file), HOW_SPEC]
+    if problems:
+        for p in problems:
+            print(p)
+        print("欠け: {} 件".format(sum(1 for p in problems if p.startswith("欠け: "))), file=sys.stderr)
+        return 1
+    return 0
+
+
 # ------------------------------------------------------------ 入口
 
 class Parser(argparse.ArgumentParser):
@@ -884,12 +951,18 @@ def main(argv):
     vp.add_argument("--worktree")
     vp.add_argument("--out")
 
+    lp = sub.add_parser("launch-check")
+    common(lp)
+    lp.add_argument("--spec-file")
+    lp.add_argument("--launch-worktree")
+
     if argv[:1] == ["context"]:
         check_argv_secrets(argv)
     a = ap.parse_args(argv)
     if a.cmd is None:
-        die(2, "引数: サブコマンドが無い（context・spec・gate・verify-spec）")
-    return {"context": cmd_context, "spec": cmd_spec, "gate": cmd_gate, "verify-spec": cmd_verify_spec}[a.cmd](a)
+        die(2, "引数: サブコマンドが無い（context・spec・gate・verify-spec・launch-check）")
+    return {"context": cmd_context, "spec": cmd_spec, "gate": cmd_gate, "verify-spec": cmd_verify_spec,
+            "launch-check": cmd_launch_check}[a.cmd](a)
 
 
 if __name__ == "__main__":

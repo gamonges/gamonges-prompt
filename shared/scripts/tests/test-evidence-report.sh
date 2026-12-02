@@ -629,6 +629,75 @@ for _ in range(100):
 
 # ============================================================ 修正（PR #60 のレビュー）
 
+# vp_pass: implement の節（echo ok）を書き、今の HEAD で段 P の PASS を足す（cwd の repo）
+vp_pass() {
+    ok_append implement
+    local hd; hd="$(git rev-parse HEAD)"
+    rng tmp/report.md
+    er append --skill verify --head "$hd" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+}
+
+# check --verify-pr: PR の後の工程の前提（段 P の PASS が今の HEAD に届いているか）
+run_verify_pr() {
+    # (a) 段 P の節が無い。(h) --verify-pr を付けなければ今までどおり通る
+    new_repo || return
+    ok_append implement
+    er check --verify-pr; assert_rc "verify-pr (a) 段 P の節が無い rc=1" 1; assert_has "verify-pr (a) 理由" "$OUT" "段 P の節（verify）が無い"
+    er check; assert_rc "verify-pr (h) 付けない check は通る rc=0" 0
+    # (b) FAIL
+    new_repo || return
+    ok_append implement
+    rng tmp/report.md
+    er append --skill verify --head "$(git rev-parse HEAD)" --range "$RK" --range-hash "$RH" --verdict FAIL --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+    er check --verify-pr; assert_rc "verify-pr (b) FAIL rc=1" 1; assert_has "verify-pr (b) 理由" "$OUT" "PASS でない"
+    # (c) PASS・HEAD 同じ・後の節なし（1 巡目の PR の後）
+    new_repo || return
+    vp_pass
+    er check --verify-pr; assert_rc "verify-pr (c) PASS・HEAD 同じ rc=0" 0
+    cp tmp/report.md "$BASE/vpr.good"
+    # (g) 範囲の節を書き換える
+    awk 'NR==1,/^## verify/{sub(/\[Read\] a.txt がある/,"[Read] 書き換えた")}{print}' "$BASE/vpr.good" >tmp/report.md
+    er check --verify-pr; assert_rc "verify-pr (g) 範囲の節を書き換えた rc=1" 1; assert_has "verify-pr (g) 理由" "$OUT" "確かめた範囲"
+    cp "$BASE/vpr.good" tmp/report.md
+    # (d) PASS の後にコミット・後の節なし（段 P の後に直して PR にした）
+    echo d >d.txt; git add d.txt; git commit -q -m d
+    er check --verify-pr; assert_rc "verify-pr (d) 段 P の後のコミット・後の節なし rc=1" 1; assert_has "verify-pr (d) 理由" "$OUT" "段 P の後に変更がある"
+    # (e) PASS → review → コミット（2 巡目の PR の後）
+    new_repo || return
+    vp_pass
+    ok_append review
+    echo e >e.txt; git add e.txt; git commit -q -m e
+    er check --verify-pr; assert_rc "verify-pr (e) review の後のコミット rc=0" 0
+    # (f) 段 P の HEAD が今の HEAD の祖先でない（段 P の後に履歴を書き換えた）
+    new_repo || return
+    echo f1 >f.txt; git add f.txt; git commit -q -m f1
+    vp_pass
+    ok_append review
+    git reset -q --hard HEAD~1; echo f2 >f.txt; git add f.txt; git commit -q -m f2
+    er check --verify-pr; assert_rc "verify-pr (f) 祖先でない rc=1" 1; assert_has "verify-pr (f) 理由" "$OUT" "祖先でない"
+    # (i) PASS → implement → review（段 P の後に PR の前の工程を挟んだ）
+    new_repo || return
+    vp_pass
+    ok_append implement
+    ok_append review
+    er check --verify-pr; assert_rc "verify-pr (i) 段 P の直後が implement rc=1" 1; assert_has "verify-pr (i) 理由" "$OUT" "PR の前の工程の節（implement）"
+    # (j) 範囲を取る → implement を足す → PASS（範囲と段 P の間の節）
+    new_repo || return
+    ok_append implement
+    rng tmp/report.md
+    local k="$RK" h="$RH"
+    ok_append implement
+    er append --skill verify --head "$(git rev-parse HEAD)" --range "$k" --range-hash "$h" --verdict PASS --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+    assert_rc "verify-pr (j) 範囲の後の節があっても verify は書ける rc=0" 0
+    er check --verify-pr; assert_rc "verify-pr (j) 範囲と段 P の間の節 rc=1" 1; assert_has "verify-pr (j) 理由" "$OUT" "段 P の前に証拠の節が足された"
+    # (k) implement のコマンドを 1 つ回していない
+    new_repo || return
+    er append --skill implement --artifact a.txt --cmd "echo ok" --rc 0 --cmd "bash u.sh" --rc 0 --claim "[Read] x" --unverified なし
+    rng tmp/report.md
+    er append --skill verify --head "$(git rev-parse HEAD)" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+    er check --verify-pr; assert_rc "verify-pr (k) 回していないコマンド rc=1" 1; assert_has "verify-pr (k) 理由" "$OUT" "bash u.sh"
+}
+
 run_fix() {
     local h1 h2 line T O
 
@@ -979,6 +1048,7 @@ for PY in "${PYS[@]}"; do
     LABEL="[$PY] "
     run_all
     run_fix
+    run_verify_pr
     cd "$REPO_ROOT" || exit 1
 done
 LABEL=""
