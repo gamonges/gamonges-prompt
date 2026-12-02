@@ -3438,7 +3438,7 @@ HL_API_WIT=(  # 規則ごとの証人（HL_API_RULES と同じ添字）: その�
     'CI=true pnpm run lint:check src/a.ts'
     'pnpm lint:fix src/a.ts'
 )
-HL_API_MORE=(  # 規則 1 行の証人ではないが、止まるべき入力
+HL_API_MORE=(  # 証人とは別の書き方で、同じ規則が止めるべき入力（規則 1 行ずつの対照は持たない）
     'pnpm exec vitest run --config ./vitest.config.sql.ts src/x.sql.spec.ts'
     'pnpm sql-test:ci src/x.sql.spec.ts'
     'LINT_TYPE_AWARE=1 pnpm oxlint --tsconfig ./tsconfig.json src/a.ts'
