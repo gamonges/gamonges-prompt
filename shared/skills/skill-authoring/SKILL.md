@@ -79,6 +79,8 @@ skill / subagent のプロンプトは Claude 5 世代の挙動に合わせる�
 | `verify-scenario` | `implement`（Phase 4 の条件付き実行） |
 | `test-audit` | `test-auditor` subagent の `skills:` preload / `implement`（`reference/test-audit-flow.md` の作用点） |
 
+この表は `Skill` ツール・preload で呼ばれる skill の表。工程が正典の節をパスで読む参照（ask が `sharpen` の `## 4 問` と `reframe` の手順を読む、など）はこのフィールドに止められないが、工程が当てる道具を単独でもモデルから呼べるようにする skill（`sharpen`・`reframe`）にも付けない。
+
 新たに付与する前に、呼び出しグラフを再確認する:
 
 ```bash
