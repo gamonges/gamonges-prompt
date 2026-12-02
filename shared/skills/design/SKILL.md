@@ -25,6 +25,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 | 補助ドキュメント | 読むタイミング |
 |------------------|----------------|
 | `./reference/acceptance-criteria.md` | 受入条件を Given/When/Then 形式で書く時 |
+| `../brief/reference/derive-or-store.md` | 設計の候補に、状態を足す・書き換える案が出てくる時（判定は `./reference/phase-details.md` の任意セクションの該当判定） |
 | `../brief/reference/modes.md` | コンテキストファイルの frontmatter に `mode:` がある時 |
 | `../brief/reference/modes/<mode>.md` の `## design の観点` | 上記で既知のモードに解決した時 |
 | `../brief/reference/entry.md` | 引数が実在するファイルを指していない時（引数なしを含む）。入力を文章・会話の依頼・既定のファイルのどれから得るかを決める |
@@ -101,6 +102,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 - [ ] **データ生成経路の遡及確認**: 読み取り専用ロジック（判定・集計・表示等）を設計する場合でも、対象データの生成経路（Command Handler・書き込み API 等）を最低 1 段階遡り、値の構造的保証（不変条件・null 許容・重複可能性等）を確認する。確認できない場合は『オープン質問』に追加する（読み取り専用ロジックを含まない設計は該当なし）
 - [ ] **コメント方針**: 実装ステップで残すべきコメントを計画する場合は `code-comments` スキルの方針に従う（経緯は書かず、判断・制約を残す）
 - [ ] **任意セクションの該当判定**（詳細は `./reference/phase-details.md`）
+- [ ] **状態の持ち方の比較**: 該当すれば `## 状態の持ち方の比較` を書く（該当判定は `./reference/phase-details.md`、基準と表の形は `../brief/reference/derive-or-store.md`）
 - [ ] **構造的欠陥防止チェック（8 カテゴリ）**:
   - [ ] **統合点トレース**: skip / 削除 / 短絡提案の副作用を 1 件ずつ列挙
   - [ ] **Decision 間整合性**: Decision を 3 個以上立てたら相互整合性マトリクスを必須化
