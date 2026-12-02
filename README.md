@@ -107,6 +107,7 @@ bash shared/scripts/tests/test-evidence-report.sh  # 工程の証拠の報告フ
 bash shared/scripts/tests/test-worker-spec.sh    # Kaka の worker 指示書の CLI（worker-spec.py。偽の repo・linked worktree・bare の origin・偽の orca と gh。python3 と /usr/bin/python3）と手順書の配線。worker-spec.py か、worker-launch.md・worker-request.md を編集したら
 bash shared/scripts/tests/test-knowledge.sh      # knowledge.py の規則・目録・snapshot と、skill の雛形の frontmatter（python3 と /usr/bin/python3）。knowledge.py か tmp/ に md を書く skill の雛形を編集したら
 bash shared/scripts/tests/test-series-inbox.sh   # series-run の横断の受信箱の挙動（SERIES_RUN_STATE_DIR。python3 と /usr/bin/python3）。series_inbox.py を編集したら
+bash shared/scripts/tests/test-series-record.sh  # series-run の記録の CLI（series_record.py。偽の状態ファイル・偽の gh・偽の worktree。python3 と /usr/bin/python3）と手順書の配線。series_record.py か、series-run の SKILL.md・stage-type.md・state-format.md を編集したら
 bash shared/scripts/tests/test-review-to-atlas-notes.sh  # review-to-atlas-notes.py の挙動（偽の gh・偽の atlas-notes。python3 と /usr/bin/python3）。スクリプトを編集したら
 bash shared/scripts/tests/test-disk-cleanup.sh   # disk-cleanup.sh の挙動（偽のコマンド。/bin/bash 3.2 でも）。disk-cleanup.sh を編集したら
 bash shared/scripts/tests/test-kaizen-registry.sh  # 有効性の確認の登録簿の CLI（kaizen-registry.py。偽の git repo。python3 と /usr/bin/python3）とセッション開始の表示の hook。CLI・hook・正典（series-retro/reference/registry.md）を編集したら
