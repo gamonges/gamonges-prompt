@@ -282,6 +282,9 @@ run_all() {
         --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
     assert_rc "spec PR の後 段 P が無い rc=4" 4
     assert_has "spec PR の後 段 P が無い 理由" "$ERR" "段 P の PASS が無い"
+    # 案内は PR が作成済みの前提: 今の HEAD の段 P → check --verify-pr。/create-pr をやり直させない
+    assert_has "spec PR の後 段 P が無い 案内は --verify-pr" "$ERR" "check --verify-pr"
+    assert_not_has "spec PR の後 段 P が無い 案内に /create-pr の依頼が無い" "$ERR" "オーナーの /create-pr"
     assert_has "spec PR の後 段 P が無い 手順" "$ERR" "verify-spec"
     assert_no_file "spec PR の後 段 P が無い 書かない" "$SPEC"
     stage_p_pass
@@ -954,6 +957,8 @@ run_launch() {
     assert_rc "launch PR の後 段 P の後の変更 rc=1" 1
     assert_has "launch PR の後 段 P の後の変更 理由" "$OUT" "段 P の後に変更がある"
     assert_has "launch PR の後 段 P の手順" "$OUT" "verify-spec"
+    assert_has "launch PR の後 段 P の案内は --verify-pr" "$OUT" "check --verify-pr"
+    assert_not_has "launch PR の後 段 P の案内に /create-pr の依頼が無い" "$OUT" "オーナーの /create-pr"
     # 印の worktree が無い
     sed -e "s#worktree=[^ ]*#worktree=$BASE/gone$N#" "$SPP" >"$BASE/gone-spec$N.md"
     ws launch-check --spec-file "$BASE/gone-spec$N.md"
@@ -964,6 +969,32 @@ run_launch() {
     assert_rc "launch PR の後 段 P を確かめられない rc=4" 4
     assert_has "launch PR の後 段 P を確かめられない 理由" "$ERR" "check --verify-pr が rc=3"
     git checkout -q feat/x
+    # 指示書の後に報告ファイルが差し替わった（印の since・since_hash を、段 P と同じ 1 回の check で照合する）
+    new_repo || return; rules
+    stage_p_pass
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --pr 61 --pr-branch feat/x --pr-head "$(git rev-parse HEAD)" --rules-dir "$RULES" --repo demo
+    SPP="$SPEC"
+    ws launch-check --spec-file "$SPP" --launch-worktree "$R"
+    assert_rc "launch 範囲 作った直後 rc=0" 0
+    # (節の数が足りない) 退避した直後
+    er rotate
+    ws launch-check --spec-file "$SPP" --launch-worktree "$R"
+    assert_rc "launch 範囲 退避して節が足りない rc=1" 1
+    assert_has "launch 範囲 節が足りない 理由" "$OUT" "指示書の後に報告ファイルが差し替わった"
+    assert_has "launch 範囲 節が足りない 手順" "$OUT" "worker-spec.py spec で指示書を作り直す"
+    # (同じ節の数で hash が違う) 主張を変えた implement と段 P の PASS を書き直す（同じ秒・同じ内容で hash が一致しないように）
+    er append --skill implement --artifact a.txt --cmd "echo ok" --rc 0 --claim "[Read] 退避の後に書き直した" --unverified なし
+    local rl; rl="$("$PY" "$ER" range)"
+    er append --skill verify --head "$(git rev-parse HEAD)" --range "${rl%% *}" --range-hash "${rl##* }" --verdict PASS --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+    ws launch-check --spec-file "$SPP" --launch-worktree "$R"
+    assert_rc "launch 範囲 同じ節の数で hash が違う rc=1" 1
+    assert_has "launch 範囲 hash が違う 理由" "$OUT" "指示書の後に報告ファイルが差し替わった"
+    # 作り直した指示書は通す
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --pr 61 --pr-branch feat/x --pr-head "$(git rev-parse HEAD)" --rules-dir "$RULES" --repo demo
+    ws launch-check --spec-file "$SPEC" --launch-worktree "$R"
+    assert_rc "launch 範囲 作り直した指示書 rc=0" 0
 }
 
 # ============================================================ 外部の情報（K-2）

@@ -291,15 +291,16 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 
 Kaka の worker の手順（`worker-spec.py` の context・spec・gate・verify-spec。手順書は `shared/skills/brief/reference/worker-launch.md`）を、注意書きでなく仕組みで守らせる。`hook-require-worker-spec.sh`（PreToolUse・matcher `Bash`）が `orchestration worker-start` の `--spec-file` を `worker-spec.py launch-check` に通し、通らなければ deny して、回すべき手順を理由に出す。
 
-- **止めるもの**: 印の行（`<!-- worker-spec: … -->`）も段 P の依頼文の形（雛形の 1 文目）も無い指示書（手書き）／印の worktree と違う起動先（`--worktree` が `path:<印の worktree>` でない）／段 P の PASS が今の HEAD に届いていない PR の後の指示書（`evidence-report.py check --verify-pr`）。PR の後の指示書は `worker-spec.py spec` も同じ前提で作らない
+- **止めるもの**: 印の行（`<!-- worker-spec: … -->`）も段 P の依頼文の形（雛形の 1 文目）も無い指示書（手書き）／印の worktree と違う起動先（`--worktree` が `path:<印の worktree>` でない）／段 P の PASS が今の HEAD に届いていない PR の後の指示書（`evidence-report.py check --verify-pr`）／作った後に報告ファイルが差し替わった PR の後の指示書（印の `since`・`since_hash` を、段 P と同じ 1 回の `check` で照合する）。PR の後の指示書は `worker-spec.py spec` も同じ前提で作らない
 - **通すもの**: CLI が書いた指示書・段 P の依頼文（印が無くても形で見分ける。起動先は照合しない）・インラインの `--spec`（series-run・短い依頼）・`--task`・`--retry-of`
-- **段 P の前提（`--verify-pr`）**: 最後の verify が PASS、確かめた範囲が崩れていない、範囲と verify の間に節が無い、verify の後の最初の節が無ければ HEAD が同じ・review なら HEAD が祖先・それ以外なら止める。PR の後の巡は必ず review から始まるので、段 P の直後の節で「PR の後の巡」と「段 P の後の PR の前の直し」を分ける。`--verify` をそのまま使うと 2 巡目の PR の後を止める（段 P の後の節を欠けにするため）
-- **語の分割は shlex**。引用の中の語は 1 語になるので、インラインの依頼の本文や検索の引数の中の `--spec-file` は当たらない。コマンド置換の中は引用の中でも読み直す。コマンド名（`orca`・変数・絶対パス）と場所（cd の後か）は見ない
+- **段 P の前提（`--verify-pr`）**: 最後の verify が PASS、確かめた範囲が崩れていない、範囲と verify の間に節が無い、verify の後の最初の節が無ければ HEAD が同じ・review ならその節の HEAD（review skill が `append --head` で記録したレビューの版）が verify の HEAD と同じで、verify の HEAD が今の HEAD の祖先・それ以外なら止める。review の HEAD を見るのは、段 P の後・初回 review の前に積んだコミットを、祖先の判定だけでは PR の後の直しと区別できないため。HEAD の無い（記録する前の）review の節も止め、段 P を今の HEAD でやり直させる（review を回し直しても段 P の直後の節は変わらない）。PR の後の巡は必ず review から始まるので、段 P の直後の節で「PR の後の巡」と「段 P の後の PR の前の直し」を分ける。`--verify` をそのまま使うと 2 巡目の PR の後を止める（段 P の後の節を欠けにするため）
+- **語の分割は shlex**。引用の中の語は 1 語になるので、インラインの依頼の本文や検索の引数の中の `--spec-file` は当たらない。コマンド置換の中は引用の中でも読み直す。シェルに渡す本文（`bash -c`・`sh -lc`・`eval`・`ssh` の引用）は、コマンドの位置や `-c` の形を追わず、`orchestration` と `worker-start` を両方含む語を読み直す（形を追うと経路ごとに穴が増えるので、到達しうる場所の和集合で判定する）。コマンド名（`orca`・変数・絶対パス）と場所（cd の後か）は見ない
+- **行継続とリダイレクト**: 行継続（`\` + 改行）は shlex の前に取り除く（語の内部の `worker-\⏎start` も 1 語に戻す。足切りも行継続を含むコマンドを python へ渡す）。リダイレクト（`>`・`2>&1` など）は引数の走査を止めず、その記号の語だけを読み捨てる（shlex は引用を外すので、引用した `'>'` も記号に見える。続く語を飛ばすと `--spec-file` を落とす）
 - **`--spec-file` は絶対パスだけ**（`~`・`$HOME` は展開する）。相対パスは cd の後に別の場所で解決されうるので止める。`-`（標準入力）は中身を読めないので止める。`$` を含む値は、その名前のファイルが在れば検査し、無ければ止める（CLI の出力名は `$` を含みえて単引用される）
-- **fail-closed**: `worker-spec.py` が無い・python3 が落ちた・閉じない引用は deny。足切りで `worker-start` と `--spec-file` を含むコマンドだけが来るので、開くと検査が黙って消える方が高くつく
+- **fail-closed**: `worker-spec.py` が無い・python3 が落ちた・閉じない引用・検査が hook 全体の期限（既定 20 秒。`WORKER_SPEC_HOOK_TIMEOUT`）を超えたときは deny。python3 の stderr（警告）は判定に混ぜず、落ちたときの理由にだけ添える。足切りで `worker-start` と `--spec-file` を含むコマンドだけが来るので、開くと検査が黙って消える方が高くつく
 - **create-pr は変えない**: オーナーが直接動かす `/create-pr` は段 P を通さない。Kaka の流れを見分ける印が repo の中に無いので、段 P の強制は PR の後の指示書の作成と起動で行う
-- **既知の抜け道**: インラインの `--spec "$(cat 指示書)"`・Bash 以外からの起動・印の行の写し（PR の前の指示書は印の形だけを見る。消えた worktree の指示書もあるため中身を実物と突き合わせない）・review の節の後の無関係なコミット（節に HEAD が無く由来を辿れない。PR の後の変更は段 P の対象外で、gate の `--remote` と PR のレビューが見る）
-- **既知の誤検出**: ヒアドキュメントの本文に例として書いた `orca orchestration worker-start --spec-file <相対パス>` も止まる（本文がシェルに渡るかを区別しない）。文書はファイルの編集ツールで書く
+- **既知の抜け道**: インラインの `--spec "$(cat 指示書)"`・Bash 以外からの起動・他の言語（python の subprocess 等）からの起動・コマンドの語を変数や置換で組む形（`orchestration` と `worker-start` が 1 語にそろわない）・`--retry-of`（元の指示書を引き継ぎ、検査しない）・印の行の写し（PR の前の指示書は印の形だけを見る。消えた worktree の指示書もあるため中身を実物と突き合わせない）・段 P の依頼文の先頭 1 文の写し（依頼文は印を持たず、形で見分ける）・初回 review の後の無関係なコミット（2 巡目以降の review の節は照合しない。PR の後の変更は段 P の対象外で、gate の `--remote` と PR のレビューが見る）
+- **既知の誤検出**: ヒアドキュメントの本文に例として書いた `orca orchestration worker-start --spec-file <相対パス>` も止まる（本文がシェルに渡るかを区別しない）。文書はファイルの編集ツールで書く。インラインの依頼の本文（`--spec '…'`）に、手書きの `--spec-file` を持つ `orca orchestration worker-start` のコマンドを丸ごと書いたときも、読み直して止まる
 - **入れたら**: Codex の hooks.json の PreToolUse の自前グループに 1 本増える。Codex の `/hooks` で新しい 1 本を信頼する。Orca のプロファイルの settings.json（`~/Library/Application Support/orca/claude-profiles/*/home/settings.json`）は `hooks` のキーを `~/.claude/settings.json` から同期するので、Kaka のセッションを開き直して入ったことを確かめる
 
 ### 重い処理のロック（マシン全体で 1 本）

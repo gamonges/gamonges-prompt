@@ -67,8 +67,10 @@ UNSAFE_PATH = re.compile(r"""[\s'"`$\\]""")
 VERIFY_HEAD = re.compile(r"\A## 目標\nブランチ \S+ の SHA [0-9a-f]{40} で、報告ファイル /\S+/tmp/report\.md の implement と fix-lgtm-implement の節")
 HOW_SPEC = ("  正しい手順: 指示書は CLI で作る。worker-spec.py context（ask・design から始めるとき）→ worker-spec.py spec → "
             "stdout の起動コマンド（~/.claude/skills/brief/reference/worker-launch.md の 2・3）。段 P の依頼文は worker-spec.py verify-spec で作る")
-HOW_STAGE_P = ("  正しい手順: 段 P を通す。worker-spec.py verify-spec → 検証役 → evidence-report.py check --verify が PASS → "
-               "オーナーの /create-pr → PR の後の spec（~/.claude/skills/brief/reference/worker-launch.md の 5）")
+# PR の後の指示書（spec の rc=4・launch-check）でだけ出る。PR は作成済みなので /create-pr には戻さない
+HOW_STAGE_P = ("  正しい手順（PR は作成済み）: 今の HEAD で段 P を通す。worker-spec.py verify-spec → 検証役 → "
+               "evidence-report.py check --verify-pr が rc=0 → PR の後の spec を作り直す（/create-pr は回し直さない。"
+               "~/.claude/skills/brief/reference/worker-launch.md の 5）")
 
 NEXT_IMPL = "次の一手: 段 P。worker-spec.py verify-spec で依頼文を作り、出たコマンドで検証役を起こす"
 NEXT_PARTIAL = "次の一手: 同じ worktree で、続きの工程の指示書を作る"
@@ -610,15 +612,25 @@ def check_start(wt, steps, a, branch):
             die(4, "前提: worktree の HEAD（{}）が PR の head（{}）と違う".format(out.strip()[:12], a.pr_head[:12]))
         problems = stage_p_problems(wt)
         if problems:
-            die(4, "前提: 段 P の PASS が無い（{}）。段 P を通してから PR の後の指示書を作る: worker-spec.py verify-spec → 検証役 → "
-                   "evidence-report.py check --verify が PASS → オーナーの /create-pr".format(problems[0]))
+            die(4, "前提: 段 P の PASS が無い（{}）。段 P を通してから PR の後の指示書を作る。{}".format(problems[0], HOW_STAGE_P.strip()))
 
 
-def stage_p_problems(wt):
-    """PR の後の工程の前提（段 P の PASS が今の HEAD に届いているか）の欠け。evidence-report.py check --verify-pr に任せる"""
-    rc, out, err = er("check", "--verify-pr", "--file", os.path.join(wt, "tmp", "report.md"))
+# check の rc=4 のうち、印の範囲（--since・--since-hash）が今の報告ファイルと合わないもの。ほかの rc=4（detached HEAD・
+# ロックの失敗など）と分けて、指示書の作り直しを案内する
+RANGE_MISMATCH = re.compile(r"--since \d+ が今の節の数|節 1〜\d+ が起動時と違う")
+
+
+def stage_p_problems(wt, since=None, since_hash=None):
+    """PR の後の工程の前提（段 P の PASS が今の HEAD に届いているか）の欠け。evidence-report.py check --verify-pr に任せる。
+    since があれば、印の範囲の照合も同じ 1 回の check で行う（呼び出しを分けると、間に退避と段 P の再記録が入りうる）"""
+    args = ["check", "--verify-pr", "--file", os.path.join(wt, "tmp", "report.md")]
+    if since is not None:
+        args += ["--since", since, "--since-hash", since_hash]
+    rc, out, err = er(*args)
     if rc == 0:
         return []
+    if rc == 4 and since is not None and RANGE_MISMATCH.search(err):
+        return ["指示書の後に報告ファイルが差し替わった（{}）。worker-spec.py spec で指示書を作り直す".format(one_line(err))]
     if rc == 1:
         lines = [l[len("欠け: "):] if l.startswith("欠け: ") else l for l in out.splitlines() if l.strip()]
         return lines or ["check --verify-pr が rc=1（欠けの行なし）: {}".format(one_line(err))]
@@ -890,10 +902,13 @@ def cmd_launch_check(a):
         if phase == "post-pr":
             if not os.path.isdir(wt):
                 die(4, "前提: 印の worktree が無い（{}）".format(wt))
-            stage = stage_p_problems(wt)
-            problems += ["欠け: 段 P の PASS が無い（{}）".format(p) for p in stage]
-            if stage:
-                problems.append(HOW_STAGE_P)
+            stage = stage_p_problems(wt, since, since_hash)
+            if stage and stage[0].startswith("指示書の後に報告ファイルが差し替わった"):
+                problems += ["欠け: " + stage[0]]
+            else:
+                problems += ["欠け: 段 P の PASS が無い（{}）".format(p) for p in stage]
+                if stage:
+                    problems.append(HOW_STAGE_P)
     elif not VERIFY_HEAD.match(text):
         problems += ["欠け: 手書きの指示書（worker-spec の印の行も、段 P の依頼文の形も無い）: {}".format(a.spec_file), HOW_SPEC]
     if problems:

@@ -7,7 +7,8 @@
     evidence-report.py append  --skill <名前> [--artifact <p>]... (--cmd <c> --rc <n>)...|--no-cmd
                                [--claim "<[Read]|[grep]|[subagent]|[推測]> <文>"]... [--unverified <文>]...
                                [--title <題名>] [--plan <p> [--plan-hash <h>]] [--run <ID>]
-                               [--verdict <値>] [--head <SHA> --range <k> --range-hash <h>]
+                               [--verdict <値>] [--head <SHA> --range <k> --range-hash <h>]（verify）
+                               [--head <SHA>]（review。レビューした版。check --verify-pr が段 P の HEAD と照合する）
     evidence-report.py check   [--require a,b] [--verify] [--verify-pr] [--remote]
     evidence-report.py verdict --skill review-plan --plan <p> --run <ID> [--plan-hash <h>]
     evidence-report.py verdict --skill plan-lgtm --plan <p> [--plan-hash <h>] [--after <ISO 8601>]
@@ -392,6 +393,10 @@ def validate_append(a, root):
             die(2, "引数: verify は --range <節の数> と --range-hash <64 桁>（検証役が最初に `range` で取った値）が要る")
     elif a.range is not None or a.range_hash:
         die(2, "引数: --range・--range-hash は verify の節だけが持つ")
+    if skill == "review" and a.head is not None and not re.match(r"^[0-9a-f]{40}$", a.head):
+        die(2, "引数: review の --head は 40 桁の SHA（{}）".format(a.head))
+    if skill not in ("verify", "review") and a.head is not None:
+        die(2, "引数: --head は verify と review の節だけが持つ")
     if skill != "verify" and not arts:
         die(2, "引数: --artifact が要る（成果物のパス）")
     plan = None
@@ -426,6 +431,8 @@ def build_section(a, arts, rcs, plan, sections):
         out.append("- 確かめた範囲: 節 1〜{}(sha256: {})".format(k, range_hash(sections, k)))
     else:
         out.append("- 成果物: " + ", ".join("`{}`".format(clean(p)) for p in arts))
+        if a.skill == "review" and a.head:
+            out.append("- HEAD: {}".format(a.head))
     if a.run:
         out.append("- 実行 ID: {}".format(clean(a.run)))
     if plan:
@@ -476,6 +483,9 @@ def cmd_append(a):
             pl = [s for s in sections if s["skill"] == "plan-lgtm" and plan_field(s) == plan]
             if not pl or pl[-1]["fields"].get("判定", {}).get("value") != a.verdict:
                 die(4, "前提: 控えた hash の計画を対象にした plan-lgtm の節と判定が一致しない（承認されていない計画で実装した）。判定を記録しない")
+        if a.skill == "review" and a.head and head_of(root) != a.head:
+            # 節の HEAD は check --verify-pr が段 P の HEAD と照合する。レビューした版と今の版がずれた節を書かない
+            die(4, "前提: 今の HEAD（{}）が --head（{}）と違う。レビューした版の後にコミットがある".format(head_of(root)[:12], a.head[:12]))
         if a.skill == "verify":
             k = int(a.range)
             if k > len(sections):
@@ -623,10 +633,20 @@ def verify_pr_problems(sections, root):
         if h != now:
             out.append("段 P の HEAD（{}）が今の HEAD（{}）と違う。段 P の後に変更がある".format(h[:12], now[:12]))
     elif nxt[0]["skill"] == "review":
-        # 2 巡目以降の PR の後は fix で HEAD が進む。段 P の版から辿れればよい（SHA が無い rc=128 も止める側）
-        rc, _ = git(root, "merge-base", "--is-ancestor", h, now) if re.fullmatch(r"[0-9a-f]{40}", h) else (1, "")
-        if rc != 0:
-            out.append("段 P の HEAD（{}）が今の HEAD（{}）の祖先でない（または SHA が無い）".format(h[:12], now[:12]))
+        # 段 P の後・初回 review の前のコミットは、祖先の判定だけでは PR の後の直しと区別できない。
+        # 段 P の直後の review が段 P と同じ版を見たことを先に確かめる
+        rh = nxt[0]["fields"].get("HEAD", {}).get("value")
+        redo = "段 P を今の HEAD でやり直す（review を回し直しても段 P の直後の節は変わらないので通らない）"
+        if not rh:
+            out.append("段 P の直後の review の節に HEAD が無い（HEAD を記録する前の review）。" + redo)
+        elif rh != h:
+            out.append("段 P の直後の review（{}）が段 P の HEAD（{}）と違う。段 P の後・PR の後の review の前にコミットがある。{}"
+                       .format(rh[:12], h[:12], redo))
+        else:
+            # 2 巡目以降の PR の後は fix で HEAD が進む。段 P の版から辿れればよい（SHA が無い rc=128 も止める側）
+            rc, _ = git(root, "merge-base", "--is-ancestor", h, now) if re.fullmatch(r"[0-9a-f]{40}", h) else (1, "")
+            if rc != 0:
+                out.append("段 P の HEAD（{}）が今の HEAD（{}）の祖先でない（または SHA が無い）".format(h[:12], now[:12]))
     else:
         out.append("段 P の後に PR の前の工程の節（{}）がある。段 P をやり直す".format(nxt[0]["skill"] or "?"))
     return out

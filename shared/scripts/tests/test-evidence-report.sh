@@ -175,6 +175,8 @@ ask に --verdict|--verdict を持たない|--skill ask --artifact a.txt --no-cm
 review-plan に --run が無い|--plan-hash|--skill review-plan --artifact a.txt --plan a.txt --plan-hash HASH --verdict LGTM --no-cmd --claim [Read]_x
 plan-lgtm に --plan が無い|--plan（対象の計画）が要る|--skill plan-lgtm --artifact a.txt --verdict LGTM --no-cmd --claim [Read]_x
 verify の --head が 40 桁でない|40 桁|--skill verify --head abc --verdict PASS --cmd x --rc 0 --claim [Read]_x
+review の --head が 40 桁でない|review の --head は 40 桁|--skill review --artifact a.txt --head abc --no-cmd --claim [Read]_x
+ask に --head|--head は verify と review の節だけ|--skill ask --artifact a.txt --head HEADSHA --no-cmd --claim [Read]_x
 verify に --no-cmd|--no-cmd は使えない|--skill verify --head HEADSHA --verdict PASS --no-cmd --claim [Read]_x
 verify の PASS で期待と違う rc|期待 0 と違う|--skill verify --head HEADSHA --range RK --range-hash RH --verdict PASS --cmd x --rc 1 --claim [Read]_x
 root の外のパス|repo の外|--skill ask --artifact /etc/hosts --no-cmd --claim [Read]_x
@@ -637,8 +639,24 @@ vp_pass() {
     er append --skill verify --head "$hd" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
 }
 
+# rv_append: 今の HEAD を --head に渡した review の節（PR の後の巡の最初の review）
+rv_append() {
+    er append --skill review --artifact a.txt --head "$(git rev-parse HEAD)" --cmd "echo ok" --rc 0 --claim "[Read] a.txt がある（a.txt:L1）" --unverified なし
+}
+
 # check --verify-pr: PR の後の工程の前提（段 P の PASS が今の HEAD に届いているか）
 run_verify_pr() {
+    # review の --head: 節に HEAD を書く。今の HEAD と違えば書かない。省いたら今までどおり書ける（install の前の review）
+    new_repo || return
+    rv_append; assert_rc "review --head rc=0" 0
+    assert_has "review --head 節に HEAD" "$(cat tmp/report.md)" "- HEAD: $(git rev-parse HEAD)"
+    cp tmp/report.md "$BASE/rvh.before"
+    local old; old="$(git rev-parse HEAD)"
+    echo r >r.txt; git add r.txt; git commit -q -m r
+    er append --skill review --artifact a.txt --head "$old" --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+    assert_rc "review --head 今の HEAD と違う rc=4" 4; assert_has "review --head 違う 理由" "$ERR" "レビューした版"
+    assert_same_file "review --head 違う ファイル不変" "$BASE/rvh.before" tmp/report.md
+    ok_append review; assert_rc "review --head を省く rc=0" 0
     # (a) 段 P の節が無い。(h) --verify-pr を付けなければ今までどおり通る
     new_repo || return
     ok_append implement
@@ -662,17 +680,32 @@ run_verify_pr() {
     # (d) PASS の後にコミット・後の節なし（段 P の後に直して PR にした）
     echo d >d.txt; git add d.txt; git commit -q -m d
     er check --verify-pr; assert_rc "verify-pr (d) 段 P の後のコミット・後の節なし rc=1" 1; assert_has "verify-pr (d) 理由" "$OUT" "段 P の後に変更がある"
-    # (e) PASS → review → コミット（2 巡目の PR の後）
+    # (e) PASS(A) → review(HEAD=A) → コミット（2 巡目の PR の後）
+    new_repo || return
+    vp_pass
+    rv_append
+    echo e >e.txt; git add e.txt; git commit -q -m e
+    er check --verify-pr; assert_rc "verify-pr (e) review の後のコミット rc=0" 0
+    # (l) PASS(A) → コミット B → review(HEAD=B)（段 P の後・PR の後の review の前にコミット）
+    new_repo || return
+    vp_pass
+    echo l >l.txt; git add l.txt; git commit -q -m l
+    rv_append
+    er check --verify-pr; assert_rc "verify-pr (l) review の HEAD が段 P と違う rc=1" 1
+    assert_has "verify-pr (l) 理由" "$OUT" "段 P の HEAD"
+    assert_has "verify-pr (l) 回す工程" "$OUT" "段 P を今の HEAD でやり直す"
+    # (m) PASS(A) → HEAD の無い review（HEAD を記録する前の review）
     new_repo || return
     vp_pass
     ok_append review
-    echo e >e.txt; git add e.txt; git commit -q -m e
-    er check --verify-pr; assert_rc "verify-pr (e) review の後のコミット rc=0" 0
+    er check --verify-pr; assert_rc "verify-pr (m) review に HEAD が無い rc=1" 1
+    assert_has "verify-pr (m) 理由" "$OUT" "HEAD が無い"
+    assert_has "verify-pr (m) 回す工程" "$OUT" "段 P を今の HEAD でやり直す"
     # (f) 段 P の HEAD が今の HEAD の祖先でない（段 P の後に履歴を書き換えた）
     new_repo || return
     echo f1 >f.txt; git add f.txt; git commit -q -m f1
     vp_pass
-    ok_append review
+    rv_append
     git reset -q --hard HEAD~1; echo f2 >f.txt; git add f.txt; git commit -q -m f2
     er check --verify-pr; assert_rc "verify-pr (f) 祖先でない rc=1" 1; assert_has "verify-pr (f) 理由" "$OUT" "祖先でない"
     # (i) PASS → implement → review（段 P の後に PR の前の工程を挟んだ）
