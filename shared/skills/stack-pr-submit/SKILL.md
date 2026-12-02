@@ -46,7 +46,7 @@ description: スタックの各レイヤーを PR 化し create-pr と同じ本�
 gh stack submit --auto
 ```
 
-新規 PR は draft として作成される（`--open` は付与しない。draft 解除は `create-pr` 同様ユーザー操作に委ねる）。
+新規 PR は draft として作成される（`--open` は付与しない。draft 解除は `create-pr` 同様ユーザー操作に委ねる）。ローカル検査の設定が `READY_ON_PASS=1` の repo でも、stack の PR は hook が Ready にしない（本文の上書きが submit の後に来るため）。
 
 ### 5. 本文・タイトルの上書き
 

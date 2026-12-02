@@ -137,7 +137,7 @@ python3 ~/.claude/scripts/worker-spec.py verify-spec --worktree <書いた側の
 
 - 未コミット・未追跡の変更がある・detached・報告ファイルが無いときは rc=4（検証する版が固まっていない。worker に戻す）
 - 依頼文（`./verify-request.md` を埋めたもの）を書き、stdout に起動の 2 つのコマンドと、その間の head の確認を出す。`orca worktree create --repo path:<メインチェックアウト> --base-branch <SHA>` で作り、応答の `head` が SHA と一致することを確かめてから `worker-start` で起こす
-- 検証役の報告の後に `python3 ~/.claude/scripts/evidence-report.py check --verify --file <書いた側の worktree>/tmp/report.md`。rc=0（PASS）ならオーナーに /create-pr を頼む。FAIL・欠けなら書いた側に戻す（段 P の中身は `./report.md` の「段 P」）
+- 検証役の報告の後に `python3 ~/.claude/scripts/evidence-report.py check --verify --file <書いた側の worktree>/tmp/report.md`。rc=0（PASS）ならオーナーに /create-pr を頼む（ローカル検査の設定が `READY_ON_PASS=1` の repo では、依頼に「draft にしない」を書かない。Ready は hook が出す）。FAIL・欠けなら書いた側に戻す（段 P の中身は `./report.md` の「段 P」）
 - 段 P を飛ばして PR の後へ進めない: PR の後の並びの `spec` は段 P の PASS が無ければ rc=4 で書かず、起動の検査も同じ指示書を止める。段 P の後に直したら段 P をやり直す（PR の後の巡は review から始まるので、段 P の直後が review でない節は「PR の前の工程」とみなして止まる。段 P の直後の review は記録した HEAD が段 P の HEAD と同じことを求めるので、段 P の後・PR の後の review の前のコミットや、HEAD を記録する前の review も止まる）
 - 既存の PR の戻し方（PR の後の指示書が段 P で止まったとき）: 今の HEAD で段 P を通す（verify-spec → 検証役）→ `check --verify-pr --file <worktree>/tmp/report.md` が rc=0 → PR の後の `spec` を作り直す。PR は作成済みなので /create-pr は回し直さない。報告ファイルが無いと verify-spec も rc=4 で止まるので、退避した報告ファイル（`tmp/report-<日時>.md`）を `tmp/report.md` に戻すか、implement の節から書き直してから段 P を通す
 - 検証役の worktree は、検証が終わったら消す

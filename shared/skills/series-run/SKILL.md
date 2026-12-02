@@ -93,7 +93,7 @@ frontmatter に `format: 2` が無い状態ファイルは、design と plan-lgt
 
 ### 1. 初動
 
-`../series-init/SKILL.md` を読み、その手順 1〜8 を行う（series-init は `disable-model-invocation: true` で、`Skill` ツールでは呼べないため。`../create-pr/SKILL.md:L283` と同じ形）。series-init の手順 2 の 5 の確認（「段の解決と worktree の提案」）を出すとき、次に当たるものがあれば同じ確認に含める（series-init の確認が終わった後では、分け直すのに series-init をやり直すことになるため）:
+`../series-init/SKILL.md` を読み、その手順 1〜8 を行う（series-init は `disable-model-invocation: true` で、`Skill` ツールでは呼べないため。`../create-pr/SKILL.md:L285` と同じ形）。series-init の手順 2 の 5 の確認（「段の解決と worktree の提案」）を出すとき、次に当たるものがあれば同じ確認に含める（series-init の確認が終わった後では、分け直すのに series-init をやり直すことになるため）:
 
 - 同じ worktree にまとめる段: 「series-run は段が 2 つ以上の worktree を回さない（対象外になる）。段ごとに worktree を分けるか」
 - 横断計画の worktree（状態ファイルを置く worktree）を段に割り当てる提案: 「横断計画の worktree は段に使えない（`/design` が横断計画の `tmp/plan.md` を上書きしうる）。段の worktree を別に作るか」。別に作ると答えたら、その段を worktree の無い段として扱い、下の当て直しと同じく series-init の手順 2 の 3・4 を当て直す。分けないと答えたら、その段を 2 の 3 で `対象外`（横断計画の worktree を別に作らないと決めた）にし、series-init の手順 7 でその段の context.md を書かない（横断計画の worktree の `tmp/context.md` を書き換えないため）
@@ -231,7 +231,7 @@ review の工程の完了の証拠を確かめたら（`review: 済み`）、coo
    - 手順 1（初動）での series-init の報告（作った worktree・handoff・残骸）
    - `対象外` にした作業単位と理由
    - 受信箱の `register`・`render`・`unregister` の失敗（ビューは写しなので、失敗しても監督は止めない）
-   - 次の手順: PR のマージの順序（積む段は前の段の後）・ドラフトを ready にする操作（ユーザーが行う）・後の段に回した指摘の残り・recheck で残った指摘・直さないと決めた指摘のうち行き先が確認点のもの（<環境>で <何を> を確かめるか）・PR 本文の動作確認の `[マージ前]` の項目（マージの前にオーナーが画面で見る）
+   - 次の手順: PR のマージの順序（積む段は前の段の後）・ドラフトを ready にする操作（ローカル検査の設定が `READY_ON_PASS=1` の repo では hook が passed の後に行う。hook が Ready にしなかった PR だけユーザーが行う）・後の段に回した指摘の残り・recheck で残った指摘・直さないと決めた指摘のうち行き先が確認点のもの（<環境>で <何を> を確かめるか）・PR 本文の動作確認の `[マージ前]` の項目（マージの前にオーナーが画面で見る）
    - 7 の 2 で登録を残したときは、残る依頼を片付けた後に打つコマンド（`python3 ~/.claude/skills/series-run/scripts/series_inbox.py unregister --state <状態ファイルの絶対パス>` と `render`）
 
 上の終わりの条件を満たすまで 4 の待ち受けを続ける。打ち切りは工程ごとの上限（段の型の「失敗したとき」・adapter の「生存の判定」の 2 回）で行い、上限に達した作業単位はユーザーに回る。ユーザーが監督を止めると伝えたら、その時点の状態ファイルを書いて 7 の 1 と 7 の 4 の報告を出す（状態ファイルから再開できる）。7 の 1 は「中断」として、作業単位ごとの今の工程を書く。7 の 2 の後始末はしていないので、7 の 4 の後始末の結果は「未実施」と書く（受信箱の `unregister` もしない。再開の `register` で上書きする）。
