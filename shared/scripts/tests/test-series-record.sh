@@ -420,6 +420,7 @@ run_question_tests() {
         --recommend "推奨で進めた" --premise "$P_A"
     fc "SR-27 --premise の前提の文" 2 "$c" question --state "$S" --now "$NOW1" --unit be4 --content "問い" \
         --recommend "(a)" --premise "推奨で進めた前提::cmd:true"
+    fc "SR-27 --unit" 2 "$c" question --state "$S" --now "$NOW1" --unit "be4 推奨で進めた" --content "問い"
     new_state sr27b rich
     Q --unit be4 --content "問い" --recommend "(a)" --premise "$P_A"
     fc "SR-27 decide --adopted" 2 "$c" decide --state "$S" --now "$NOW1" --id Q-1 --verdict 覆した --adopted "推奨で進めた"
@@ -550,7 +551,7 @@ run_thread_tests() {
     assert_eq "SR-13 1 行目が残る" "$rowexp" "$(sect "$S" "$THREADS" | head -1)"
 
     # --- SR-14: 区分 ---
-    for c in "Copilot|Bot|bot" "x[bot]|User|bot" "alice|User|人"; do
+    for c in "Copilot|Bot|bot" "x[bot]|User|bot" "alice|User|人" "acme-org|Organization|人" "ghost[bot]|Mannequin|bot"; do
         local login="${c%%|*}" rest="${c#*|}"
         local type="${rest%%|*}" want="${rest#*|}"
         gh_json "$GH_COMMENT" "$login" "$type" ",\"commit_id\":\"$SHA_B\",\"original_commit_id\":\"$SHA_A\",\"pull_request_url\":\"https://api.github.com/repos/acme/api/pulls/12\""
@@ -558,6 +559,23 @@ run_thread_tests() {
         okc "SR-14 ${login}/${type}" thread --state "$S" --now "$NOW1" --unit be1 --label triage --url "$URL_C" --decision "直す" --worktree "$WT"
         assert_has "SR-14 ${login}/${type} は（${want}）" "$(sect "$S" "$THREADS")" "投稿者 ${login}（${want}）"
     done
+
+    # --- SR-14b: type が欠けた・想定外の応答は「人」と記録せず取得の失敗（rc=4）---
+    PRU='"pull_request_url":"https://api.github.com/repos/acme/api/pulls/12"'
+    new_state sr14b new
+    printf '{"user":{"login":"alice"},"original_commit_id":"%s",%s}\n' "$SHA_A" "$PRU" >"$GHDIR/$GH_COMMENT.json"
+    fc "SR-14b type が欠けた" 4 "user.type" thread --state "$S" --now "$NOW1" --unit be1 --label triage --url "$URL_C" \
+        --decision "直す" --worktree "$WT"
+    printf '{"user":{"login":"alice","type":null},"original_commit_id":"%s",%s}\n' "$SHA_A" "$PRU" >"$GHDIR/$GH_COMMENT.json"
+    fc "SR-14b type が null" 4 "user.type" thread --state "$S" --now "$NOW1" --unit be1 --label triage --url "$URL_C" \
+        --decision "直す" --worktree "$WT"
+    gh_json "$GH_COMMENT" ghost Mannequin ",\"original_commit_id\":\"$SHA_A\",$PRU"
+    fc "SR-14b type が Mannequin" 4 "Mannequin" thread --state "$S" --now "$NOW1" --unit be1 --label triage --url "$URL_C" \
+        --decision "直す" --worktree "$WT"
+    printf '{"user":{"login":"x[bot]"},"original_commit_id":"%s",%s}\n' "$SHA_A" "$PRU" >"$GHDIR/$GH_COMMENT.json"
+    okc "SR-14b type が欠けても login が [bot] で終わるなら bot" thread --state "$S" --now "$NOW1" --unit be1 --label triage \
+        --url "$URL_C" --decision "直す" --worktree "$WT"
+    assert_has "SR-14b type が欠けた [bot] は（bot）" "$(sect "$S" "$THREADS" | tail -1)" "投稿者 x[bot]（bot）"
 
     # --- SR-15: URL の形 ---
     gh_comment_default
@@ -606,8 +624,14 @@ run_thread_tests() {
         --unit be1 --label triage --url "$URL_C" --decision "直す" --worktree "$WT"
     FAKE_GH_SLEEP=3 SERIES_RECORD_GH_TIMEOUT=1 fc "SR-16 gh の時間切れ" 4 "時間切れ" thread --state "$S" --now "$NOW1" \
         --unit be1 --label triage --url "$URL_C" --decision "直す" --worktree "$WT"
-    fc "SR-16 --decision が 3 つの語で始まらない" 2 "直す・直さない・後の段で配線される" thread --state "$S" --now "$NOW1" \
-        --unit be1 --label triage --url "$URL_C" --decision "迷う" --worktree "$WT"
+    # --- SR-16b: --decision は 3 つの形に全体で一致するものだけ（K・段名の実在は見ない）---
+    for d in "迷う" "直さない" "直さない（K-）" "直さない（K-x）" "直さない（K-１）" "直す。" "直す（K-1）" \
+        "後の段で配線される" "後の段で配線される（）" "後の段で配線される（ ）" "後の段で配線される（be 2）" \
+        "後の段で配線される（推奨で進めた）" "後の段で配線される（_x）"; do
+        fc "SR-16b --decision の形が違う: ${d}" 2 "直さない（K-<数字>）" thread --state "$S" --now "$NOW1" \
+            --unit be1 --label triage --url "$URL_C" --decision "$d" --worktree "$WT"
+        assert_eq "SR-16b ${d} は gh を呼ばない" "" "$(cat "$GHDIR/calls.log")"
+    done
     printf '[1, 2]\n' >"$GHDIR/$GH_COMMENT.json"
     fc "SR-16 応答が配列（オブジェクトでない）" 4 "オブジェクトでない" thread --state "$S" --now "$NOW1" --unit be1 --label triage \
         --url "$URL_C" --decision "直す" --worktree "$WT"
@@ -625,6 +649,18 @@ run_thread_tests() {
     assert_same_file "SR-16 gh が PATH に無いとき状態ファイルが変わらない" "$WORK/snap.md" "$S"
     okc "SR-16 後の段で配線される で始まる判断は通る" thread --state "$S" --now "$NOW1" --unit be1 --label triage \
         --url "$URL_C" --decision "後の段で配線される（be2）" --worktree "$WT"
+    # K・段名が状態ファイルに無くても、形が正しければ通る（実在は確かめない）
+    for d in "直す" "直さない（K-3）" "直さない（K-17）" "後の段で配線される（be9）" "後の段で配線される（be-9_x）"; do
+        okc "SR-16b 形が正しい判断は通る: ${d}" thread --state "$S" --now "$NOW1" --unit be1 --label triage \
+            --url "$URL_C" --decision "$d" --worktree "$WT"
+        assert_has "SR-16b ${d} が行に入る" "$(sect "$S" "$THREADS" | tail -1)" "thread $URL_C: ${d}・"
+    done
+
+    # --- SR-27b: --label にも語 推奨で進めた は書けない（取得元の応答がある場所で、検査が gh より前に効くことを見る）---
+    gh_comment_default
+    fc "SR-27b --label" 2 "推奨で進めた は書けない" thread --state "$S" --now "$NOW1" --unit be1 --label "推奨で進めた" \
+        --url "$URL_C" --decision "直す" --worktree "$WT"
+    assert_eq "SR-27b --label は gh を呼ばない" "" "$(cat "$GHDIR/calls.log")"
 }
 
 run_reply_tests() {
@@ -646,6 +682,15 @@ run_reply_tests() {
     printf '\377\376\n' >"$WORK/bad.bin"
     fc "SR-17 --body-file が UTF-8 でない" 2 "body-file" reply --state "$S" --now "$NOW1" --url "$URL_C" \
         --body-file "$WORK/bad.bin" --premise "前提::cmd:true"
+    : >"$WORK/empty.md"
+    fc "SR-17 --body-file が空（0 バイト）" 2 "--body-file が空" reply --state "$S" --now "$NOW1" --url "$URL_C" \
+        --body-file "$WORK/empty.md" --premise "前提::cmd:true"
+    printf '  \n\t\n' >"$WORK/blank.md"
+    fc "SR-17 --body-file が空白と改行だけ" 2 "--body-file が空" reply --state "$S" --now "$NOW1" --url "$URL_C" \
+        --body-file "$WORK/blank.md" --premise "前提::cmd:true"
+    printf '\343\200\200\n' >"$WORK/wide-blank.md"
+    fc "SR-17 --body-file が全角空白だけ" 2 "--body-file が空" reply --state "$S" --now "$NOW1" --url "$URL_C" \
+        --body-file "$WORK/wide-blank.md" --premise "前提::cmd:true"
     fc "SR-17 URL の形が表の外" 2 "URL の形" reply --state "$S" --now "$NOW1" --url "https://github.com/acme/api/pull/12" \
         --body-file "$body" --premise "前提::cmd:true"
     rm -f "$GHDIR/$GH_COMMENT.json"
@@ -757,6 +802,21 @@ time.sleep(float(sys.argv[3]))
     new_state sr28 rich
     printf '\377\376 UTF-8 でない\n' >>"$S"
     fc "SR-28 UTF-8 でない状態ファイル" 5 "想定外:" question --state "$S" --now "$NOW1" --unit be4 --content "問い"
+
+    # --- SR-30: 状態ファイルが symlink でも、置き換えがリンクを潰さず実体が更新される ---
+    new_state sr30 rich
+    local real="$WORK/sr30real" link="$WORK/sr30link"
+    mkdir -p "$real" "$link"
+    mv "$S" "$real/s.md"
+    ln -s "$real/s.md" "$link/s.md"
+    S="$real/s.md"
+    run_rec question --state "$link/s.md" --now "$NOW1" --unit be4 --content "リンク越しの問い"
+    assert_rc "SR-30 rc" 0 "$RC" "$ERR"
+    assert_eq "SR-30 Q-1 を出す" "Q-1" "$OUT"
+    assert_eq "SR-30 リンクが symlink のまま" "yes" "$([[ -L "$link/s.md" ]] && echo yes || echo no)"
+    assert_eq "SR-30 実体が更新される" "リンク越しの問い" "$(cell Q-1 4)"
+    assert_eq "SR-30 ロックは実体の側にできる" "yes" "$([[ -e "$real/s.md.lock" ]] && echo yes || echo no)"
+    assert_eq "SR-30 ロックはリンクの側にできない" "no" "$([[ -e "$link/s.md.lock" ]] && echo yes || echo no)"
 }
 
 run_inbox_tests() {
@@ -906,6 +966,9 @@ run_wiring_tests() {
     done
     p="$(grep -F 'format: 2' "$SKILLMD" | grep -F '未処理の出来事' || true)"
     if [[ "$p" == *'Q-<n>（<区分>）'* ]]; then pass "SR-W (6) 0 の再開の行に Q-<n>（<区分>）"; else fail "SR-W (6) 0 の再開の行（format: 2 と未処理の出来事を含む行）に Q-<n>（<区分>）が無い"; fi
+    for w in 'を打つ前に' '届いたかを見てから'; do
+        if [[ "$p" == *"$w"* ]]; then pass "SR-W (6) 0 の再開の行に語 ${w} が入っている（文の存在だけを見る。経路ごとの正しさは見ない）"; else fail "SR-W (6) 0 の再開の行に「${w}」が無い"; fi
+    done
     has_f "SR-W (6) stage-type.md の再設計の印" "$STAGEMD" '`Q-<n>（<区分>）`: 再設計を選んだ（送信前）'
     has_f "SR-W (6) stage-type.md の中断の印" "$STAGEMD" '`Q-<n>（<区分>）`: 中断を選んだ（送信前）'
     has_f "SR-W (6) stage-type.md の fix-light の起動に rc=0 になるまで" "$STAGEMD" 'rc=0 になるまで fix-light を起動しない'

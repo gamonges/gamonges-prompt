@@ -45,7 +45,9 @@ HEADER6 = ["番号", "種別", "作業単位", "内容", "推奨", "状態"]
 AUTO_MARK = "推奨で進めた"
 UNCERTAIN_MARK = "（前提に未確認あり）"
 UNCONFIRMED = "未確認"
-DECISION_WORDS = ("直す", "直さない", "後の段で配線される")
+# 読み手（checks・完了の前の確認）がこの語で判定するので、形を固定する。K・段名の実在は見ない。
+# 段名の文法は series-sync の series-format.md と同じ。
+DECISION_RE = re.compile(r"(直す|直さない（K-[0-9]+）|後の段で配線される（[A-Za-z0-9][A-Za-z0-9_-]*）)\Z")
 VERDICTS = ("推奨どおり", "覆した", "推奨なし")
 
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -222,7 +224,7 @@ def validate(args):
         raise Fail(2, "引数: --state が実在しない（%s）" % args.state)
     for name in ("unit", "content", "recommend", "adopted", "decision", "label", "url", "worktree"):
         if hasattr(args, name):
-            setattr(args, name, check_text("--" + name, getattr(args, name), name in ("content", "recommend", "adopted"),
+            setattr(args, name, check_text("--" + name, getattr(args, name), name in ("content", "recommend", "adopted", "unit", "label"),
                                            strip=name != "worktree"))
     for spec in getattr(args, "premise", []):
         check_text("--premise", spec, True)
@@ -243,8 +245,8 @@ def validate(args):
         if not ID_RE.match(args.id):
             raise Fail(2, "引数: --id は Q-<n> の形（<n> は数字）で書く（④の R-<n> は対象外）")
     elif sub == "thread":
-        if not args.decision.startswith(DECISION_WORDS):
-            raise Fail(2, "引数: --decision は 直す・直さない・後の段で配線される のどれかで始める")
+        if not DECISION_RE.match(args.decision):
+            raise Fail(2, "引数: --decision は 直す・直さない（K-<数字>）・後の段で配線される（<段名>） のどれかの形で書く")
         args.url_form = parse_url(args.url)
     elif sub == "reply":
         if not args.premise:
@@ -254,9 +256,11 @@ def validate(args):
         try:
             with open(args.body_file, "rb") as f:
                 raw = f.read()
-            raw.decode("utf-8")
+            text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError) as e:
             raise Fail(2, "引数: --body-file を読めない（%s）" % e)
+        if not text.strip():
+            raise Fail(2, "引数: --body-file が空（空白だけの本文は書けない）")
         args.body_sha = hashlib.sha256(raw).hexdigest()[:12]
         args.body_path = os.path.abspath(args.body_file)
 
@@ -558,7 +562,13 @@ def fetch_comment(form):
     if not isinstance(got, str) or not got.lower().endswith(tail.lower()):
         raise Fail(4, "取得元: gh api %s の応答の PR が URL の PR と合わない（%s）" % (path, got))
     login = user["login"]
-    is_bot = user.get("type") == "Bot" or login.endswith("[bot]")
+    utype = user.get("type")
+    if utype == "Bot" or login.endswith("[bot]"):
+        kind_cell = "bot"
+    elif utype in ("User", "Organization"):
+        kind_cell = "人"
+    else:
+        raise Fail(4, "取得元: gh api %s の応答の user.type が無い・想定外（%r）" % (path, utype))
     if kind == "discussion":
         sha = data.get("original_commit_id")
         if not isinstance(sha, str) or not sha:
@@ -569,7 +579,7 @@ def fetch_comment(form):
         sha_cell = sha[:12] if isinstance(sha, str) and sha else "指摘の SHA なし（review）"
     else:
         sha_cell = "指摘の SHA なし（issue comment）"
-    return login, ("bot" if is_bot else "人"), sha_cell
+    return login, kind_cell, sha_cell
 
 
 def git_head12(worktree):
@@ -716,8 +726,10 @@ def do_reply(doc, args):
 
 def run(args):
     validate(args)
-    with Lock(args.state):
-        text, before = read_state(args.state)
+    # 状態ファイルが symlink でも、置き換えがリンクを潰さないよう、ロック・読み・書きを実体のパスで行う
+    path = os.path.realpath(args.state)
+    with Lock(path):
+        text, before = read_state(path)
         doc = Doc(text)
         doc.check_shape()
         out = None
@@ -732,7 +744,7 @@ def run(args):
         else:
             do_reply(doc, args)
         doc.set_timestamp(args.now)
-        write_state(args.state, doc.text(), before)
+        write_state(path, doc.text(), before)
         return out
 
 
