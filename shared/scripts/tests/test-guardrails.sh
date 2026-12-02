@@ -3199,6 +3199,12 @@ ft "FT-14 コミットメッセージの中の文字列 → 通す" pass 'git co
 ft "FT-15 dresscode 以外のリポジトリ → 通す" pass 'pnpm test' /Users/x/other-repo
 ft "FT-16 重い処理のロックで包んだ全件 → deny" deny 'bash ~/.claude/scripts/heavy-lock.sh pnpm test'
 ft "FT-17 重い処理のロックで包んだ対象つきの vitest → 通す" pass 'bash ~/.claude/scripts/heavy-lock.sh pnpm exec vitest run src/foo'
+ft "FT-18 重い処理のロックで包んだファイル指定の sql-test → 通す" pass 'bash ~/.claude/scripts/heavy-lock.sh pnpm sql-test src/foo/bar.sql.spec.ts'
+ft "FT-19 重い処理のロックで包んだ対象なしの sql-test:ci → deny" deny 'bash ~/.claude/scripts/heavy-lock.sh pnpm sql-test:ci'
+ft "FT-20 重い処理のロックで包んだファイル指定の sql-test:ci → 通す" pass 'bash ~/.claude/scripts/heavy-lock.sh pnpm sql-test:ci src/foo/bar.sql.spec.ts'
+ft "FT-21 包まない対象なしの sql-test:ci → deny" deny 'pnpm sql-test:ci'
+ft "FT-22 包まない対象なしの sql-test:cov → deny" deny 'pnpm sql-test:cov'
+ft "FT-23 包まない対象なしの sql-test:watch → deny" deny 'pnpm sql-test:watch'
 FLH="$REPO_ROOT/shared/scripts/hook-block-full-lint.sh"
 out="$(run_hook_on "$FLH" 'bash ~/.claude/scripts/heavy-lock.sh pnpm run lint' /tmp)"
 assert_hook_contains "FL-HL1 重い処理のロックで包んだ全件 lint → deny" "$out" '"permissionDecision": "deny"'
@@ -3212,6 +3218,10 @@ out="$(run_hook_on "$FLH" 'ALLOW=1 bash ~/.claude/scripts/heavy-lock.sh pnpm run
 assert_hook_contains "FL-HL5 ロックの前の代入も外す → deny" "$out" '"permissionDecision": "deny"'
 out="$(run_hook_on "$FLH" 'timeout 590 bash ~/.claude/scripts/heavy-lock.sh pnpm run lint' /tmp)"
 assert_hook_contains "FL-HL6 案内の形（timeout の後のロック）の全件 lint → deny" "$out" '"permissionDecision": "deny"'
+out="$(run_hook_on "$FLH" 'CI=true bash ~/.claude/scripts/heavy-lock.sh pnpm run lint:check src/a.ts' /tmp)"
+assert_hook_empty "FL-HL7 前置きの代入を残して包んだ対象つきの lint:check → 通す" "$out"
+out="$(run_hook_on "$FLH" 'CI=true bash ~/.claude/scripts/heavy-lock.sh pnpm run lint:check' /tmp)"
+assert_hook_contains "FL-HL8 FL-HL7 の対: 同じ前置きで対象の無い lint:check → deny" "$out" '"permissionDecision": "deny"'
 
 # --- HL: 重い処理をマシン全体のロックの外で流すのを止める（hook-require-heavy-lock.sh） ---
 # 偽の repo 2 つ（origin で repo を決める）と、repo の外の設定（HEAVY_LOCK_CONFIG_DIR）で判定する
@@ -3225,7 +3235,7 @@ printf '%s\n' '# frontend' 'HEAVY=pnpm typecheck*' 'HEAVY=pnpm build*' 'HEAVY=vi
 printf '%s\n' 'HEAVY=pnpm synth:*' 'HEAVY=cdk synth' >"$HL_W/conf/acme__infra.conf"
 hl_run() {  # $1=command, $2=cwd（既定 web）, $3=追加の jq（例: . + {turn_id:"t"}）
     jq -n --arg c "$1" --arg w "${2:-$HL_W/web}" '{tool_input:{command:$c},cwd:$w}' | jq -c "${3:-.}" |
-        HEAVY_LOCK_CONFIG_DIR="$HL_W/conf" HEAVY_LOCK_DIR="$HL_W/locks" bash "$HL_HOOK" 2>&1
+        HEAVY_LOCK_CONFIG_DIR="${HL_CONF_DIR:-$HL_W/conf}" HEAVY_LOCK_DIR="$HL_W/locks" bash "$HL_HOOK" 2>&1
     echo "${PIPESTATUS[2]}" > "$RC_FILE"
 }
 hl() {  # $1=ラベル, $2=deny|pass, $3=command, $4=cwd, $5=追加の jq
@@ -3401,6 +3411,82 @@ EOF"
 # HL-21: shlex が解析を諦める引用でも、規則の語の並びが文字列にあれば止める
 hl "HL-21a 解析できない引用の後の重い処理 → deny" deny "echo \$'a\\'b'; pnpm typecheck"
 hl "HL-21b 解析できない引用だけ → 通す" pass "echo \$'a\\'b'"
+
+# HL-22〜30: 対象を絞った sql-test と type-aware の lint を止める規則（API の repo 相当）。
+# hook は変えず、規則の有無で deny と pass が分かれることを固定する。配列の規則は README の例・本物の設定に貼る行と同じ
+mkdir -p "$HL_W/api" "$HL_W/api0"
+git -C "$HL_W/api" init -q && git -C "$HL_W/api" remote add origin git@github.com:Acme/Api.git
+git -C "$HL_W/api0" init -q && git -C "$HL_W/api0" remote add origin https://github.com/acme/api0.git
+HL_API_RULES=(
+    'HEAVY=pnpm sql-test*                                # 対象を絞っても DB の準備と接続を伴う'
+    'HEAVY=vitest run --config *vitest.config.sql*'
+    'HEAVY=vitest run --config=*vitest.config.sql*'
+    'HEAVY=vitest --config *vitest.config.sql*'
+    'HEAVY=vitest --config=*vitest.config.sql*'
+    'HEAVY=vitest run -c *vitest.config.sql*'
+    'HEAVY=vitest -c *vitest.config.sql*'
+    'HEAVY=oxlint                                        # 直接の oxlint。型付きかは代入で決まり、hook は代入を外して照らす'
+    'HEAVY=pnpm lint                                     # repo の lint は CI=true だと repo 側のロックを外して型付きで走る'
+    'HEAVY=pnpm lint:check*'
+    'HEAVY=pnpm lint:fix*'
+)
+HL_API_WIT=(  # 規則ごとの証人（HL_API_RULES と同じ添字）: その規則だけが止める入力
+    'pnpm run sql-test src/x.sql.spec.ts'
+    'pnpm exec vitest run --config vitest.config.sql.ts src/x.sql.spec.ts'
+    'pnpm exec vitest run --config=vitest.config.sql.ts src/x.sql.spec.ts'
+    'npx vitest --config vitest.config.sql.ts src/x.sql.spec.ts'
+    'npx vitest --config=vitest.config.sql.ts src/x.sql.spec.ts'
+    'pnpm exec vitest run -c vitest.config.sql.ts src/x.sql.spec.ts'
+    'npx vitest -c vitest.config.sql.ts src/x.sql.spec.ts'
+    'CI=true pnpm exec oxlint src/a.ts'
+    'pnpm lint src/a.ts'
+    'CI=true pnpm run lint:check src/a.ts'
+    'pnpm lint:fix src/a.ts'
+)
+HL_API_MORE=(  # 証人とは別の書き方で、同じ規則が止めるべき入力（規則 1 行ずつの対照は持たない）
+    'pnpm exec vitest run --config ./vitest.config.sql.ts src/x.sql.spec.ts'
+    'pnpm sql-test:ci src/x.sql.spec.ts'
+    'LINT_TYPE_AWARE=1 pnpm oxlint --tsconfig ./tsconfig.json src/a.ts'
+)
+{ printf '%s\n' 'HEAVY=pnpm build*'; printf '%s\n' "${HL_API_RULES[@]}"; } >"$HL_W/conf/acme__api.conf"
+printf '%s\n' 'HEAVY=pnpm build*' >"$HL_W/conf/acme__api0.conf"
+assert_equal "HL-22a 規則の配列と証人の配列の長さが等しい" "${#HL_API_RULES[@]}" "${#HL_API_WIT[@]}"
+hl "HL-22b 対照の設定が読まれている: pnpm build → deny" deny 'pnpm build' "$HL_W/api0"
+hl_i=0
+while [[ $hl_i -lt ${#HL_API_WIT[@]} ]]; do
+    hl_c="${HL_API_WIT[$hl_i]}"
+    hl "HL-23.${hl_i} 規則あり: ${hl_c} → deny" deny "$hl_c" "$HL_W/api"
+    hl "HL-24.${hl_i} 規則なし（対照）: ${hl_c} → 通す" pass "$hl_c" "$HL_W/api0"
+    hl "HL-25.${hl_i} 包んだ形: ${hl_c} → 通す" pass "bash $HL_LOCK $hl_c" "$HL_W/api"
+    # この規則だけを外した設定では証人が通る。同じ設定で pnpm build が deny になることと組にする（設定が読めずに通ったのと区別する）
+    mkdir -p "$HL_W/conf-${hl_i}"
+    { printf '%s\n' 'HEAVY=pnpm build*'
+      hl_j=0
+      while [[ $hl_j -lt ${#HL_API_RULES[@]} ]]; do
+          [[ $hl_j -eq $hl_i ]] || printf '%s\n' "${HL_API_RULES[$hl_j]}"
+          hl_j=$((hl_j + 1))
+      done
+    } >"$HL_W/conf-${hl_i}/acme__api.conf"
+    HL_CONF_DIR="$HL_W/conf-${hl_i}"
+    hl "HL-26.${hl_i} この規則だけを外すと通る: ${hl_c}" pass "$hl_c" "$HL_W/api"
+    hl "HL-27.${hl_i} 外した設定も読まれている: pnpm build → deny" deny 'pnpm build' "$HL_W/api"
+    unset HL_CONF_DIR
+    hl_i=$((hl_i + 1))
+done
+for hl_c in "${HL_API_MORE[@]}"; do
+    hl "HL-28 規則あり: ${hl_c} → deny" deny "$hl_c" "$HL_W/api"
+    hl "HL-28 規則なし（対照）: ${hl_c} → 通す" pass "$hl_c" "$HL_W/api0"
+    hl "HL-28 包んだ形: ${hl_c} → 通す" pass "bash $HL_LOCK $hl_c" "$HL_W/api"
+done
+hl "HL-29a 案内の形（前置きを残して包む）: LINT_TYPE_AWARE=1 → 通す" pass "LINT_TYPE_AWARE=1 bash $HL_LOCK pnpm oxlint --tsconfig ./tsconfig.json src/a.ts" "$HL_W/api"
+hl "HL-29b 案内の形（前置きを残して包む）: CI=true → 通す" pass "CI=true bash $HL_LOCK pnpm run lint:check src/a.ts" "$HL_W/api"
+hl "HL-29c 範囲の外: 単体の対象を絞った vitest → 通す" pass 'pnpm exec vitest run src/a.spec.ts' "$HL_W/api"
+hl "HL-29d 範囲の外: sql でない --config → 通す" pass 'pnpm exec vitest run --config vitest.config.ts src/a.spec.ts' "$HL_W/api"
+hl "HL-29e 範囲の外: sql でない -c → 通す" pass 'pnpm exec vitest run -c vitest.config.ts src/a.spec.ts' "$HL_W/api"
+hl "HL-29f 範囲の外: lint の名を持つ軽いスクリプト → 通す" pass 'pnpm lint:asrt:prune' "$HL_W/api"
+# HL-30: README の例（# acme__api.conf の次から HEAVY= の行が続く間）が偽の設定と同じ。目印が無ければ空になり一致しない
+hl_readme_rules="$(awk '/^[[:space:]]*# acme__api\.conf/{f=1;next} f&&/^[[:space:]]*HEAVY=/{sub(/^[[:space:]]+/,"");print;next} f{exit}' "$REPO_ROOT/README.md")"
+assert_equal "HL-30 README の acme__api.conf の例が偽の設定と行単位で一致" "$(cat "$HL_W/conf/acme__api.conf")" "$hl_readme_rules"
 
 # --- WS: 手書きの指示書・段 P を飛ばした PR の後の指示書での worker の起動を止める（hook-require-worker-spec.sh） ---
 # 指示書は repo の worker-spec.py で作る（CLI が書いた印つきの指示書・段 P の依頼文）。hook は自分の隣の worker-spec.py を呼ぶ

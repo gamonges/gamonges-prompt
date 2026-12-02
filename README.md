@@ -344,9 +344,23 @@ Kaka の worker の手順（`worker-spec.py` の context・spec・gate・verify-
   HEAVY=pnpm synth:*
   HEAVY=pnpm diff:*
   HEAVY=pnpm deploy:*
+
+  # acme__api.conf（API。対象を絞っても重いものも書く）
+  HEAVY=pnpm build*
+  HEAVY=pnpm sql-test*                                # 対象を絞っても DB の準備と接続を伴う
+  HEAVY=vitest run --config *vitest.config.sql*
+  HEAVY=vitest run --config=*vitest.config.sql*
+  HEAVY=vitest --config *vitest.config.sql*
+  HEAVY=vitest --config=*vitest.config.sql*
+  HEAVY=vitest run -c *vitest.config.sql*
+  HEAVY=vitest -c *vitest.config.sql*
+  HEAVY=oxlint                                        # 直接の oxlint。型付きかは代入で決まり、hook は代入を外して照らす
+  HEAVY=pnpm lint                                     # repo の lint は CI=true だと repo 側のロックを外して型付きで走る
+  HEAVY=pnpm lint:check*
+  HEAVY=pnpm lint:fix*
   ```
 
-  `pnpm run X` は `pnpm X`、`pnpm exec X`・`npx X`・`node_modules/.bin/X`・`node <オプション> <パス>/X` は `X` として照らす。複合文（`for`・`if`・`{ }`・`!`）の中、コマンド置換の中、引用しないヒアドキュメントの本文のコマンド置換も読む。repo 側のロックを既に通るコマンド（repo 側のスクリプトがロックを取る型検査など）と、対象を絞った軽いテストは書かない
+  `pnpm run X` は `pnpm X`、`pnpm exec X`・`npx X`・`node_modules/.bin/X`・`node <オプション> <パス>/X` は `X` として照らす。`pnpm X` は `X` としても照らす（`pnpm oxlint` は `oxlint` の規則に当たる）。規則は、こうして読み替えた後のコマンドの先頭から、語を決まった順で 1 語ずつ照らし、規則より後ろの語（対象のファイルなど）は見ない。オプションの書き方・位置が違えば別の行が要る（`--config x`・`--config=x`・`-c x`、`run` の有無）。この例の規則は、オプションを対象の後ろに置く形（`vitest run <対象> --config x`）と `vitest --run` の形を拾わない（対象の数・オプションの位置が変わる形は 1 行では網羅できない）。先頭の環境変数の代入は外して照らすので、代入の有無では分けられない。複合文（`for`・`if`・`{ }`・`!`）の中、コマンド置換の中、引用しないヒアドキュメントの本文のコマンド置換も読む。repo 側のロックを必ず通るコマンド（repo 側のスクリプトがロックを取る型検査など）と、対象を絞った軽いテストは書かない。ただし、対象を絞っても重いもの（DB の準備と接続を伴うテスト・型情報を読む lint）は書く。repo 側のロックを通るコマンドでも、ロックが外れる条件（`CI=true` などの環境変数）があるなら書く（包んだ子が repo 側のロックを二重には取らないのは、repo 側のロックを外す変数が子に届くとき。`lock.conf` の `CHILD_ENV` にその変数を書けば、包んだ子へ渡る。置き場所を repo 側と揃えて `CHILD_ENV` に書かないと、取れる枠が埋まっている間は、包んだ子が同じ枠を待つ）
 - **どの repo の規則で判定するか**: コマンドの中で到達しうる場所の和集合（入力の cwd・Codex の `workdir` と、`cd`・`pushd`・`pnpm -C <dir>` の決まる行き先）で判定し、どれかの場所の repo の規則に一致すれば止める。経路ごとに場所を追わないので、別の repo へ `cd` した先では重くないコマンドも、元の repo の規則で止まりうる（取りこぼしより誤検出を選ぶ。止まっても案内どおりに包めば流せる）
 - **待ちの見方**: `bash ~/.claude/scripts/heavy-lock.sh --status`（枠ごとの持ち主と待っている者。repo 側のロックが持っている枠は「heavy-lock 以外」と出る）。待っている間は 30 秒ごとに stderr に持ち主を出す。deny の理由にも今の枠を載せる。Claude Code の前景の Bash は時間切れで殺されずバックグラウンドへ移る
 - **時間切れ（exit 75）のとき**: 持ち主の処理が終わるのを待って再実行するか、ユーザーに状況を報告する。ロックを通さずに流さない
