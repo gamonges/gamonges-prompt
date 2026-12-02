@@ -68,9 +68,23 @@ case "$1 $2" in
       fail) echo "HTTP 502" >&2; exit 1 ;;
       nopr) echo 'no pull requests found for branch "feat"' >&2; exit 1 ;;
     esac
+    # Ready の前後の引き直しは、呼ばれた順序で切り替える（1 回目の pr view = 検査の前・gh pr ready の後 = Ready の後・その間 = Ready の前）
     head="${FAKE_GH_HEAD:-$(git rev-parse HEAD)}"
-    printf '{"number":%s,"headRefOid":"%s","headRefName":"feat","url":"https://github.com/o/r/pull/%s"}\n' \
-      "${FAKE_GH_NUMBER:-12}" "$head" "${FAKE_GH_NUMBER:-12}"
+    if [ "$(grep -c '^gh pr view' "$FAKE_CALLS")" -gt 1 ]; then
+      if grep -q '^gh pr ready' "$FAKE_CALLS"; then
+        [ "${FAKE_GH_VIEW_POST:-}" = fail ] && { echo "HTTP 502 post" >&2; exit 1; }
+        head="${FAKE_GH_HEAD_POST:-${FAKE_GH_HEAD_AFTER:-$head}}"
+      else
+        [ "${FAKE_GH_VIEW2:-}" = fail ] && { echo "HTTP 502 view2" >&2; exit 1; }
+        [ "${FAKE_GH_VIEW2:-}" = garbage ] && { echo '{"number":12}'; exit 0; }
+        head="${FAKE_GH_HEAD_AFTER:-$head}"
+      fi
+    fi
+    printf '{"number":%s,"headRefOid":"%s","headRefName":"feat","url":"https://github.com/o/r/pull/%s","isDraft":%s,"state":"%s"}\n' \
+      "${FAKE_GH_NUMBER:-12}" "$head" "${FAKE_GH_NUMBER:-12}" "${FAKE_GH_DRAFT:-true}" "${FAKE_GH_STATE:-OPEN}"
+    ;;
+  "pr ready")
+    if [ "${FAKE_GH_READY:-}" = fail ]; then echo "boom ready" >&2; exit 1; fi
     ;;
   "pr diff")
     [ -n "${FAKE_GH_DIFF_SLEEP:-}" ] && sleep "$FAKE_GH_DIFF_SLEEP"
@@ -100,6 +114,8 @@ if [ -n "${FAKE_STUBBORN:-}" ]; then
   bash -c 'trap "" TERM; while :; do sleep 1; done' "$FAKE_STUBBORN" &
   sleep 30
 fi
+# 走っている間に worktree を変える（検査の前後の照合を確かめる。cwd は WORKDIR）
+[ "$name" = typecheck ] && [ -n "${FAKE_TYPECHECK_SIDE:-}" ] && bash -c "$FAKE_TYPECHECK_SIDE"
 [ -n "$out" ] && printf '%b\n' "$out"
 echo "$name ran in $(pwd)"
 sleep "$secs"
@@ -112,6 +128,10 @@ cat >"$BIN/fake-lock.sh" <<'EOF'
 lockfile="${FAKE_LOCK_FILE:?}"
 [ -n "${FAKE_LOCK_ARGS:-}" ] && echo "$*" >>"$FAKE_LOCK_ARGS"
 [ -n "${FAKE_LOCK_EXIT:-}" ] && { echo "[fake-lock] 枠が空かないので中止します" >&2; exit "$FAKE_LOCK_EXIT"; }
+# 内側の run_dir（最後の引数）を壊す: 範囲の観測が失敗したときの fail-closed を確かめる
+for rd; do :; done
+[ -n "${FAKE_LOCK_RM_SCOPE:-}" ] && rm -f "$rd/scope"
+[ -n "${FAKE_LOCK_TOP:-}" ] && printf '%s' "$FAKE_LOCK_TOP" >"$rd/top"
 while :; do
   exec 9>>"$lockfile"
   if lockf -s -t 0 9; then break; fi
@@ -1070,6 +1090,146 @@ assert_eq "TD-1 WORKDIR=./v2/ でも差分の印が付く" "2" "$(jq_end .typech
 new_case
 run_hook "$(pr_input)" FAKE_LOCK_ARGS="$C/lockargs"
 assert_contains "TV-1 内側は run_dir の写しで起動する" "$(cat "$C/lockargs")" "/hook.sh --inner"
+
+# ============================================================
+# Ready（READY_ON_PASS=1）: 作った PR 1 本が両方 passed・draft・検査の前後で変わらず・head が同じときだけ gh pr ready
+# 各ケースは R1 から条件を 1 つだけ崩す
+# ============================================================
+conf_ready() {  # $1=設定の値（既定 1）。conf_base に READY_ON_PASS を足す
+    { conf_base; echo "READY_ON_PASS=${1:-1}"; } | write_conf o__r
+}
+ready_calls() { grep -c '^gh pr ready' "$CALLS" 2>/dev/null; }
+# ready_case: 名前・hook の rc・ready の値・gh pr ready の回数をまとめて見る
+ready_case() {  # $1=名前 $2=期待 rc $3=期待 ready $4=期待回数
+    assert_eq "$1: rc" "$2" "$RC"
+    assert_eq "$1: ready" "$3" "$(jq_end .ready)"
+    assert_eq "$1: gh pr ready の回数" "$4" "$(ready_calls)"
+}
+
+new_case; conf_ready
+run_hook "$(pr_input)"
+ready_case "R1 両方 passed・draft・head 同じ・範囲がきれい" 0 "done" 1
+assert_eq "R1 打つ相手は作った PR（12）" "gh pr ready 12" "$(grep '^gh pr ready' "$CALLS")"
+assert_eq "R1 stderr 空（起こさない）" "" "$ERR"
+assert_eq "R1 checked_head は検査した HEAD" "$("$REAL_GIT" -C "$C_REPO" rev-parse HEAD)" "$(jq_end .checked_head)"
+
+new_case
+run_hook "$(pr_input)"
+ready_case "R2 設定キー無し" 0 off 0
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1
+ready_case "R3 型検査が failed" 2 off 0
+assert_contains "R3 型検査の結果は今と同じく書く" "$ERR" "- 型検査: failed"
+assert_contains "R3 直して --run で流し直すと書く" "$ERR" "passed なら hook が Ready にする"
+
+new_case
+mk_pair 202611271000 202611270900
+{ conf_base; echo "READY_ON_PASS=1"; echo "FRESHNESS=v2/schema -> v2/gen"; } | write_conf o__r
+run_hook "$(pr_input)"
+ready_case "R4 生成物が古い（skipped-prereq）" 2 off 0
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_GH_HEAD_AFTER=0000000000000000000000000000000000000000
+ready_case "R5 検査の後に PR の head が動いた" 2 skipped-head 0
+assert_contains "R5 Ready にしなかったと理由を書く" "$ERR" "Ready にしなかった（skipped-head）"
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_GH_DRAFT=false
+ready_case "R6 既に Ready" 0 already 0
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_GH_READY=fail
+ready_case "R7 gh pr ready が失敗" 2 failed 1
+assert_contains "R7 gh の stderr を添える" "$ERR" "boom ready"
+
+new_case; conf_ready
+echo changed >>"$C_REPO/v2/a.txt"
+run_hook "$(pr_input)"
+ready_case "R8 WORKDIR の中に未コミットの変更" 2 skipped-dirty 0
+
+new_case; conf_ready
+mkdir -p "$C_REPO/.claude"; echo x >"$C_REPO/.claude/local.json"
+run_hook "$(pr_input)"
+ready_case "R9 WORKDIR の外だけの未コミットの変更では止めない" 0 "done" 1
+assert_eq "R9 記録の dirty は worktree 全体のまま" "true" "$(jq_end .dirty)"
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_GH_STATE=CLOSED
+ready_case "R10 PR が閉じている" 2 skipped-closed 0
+
+new_case; conf_ready yes
+run_hook "$(pr_input)"
+assert_eq "R11 READY_ON_PASS=yes は config-error" "config-error" "$(jq_end .outcome)"
+ready_case "R11 不正な値" 2 off 0
+
+new_case; conf_ready
+( cd "$REPO_ROOT" && hook_env bash shared/scripts/hook-pr-local-checks.sh --run "$C_REPO" ) >"$C/out" 2>"$C/err"
+RC=$?
+assert_eq "R12 --run で Ready にできれば 0" "0" "$RC"
+assert_eq "R12 --run でも gh pr ready を 1 回" "1" "$(ready_calls)"
+assert_contains "R12 --run の stdout に Ready の行" "$(cat "$C/out")" "- Ready: done"
+new_case; conf_ready
+( cd "$REPO_ROOT" && hook_env FAKE_GH_HEAD_AFTER=0000000000000000000000000000000000000000 bash shared/scripts/hook-pr-local-checks.sh --run "$C_REPO" ) >"$C/out" 2>"$C/err"
+RC=$?
+assert_eq "R12 --run で Ready にできなければ 1" "1" "$RC"
+assert_eq "R12 --run で head が違えば打たない" "0" "$(ready_calls)"
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_GH_VIEW2=fail
+ready_case "R13 Ready の前の引き直しが失敗" 2 failed 0
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_GH_VIEW2=garbage
+ready_case "R23 Ready の前の引き直しが成功しても出力を読めない" 2 failed 0
+
+new_case; conf_ready
+run_hook "$(pr_input 'gh pr create --head other --fill' 'https://github.com/o/r/pull/13')"
+ready_case "R14 作った PR（13）と検査した PR（12）が違う" 2 skipped-unbound 0
+
+new_case; conf_ready
+run_hook "$(pr_input 'gh stack submit --auto')"
+ready_case "R15 stack は Ready にしない" 0 off-stack 0
+
+new_case
+write_conf o__r <<EOF2
+WORKDIR=v2
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+READY_ON_PASS=1
+EOF2
+run_hook "$(pr_input)"
+assert_eq "R16 型検査だけで outcome は passed" "passed" "$(jq_end .outcome)"
+ready_case "R16 起動スモークが設定に無い" 2 skipped-incomplete 0
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_TYPECHECK_SIDE='echo changed >>a.txt'
+ready_case "R17 検査の間に範囲の中のファイルが変わった" 2 skipped-changed 0
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_TYPECHECK_SIDE='git commit -q --allow-empty -m moved'
+ready_case "R18 検査の間に HEAD が動いた" 2 skipped-changed 0
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_GH_HEAD_POST=1111111111111111111111111111111111111111
+ready_case "R19 Ready の直後に head が動いた" 2 done-head-changed 1
+assert_contains "R19 未検査の head を知らせる" "$ERR" "11111111"
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_LOCK_TOP="$C/home"
+ready_case "R20 範囲の git status が失敗（fail-closed）" 2 skipped-dirty 0
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_LOCK_RM_SCOPE=1
+ready_case "R20 範囲のファイルが読めない（fail-closed）" 2 skipped-dirty 0
+
+new_case
+mkdir -p "$C_JSONL"
+( cd "$REPO_ROOT" && hook_env bash shared/scripts/hook-pr-local-checks.sh --run "$C_REPO" ) >"$C/out" 2>"$C/err"
+assert_eq "R21 設定キー無し・記録を書けない --run の passed は 0（今と同じ）" "0" "$?"
+
+new_case; conf_ready
+run_hook "$(pr_input)" FAKE_GH_VIEW_POST=fail
+ready_case "R22 Ready の後の引き直しが失敗しても done" 0 "done" 1
 
 # ============================================================
 # settings.json の登録の形

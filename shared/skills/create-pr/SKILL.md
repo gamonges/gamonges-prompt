@@ -278,6 +278,8 @@ gh pr create \
 
 ドラフト PR として作成し、ユーザーが内容を確認してから公開できるようにします。
 
+ローカル検査の設定（`~/.config/gamonges-prompt/pr-local-checks/<owner>__<repo>.conf`）が `READY_ON_PASS=1` の repo では、依頼に「draft にしない」とあっても `--draft` を外さない。Ready は hook が、その HEAD で型検査と起動スモークが passed になった後に出す。Codex で動いているとき・hook を止めているとき（`~/.local/state/pr-local-checks/disabled`）は hook が動かないので、PR を作った後に `~/.claude/scripts/hook-pr-local-checks.sh --run` を 1 回流す（passed なら同じ判定で Ready になる）。
+
 ### Phase 6.5: シリーズへの登録と同期
 
 Phase 4.5.3 で**シリーズの PR**（`series:` があり series.md もある）と判定したときだけ行う。`$S` は `series:` の値、`$SYNC` は `python3 ~/.claude/skills/series-sync/scripts/series_sync.py`（`$SYNC` は本文の略記。実行するときは毎回展開して書く。シェル変数に入れて `$SYNC check …` とすると、zsh では引数に分かれずに失敗する）（`disable-model-invocation: true` の skill は `Skill` ツールで呼べないので、`../series-sync/SKILL.md` を読んでスクリプトを直接実行する）。
@@ -307,7 +309,7 @@ gh pr view --web
 - 作成された PR の番号と URL
 - PR のタイトル
 - 生成された PR 本文の主要な内容
-- ローカル検査: プロジェクトの設定（`~/.config/gamonges-prompt/pr-local-checks/`）があれば、PostToolUse の hook が裏で型検査と起動スモークを流し、成功以外の結果は後でこのセッションに届く（成功は記録だけ）。待たずに次に進んでよい（`-p` のセッションだけは、検査が終わるまでツールの結果が返らない。詳細は README の「PR 作成後のローカル検査」）
+- ローカル検査: プロジェクトの設定（`~/.config/gamonges-prompt/pr-local-checks/`）があれば、PostToolUse の hook が裏で型検査と起動スモークを流し、成功以外の結果は後でこのセッションに届く（成功は記録だけ）。待たずに次に進んでよい（`-p` のセッションだけは、検査が終わるまでツールの結果が返らない。詳細は README の「PR 作成後のローカル検査」）。`READY_ON_PASS=1` の repo では、passed なら hook が Ready にする。成功以外と Ready にできなかった回は後で届く
 - 全体像（Phase 4.5.3 の分岐ごと）:
   - 単独の PR: 図を入れたか。省いたなら理由を 1 行
   - シリーズの PR: 登録した段と同期の結果（`../series-sync/SKILL.md` の「同期の手順」の手順 7 の項目: 書いた PR・unchanged・skipped・mismatch・failed・error・plan の DIR）。キャンセルしたなら「後で `/series-sync` を実行すれば全体像が入る」
@@ -317,7 +319,7 @@ gh pr view --web
 - 次のステップ:
   - 関連リンクを追加する
   - 動作確認チェックリストを確認する
-  - ドラフトを解除して公開する
+  - ドラフトを解除して公開する（`READY_ON_PASS=1` でない repo だけ）
   - レビュアーをアサインする
 
 例:

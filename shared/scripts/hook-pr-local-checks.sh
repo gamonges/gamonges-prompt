@@ -20,6 +20,14 @@
 #   exit 2（idle のセッションも起こす）。Orca の supervised worker（ORCA_TERMINAL_HANDLE が structworker_ で始まる）
 #   には coordinator に知らせる行を足す。-p（print）のセッションでは hook が終わるまでツールの結果が返らない（実測）。
 #   Codex（入力に turn_id がある）は async を同期で走らせるので何もしない。
+#   READY_ON_PASS=1 の repo では、passed でも Ready にできなかった回（下の ready が off・off-stack・done・already 以外）も起こす。
+#
+# Ready（READY_ON_PASS=1 のときだけ）: この回に作った PR（stdout の URL の番号）が検査した PR で、型検査と起動スモークが
+#   両方 passed・検査の前後で HEAD と検査範囲（WORKDIR と FRESHNESS の元）が変わらず範囲に未コミットの変更が無い・
+#   PR が OPEN で draft・PR の head が検査した HEAD と同じなら、gh pr ready <その PR> を打つ。外に出る操作はこの 1 つだけ。
+#   stack（gh stack submit）と Codex は外（Codex は PR を作った後に --run で同じ判定を通す）。--run は URL が無いので
+#   checkout 中のブランチの PR を対象にする。gh pr ready は期待する head を受け取れないので、引き直しと Ready の間の
+#   push は防げず、Ready の後の引き直しで検出して done-head-changed で起こすだけ（Ready は戻さない）
 #
 # 設定: ${PR_LOCAL_CHECKS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-prompt/pr-local-checks}/<owner>__<repo>.conf
 #   KEY=VALUE。source しない（既知のキーだけを文字列として読む）。キー:
@@ -33,6 +41,7 @@
 #     FRESHNESS           <元> -> <生成物>（複数行可。worktree のルートからの相対パス）。生成物の一番古いファイルが元の一番新しい
 #                         ファイルより古い、または生成物が無ければ、検査を流さず skipped-prereq にして理由を残す（worktree は書き換えない）。
 #                         ブランチを行き来して時刻だけ新しくなった元も「古い」とみなす（流して誤検出するより飛ばす側に倒す）
+#     READY_ON_PASS       1 で passed の後に Ready にする（上の「Ready」）。0 か未記入で無効。他の値は config-error
 #
 # 記録（外の automation が読む。キーを変えるときは README も直す）:
 #   ${PR_LOCAL_CHECKS_LOG_DIR:-$HOME/.claude/logs}/pr-local-checks.jsonl に 1 回 2 行（event: start / end）。end が無い start は途中で殺された回。
@@ -42,14 +51,18 @@
 #     "typecheck":{"status":"passed|failed|skipped-prereq|not-configured|not-run","duration_s":48,"errors":3,"errors_in_diff":2},
 #     "smoke":{"status":…,"duration_s":131},"outcome":"passed|failed|timeout|skipped-prereq|skipped-moved|lock-error|inner-error|no-pr|gh-error|config-error",
 #     "phase":"lock-wait|typecheck-precheck|typecheck|smoke-precheck|smoke|unknown|null",
-#     "skip_reason":"生成物・依存が古い: …|<kind>-precheck が失敗しました（…）|null"}
+#     "skip_reason":"生成物・依存が古い: …|<kind>-precheck が失敗しました（…）|null",
+#     "checked_head":"<検査した HEAD>|null","ready":"off|off-stack|done|already|done-head-changed|skipped-unbound|
+#       skipped-incomplete|skipped-dirty|skipped-changed|skipped-head|skipped-closed|failed"}
+#   checked_head: 内側がロックの中で見た HEAD（検査が走らなかった回は null）。head は終わった時点のローカルの HEAD
+#   ready: off は設定で無効か outcome が passed でない回。値の意味は README の「PR 作成後のローカル検査」
 #   lock_wait_s: ロックを取りに行ってから取れるまで。取れなかった回は諦めるまで（時間切れは止め始めるまで）。ロックまで行かなかった回は null
 #   null になるもの: phase は outcome が timeout 以外のとき・pr は PR を引けなかったとき・lock_acquired_at はロックを取れなかったとき・
 #     duration_s は検査が走らなかったとき・errors_in_diff は型エラーが 0 件のときか差分を取れなかったとき。unknown は timeout で段を特定できなかったとき
 #   各回の出力は <LOG_DIR>/pr-local-checks/<run_id>/ に置き、完了した回を新しい方から 30 回分だけ残す
 #
 # 止める: ${PR_LOCAL_CHECKS_STATE_DIR:-$HOME/.local/state/pr-local-checks}/disabled を置く
-# 手動の再実行: hook-pr-local-checks.sh --run [<dir>]（結果は stdout。passed は exit 0、それ以外は exit 1）
+# 手動の再実行: hook-pr-local-checks.sh --run [<dir>]（結果は stdout。passed かつ ready が off・done・already なら exit 0、それ以外は exit 1）
 
 set -uo pipefail
 
@@ -159,6 +172,17 @@ stale_reason() {  # $1=worktree のルート $2=「元<TAB>生成物」の行の
     done <"$2"
 }
 
+# 検査範囲の git status --porcelain を出す。範囲のファイル（$rd/scope）か worktree のルート（$rd/top）が読めない・git が失敗したら 1
+scope_status() {  # $1=run_dir
+    local top p
+    local -a paths=()
+    top="$(cat "$1/top" 2>/dev/null)" || return 1
+    [ -n "$top" ] && [ -s "$1/scope" ] || return 1
+    while IFS= read -r p; do [ -n "$p" ] && paths+=("$p"); done <"$1/scope"
+    [ "${#paths[@]}" -gt 0 ] || return 1
+    git -C "$top" status --porcelain -- "${paths[@]}" 2>/dev/null
+}
+
 # ============================================================
 # 内側: ロックを取った後に、ロックのスクリプトの子として走る
 # ============================================================
@@ -183,6 +207,13 @@ inner_main() {
         exit 0
     fi
     if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then echo true >"$rd/dirty"; fi
+    # 検査範囲（WORKDIR と FRESHNESS の元）の状態を検査の前に控える。Ready の判断に使う（記録の dirty は worktree 全体のまま）。
+    # 観測できなければ unknown（Ready は止まる側に倒す）
+    if scope_status "$rd" >"$rd/scope_before"; then
+        if [ -s "$rd/scope_before" ]; then echo dirty >"$rd/scope_state"; else echo clean >"$rd/scope_state"; fi
+    else
+        echo unknown >"$rd/scope_state"
+    fi
 
     local stale
     stale="$(stale_reason "$(cat "$rd/top")" "$rd/cfg.freshness")"
@@ -222,6 +253,15 @@ inner_main() {
         echo $((t1 - t0)) >"$rd/$kind.duration"
         if [ "$rc" -eq 0 ]; then echo passed >"$rd/$kind.status"; else echo failed >"$rd/$kind.status"; fi
     done
+    # 検査の後にもう一度見る。型検査と起動スモークの間の checkout・編集を見逃すと、検査が見た中身と PR の中身が違いうる。
+    # 範囲は前が clean のときだけ取り直す（dirty・unknown なら Ready は skipped-dirty で必ず止まる）
+    if [ "$(git rev-parse HEAD 2>/dev/null)" != "$head" ]; then
+        : >"$rd/changed_during"
+    elif [ "$(cat "$rd/scope_state")" = clean ]; then
+        if ! scope_status "$rd" >"$rd/scope_after" || ! cmp -s "$rd/scope_before" "$rd/scope_after"; then
+            : >"$rd/changed_during"
+        fi
+    fi
     rm -f "$rd/phase"
     echo ran >"$rd/inner_outcome"
     exit 0
@@ -273,6 +313,7 @@ read_conf() {  # $1=ファイル
     local line key value
     C_WORKDIR="."; C_LOCK=""; C_TYPECHECK=""; C_SMOKE=""; C_TYPECHECK_PRECHECK=""; C_SMOKE_PRECHECK=""; C_TIMEOUT=1200
     C_FRESHNESS=""
+    C_READY_ON_PASS=0
     CONF_ERR=""
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in '' | '#'* | [[:space:]]'#'*) continue ;; *=*) ;; *) continue ;; esac
@@ -291,6 +332,7 @@ read_conf() {  # $1=ファイル
             SMOKE_PRECHECK) C_SMOKE_PRECHECK="$value" ;;
             TIMEOUT) C_TIMEOUT="$value" ;;
             FRESHNESS) add_freshness "$value" ;;
+            READY_ON_PASS) C_READY_ON_PASS="$value" ;;
         esac
     done <"$1"
     # ./v2/ と v2 を同じにする（差分のファイル名と突き合わせる前置きがずれないように）
@@ -302,6 +344,10 @@ read_conf() {  # $1=ファイル
             //*) CONF_ERR="WORKDIR に絶対パスは使えません（${C_WORKDIR}）" ;;
             */../*) CONF_ERR="WORKDIR に .. は使えません（${C_WORKDIR}）" ;;
         esac
+    fi
+    # 黙って既定値に直すと、opt-in の打ち間違いで Ready が黙って止まる
+    if [ -z "$CONF_ERR" ]; then
+        case "$C_READY_ON_PASS" in 0 | 1) ;; *) CONF_ERR="READY_ON_PASS は 0 か 1 で書きます（${C_READY_ON_PASS}）" ;; esac
     fi
     [ -z "$CONF_ERR" ] && [ -z "$C_LOCK" ] && CONF_ERR="LOCK がありません"
     [ -z "$CONF_ERR" ] && [ -z "$C_TYPECHECK" ] && [ -z "$C_SMOKE" ] && CONF_ERR="TYPECHECK と SMOKE のどちらもありません"
@@ -385,6 +431,105 @@ on_signal() {
     exit 143
 }
 
+# try_ready: passed の回に、検査した PR を Ready にするかを決めて打つ。結果を READY（記録の ready の値）と READY_NOTE に入れる。
+# 外に出る操作は、この回に作って検査した PR 1 本への gh pr ready だけ（--undo・push・コメントはしない）
+try_ready() {  # $1=trigger $2=worktree のルート $3=PR 番号 $4=run_dir $5=型検査の status $6=起動スモークの status
+    local trigger="$1" top="$2" pr="$3" rd="$4" checked view rc st draft h
+    READY=off
+    READY_NOTE=""
+    [ "${C_READY_ON_PASS:-0}" = 1 ] && [ "$OUTCOME" = passed ] || return 0
+    if [ "$trigger" = stack ]; then
+        READY=off-stack  # 本文の上書きが submit の後に来る・検査するのは checkout 中のレイヤーだけ
+        return 0
+    fi
+    if [ "$trigger" = create ]; then
+        case "
+${URL_PRS:-}
+" in
+            *"
+$pr
+"*) ;;
+            *)
+                READY=skipped-unbound
+                READY_NOTE="検査した PR #${pr}（checkout 中のブランチの PR）が、作った PR（$(printf '%s' "${URL_PRS:-}" | tr '\n' ' ')）の中にない"
+                return 0
+                ;;
+        esac
+    fi
+    if [ "$5" != passed ] || [ "$6" != passed ]; then
+        READY=skipped-incomplete
+        READY_NOTE="型検査と起動スモークの両方が passed でない（型検査: $5・起動スモーク: $6）"
+        return 0
+    fi
+    if [ -e "$rd/changed_during" ]; then
+        READY=skipped-changed
+        READY_NOTE="検査の間に HEAD か検査範囲（$(tr '\n' ' ' <"$rd/scope" 2>/dev/null)）の中身が変わった"
+        return 0
+    fi
+    case "$(file_or "$rd/scope_state" "")" in
+        clean) ;;
+        dirty)
+            READY=skipped-dirty
+            READY_NOTE="検査範囲に未コミットの変更がある: $(head -5 "$rd/scope_before" | tr '\n' ' ')"
+            return 0
+            ;;
+        *)
+            READY=skipped-dirty
+            READY_NOTE="検査範囲の状態を確かめられなかった"
+            return 0
+            ;;
+    esac
+    checked="$(file_or "$rd/head" "")"
+    view="$(cd "$top" && with_deadline "$GH_TIMEOUT" gh pr view "$pr" --json isDraft,headRefOid,state 2>"$rd/ready.err")"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        READY=failed
+        READY_NOTE="gh pr view ${pr} が失敗した（rc=${rc}）: $(head -c 300 "$rd/ready.err")"
+        return 0
+    fi
+    st="$(printf '%s' "$view" | jq -r '.state // empty' 2>/dev/null)"
+    draft="$(printf '%s' "$view" | jq -r '.isDraft' 2>/dev/null)"
+    h="$(printf '%s' "$view" | jq -r '.headRefOid // empty' 2>/dev/null)"
+    if [ -z "$st" ] || [ -z "$h" ] || { [ "$draft" != true ] && [ "$draft" != false ]; }; then
+        READY=failed
+        READY_NOTE="gh pr view ${pr} の出力を読めなかった"
+        return 0
+    fi
+    if [ "$st" != OPEN ]; then
+        READY=skipped-closed
+        READY_NOTE="PR の状態が ${st}"
+        return 0
+    fi
+    # Ready かどうかによらず、head が動いた PR は検査の結果がその PR を表していないので先に見る
+    if [ -z "$checked" ] || [ "$h" != "$checked" ]; then
+        READY=skipped-head
+        READY_NOTE="PR の head（$(printf '%s' "$h" | cut -c1-8)）が検査した HEAD（$(printf '%s' "$checked" | cut -c1-8)）と違う"
+        return 0
+    fi
+    if [ "$draft" = false ]; then
+        READY=already
+        return 0
+    fi
+    (cd "$top" && with_deadline "$GH_TIMEOUT" gh pr ready "$pr") >/dev/null 2>"$rd/ready.err"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        READY=failed
+        READY_NOTE="gh pr ready ${pr} が失敗した（rc=${rc}）: $(head -c 300 "$rd/ready.err")"
+        return 0
+    fi
+    # gh pr ready は期待する head を受け取れないので、引き直しとの間の push は防げない。後から検出して起こす（Ready は戻さない）
+    h="$(cd "$top" && with_deadline "$GH_TIMEOUT" gh pr view "$pr" --json headRefOid 2>/dev/null | jq -r '.headRefOid // empty' 2>/dev/null)"
+    if [ -z "$h" ]; then
+        READY="done"
+        READY_NOTE="Ready の後の head を確かめられなかった"
+    elif [ "$h" != "$checked" ]; then
+        READY=done-head-changed
+        READY_NOTE="Ready にしたが、直後に head が $(printf '%s' "$h" | cut -c1-8) に動いた（未検査）。CI の結果を見る"
+    else
+        READY="done"
+    fi
+}
+
 # run_checks: 1 回分を流して記録し、結果の文を MSG に、outcome を OUTCOME に入れる
 run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
     local trigger="$1" top="$2" slug="$3" conf run_id rd started lock_pid rc timed_out=0 now waited
@@ -458,6 +603,7 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
         printf '%s' "$C_SMOKE_PRECHECK" >"$rd/cfg.smoke.precheck"
         printf '%s' "$C_FRESHNESS" >"$rd/cfg.freshness"
         printf '%s' "$top" >"$rd/top"
+        { printf '%s\n' "$C_WORKDIR"; printf '%s' "$C_FRESHNESS" | cut -f1; } >"$rd/scope"
         # 内側は写しで起動する（ロック待ちの間に install で置き換わっても、外側と同じ版で走る）
         cp "$SELF" "$rd/hook.sh"
         local -a lockw
@@ -537,6 +683,12 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
         fi
     fi
 
+    try_ready "$trigger" "$top" "$pr" "$rd" "$tc_status" "$sm_status"
+    case "$READY" in off | off-stack | done | already) READY_OK=1 ;; *) READY_OK="" ;; esac
+    # 検査した HEAD: 検査が 1 つでも走った回だけ（ロック待ちで動いた回・鮮度で飛ばした回は null）
+    local checked_head=""
+    case "$tc_status $sm_status" in *passed* | *failed*) checked_head="$(file_or "$rd/head" "")" ;; esac
+
     # ロック待ち = ロックを取りに行ってから取れるまで。取れなかった回は諦めるまで（時間切れなら止め始めるまで）。
     # ロックまで行かなかった回は null
     local ended lock_acq_iso="null" lock_wait=null
@@ -558,11 +710,12 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
         --argjson pr "${pr:-null}" --arg k "$session_kind" --arg a "$(iso "$started")" --argjson la "$lock_acq_iso" \
         --arg e "$(iso "$ended")" --argjson lw "$lock_wait" --argjson tt $((ended - started)) --argjson d "$dirty" \
         --argjson lr "$lock_rc" --argjson to "$timeout_json" --arg sr "$skip_reason" --arg ts "$tc_status" --argjson td "$tc_dur" --argjson ec "$err_count" --argjson ed "$in_diff" \
-        --arg ss "$sm_status" --argjson sd "$sm_dur" --arg o "$OUTCOME" --argjson ph "$phase_json" \
+        --arg ss "$sm_status" --argjson sd "$sm_dur" --arg o "$OUTCOME" --argjson ph "$phase_json" --arg ch "$checked_head" --arg rdy "$READY" \
         '{schema:1,event:"end",run_id:$r,trigger:$t,repo:$s,branch:$b,head:$h,pr:$pr,session_kind:$k,started_at:$a,
           lock_acquired_at:$la,ended_at:$e,lock_wait_s:$lw,total_s:$tt,timeout_s:$to,dirty:$d,lock_rc:$lr,
           typecheck:{status:$ts,duration_s:$td,errors:$ec,errors_in_diff:$ed},smoke:{status:$ss,duration_s:$sd},
-          outcome:$o,phase:$ph,skip_reason:(if $sr == "" then null else $sr end)}')" || JSONL_FAILED=1
+          outcome:$o,phase:$ph,skip_reason:(if $sr == "" then null else $sr end),
+          checked_head:(if $ch == "" then null else $ch end),ready:$rdy}')" || JSONL_FAILED=1
     : >"$rd/done"
     cleanup_runs
 
@@ -603,6 +756,28 @@ ${sline}"
         [ "$sm_status" = failed ] && MSG="${MSG}
 $(tail -n 30 "$rd/smoke.log" | sed 's/^/  /')（全件は ${rd}/smoke.log）"
     fi
+    case "$READY" in
+        off) ;;
+        done | already | off-stack)
+            local rline="- Ready: ${READY}"
+            case "$READY" in
+                done) rline="${rline}（gh pr ready を打った）" ;;
+                already) rline="${rline}（PR は既に Ready）" ;;
+                off-stack) rline="${rline}（stack の PR は hook が Ready にしない）" ;;
+            esac
+            [ -n "$READY_NOTE" ] && rline="${rline}。${READY_NOTE}"
+            MSG="${MSG}
+${rline}"
+            ;;
+        done-head-changed)
+            MSG="${MSG}
+- Ready: ${READY}。${READY_NOTE}"
+            ;;
+        *)
+            MSG="${MSG}
+- Ready にしなかった（${READY}）: ${READY_NOTE}。直したら push してから --run を流し直す（passed なら hook が Ready にする）。自分で Ready にしない"
+            ;;
+    esac
     [ -n "$lock_acq" ] && MSG="${MSG}
 - ロック待ち: ${lock_wait} 秒 / 合計: $((ended - started)) 秒"
     [ "$dirty" = true ] && MSG="${MSG}
@@ -619,10 +794,16 @@ $(tail -n 30 "$rd/smoke.log" | sed 's/^/  /')（全件は ${rd}/smoke.log）"
             inner-error) next="内側が途中で終わった（強制終了・メモリ不足など）。${rd}/lock.log と各ログを確かめてから流し直す。" ;;
             *) next="設定・gh・ロックを確かめる。" ;;
         esac
+        if [ "${C_READY_ON_PASS:-0}" = 1 ]; then
+            case "$OUTCOME" in failed | skipped-prereq) next="${next}直して push し、--run で流し直す。passed なら hook が Ready にする。自分で Ready にしない。" ;; esac
+        fi
         MSG="${MSG}
 次にすること: ${next}確かめ直すなら ${SELF} --run を Bash の run_in_background で 1 回だけ流す（同じロックで順番待ちする。push する前に流すと skipped-moved になる）。typecheck を直接、並べて流さない。"
-        [ "$session_kind" = orca-worker ] && MSG="${MSG}
-このセッションは Orca の worker なので、この結果を coordinator に orca orchestration send で知らせる（PR 番号・outcome・直すかどうか）。"
+    fi
+    # passed でも Ready にできなかった PR は人の番なので、coordinator が拾えるように同じ行を出す
+    if [ "$session_kind" = orca-worker ] && { [ "$OUTCOME" != passed ] || [ -z "$READY_OK" ]; }; then
+        MSG="${MSG}
+このセッションは Orca の worker なので、この結果を coordinator に orca orchestration send で知らせる（PR 番号・outcome・ready・直すかどうか）。"
     fi
 }
 
@@ -638,7 +819,8 @@ if [ "${1:-}" = "--run" ]; then
     trap on_signal TERM HUP INT
     run_checks manual "$top" "$slug"
     printf '%s\n' "$MSG"
-    [ "$OUTCOME" = passed ]
+    # passed でも Ready にできなかった回（skipped-*・failed・done-head-changed）は 1。記録の失敗は入れない
+    [ "$OUTCOME" = passed ] && [ -n "$READY_OK" ]
     exit $?
 fi
 
@@ -1044,13 +1226,17 @@ done <<EOF
 $CANDS
 EOF
 [ -z "$TRIGGER" ] && exit 0
+# 作った PR の番号（Ready の対象を、この回に作った PR に結び付ける。--head に別のブランチを渡すと checkout 中のブランチの PR と違いうる）
+URL_PRS="$(printf '%s\n' "$STDOUT" | grep -oE 'https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[0-9]+' |
+    sed -E 's#https://github\.com/([^/]+/[^/]+)/pull/([0-9]+)#\1 \2#' | awk -v s="$SLUG" 'tolower($1) == s { print $2 }')"
 [ -e "$STATE_DIR/disabled" ] && exit 0
 [ -f "$(conf_path "$SLUG")" ] || exit 0
 
 trap on_signal TERM HUP INT
 run_checks "$TRIGGER" "$TOP" "$SLUG"
-# 成功は起こさない。ただし記録を書けなかった回は、計測が黙って欠けるので成功でも知らせる
-if [ "$OUTCOME" = passed ] && [ -z "${JSONL_FAILED:-}" ]; then
+# 成功は起こさない。ただし記録を書けなかった回は、計測が黙って欠けるので成功でも知らせる。
+# passed でも Ready にできなかった回（ready が off・off-stack・done・already 以外）は人の番なので起こす
+if [ "$OUTCOME" = passed ] && [ -z "${JSONL_FAILED:-}" ] && [ -n "$READY_OK" ]; then
     exit 0
 fi
 printf '%s\n' "$MSG" >&2
