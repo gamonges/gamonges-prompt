@@ -3402,6 +3402,191 @@ EOF"
 hl "HL-21a 解析できない引用の後の重い処理 → deny" deny "echo \$'a\\'b'; pnpm typecheck"
 hl "HL-21b 解析できない引用だけ → 通す" pass "echo \$'a\\'b'"
 
+# --- WS: 手書きの指示書・段 P を飛ばした PR の後の指示書での worker の起動を止める（hook-require-worker-spec.sh） ---
+# 指示書は repo の worker-spec.py で作る（CLI が書いた印つきの指示書・段 P の依頼文）。hook は自分の隣の worker-spec.py を呼ぶ
+WS_HOOK="$REPO_ROOT/shared/scripts/hook-require-worker-spec.sh"
+WS_CLI="$REPO_ROOT/shared/scripts/worker-spec.py"
+WS_ER="$REPO_ROOT/shared/scripts/evidence-report.py"
+WS_TPL="$REPO_ROOT/shared/skills/brief/reference"
+WS_W="$(cd "$WORK" && pwd -P)/ws"
+mkdir -p "$WS_W/rules" "$WS_W/specs"
+printf -- '- マージしない\n' >"$WS_W/rules/common.md"
+: >"$WS_W/rules/demo.md"
+ws_repo() {  # $1=パス: feat/x のコミット 1 つと tmp/ を持つ repo
+    mkdir -p "$1" && git -C "$1" init -q -b feat/x && git -C "$1" config user.email t@example.com && git -C "$1" config user.name t
+    printf 'tmp/\n' >"$1/.gitignore" && echo a >"$1/a.txt" && git -C "$1" add a.txt .gitignore && git -C "$1" commit -q -m init && mkdir -p "$1/tmp"
+}
+# PR の前の指示書（印つき）
+WS_A="$WS_W/a"; ws_repo "$WS_A"
+printf '# 計画\n' >"$WS_A/tmp/plan.md"
+python3 "$WS_CLI" spec --worktree "$WS_A" --out "$WS_W/specs/pre.md" --goal g --done d --steps plan-lgtm \
+    --rules-dir "$WS_W/rules" --repo demo --templates-dir "$WS_TPL" >/dev/null
+WS_PRE="$WS_W/specs/pre.md"
+# 手書き（印を消した写し）。$ を含む名前の写しも置く（CLI の出力名は $ を含みうる）
+grep -v '^<!-- worker-spec:' "$WS_PRE" >"$WS_W/specs/hand.md"
+WS_HAND="$WS_W/specs/hand.md"
+cp "$WS_PRE" "$WS_W/specs/a\$b.md"
+# 段 P の依頼文
+WS_V="$WS_W/v"; ws_repo "$WS_V"
+(cd "$WS_V" && python3 "$WS_ER" append --skill implement --artifact a.txt --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし >/dev/null)
+python3 "$WS_CLI" verify-spec --worktree "$WS_V" --out "$WS_W/specs/verify.md" --templates-dir "$WS_TPL" >/dev/null
+WS_VER="$WS_W/specs/verify.md"
+# PR の後の指示書（段 P の PASS の後に作り、その後にコミットして段 P を古くする）
+WS_P="$WS_W/p"; ws_repo "$WS_P"
+(cd "$WS_P" && python3 "$WS_ER" append --skill implement --artifact a.txt --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし >/dev/null &&
+    line="$(python3 "$WS_ER" range)" &&
+    python3 "$WS_ER" append --skill verify --head "$(git rev-parse HEAD)" --range "${line%% *}" --range-hash "${line##* }" --verdict PASS \
+        --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし >/dev/null)
+python3 "$WS_CLI" spec --worktree "$WS_P" --out "$WS_W/specs/post.md" --goal g --done d --steps review --pr 61 --pr-branch feat/x \
+    --pr-head "$(git -C "$WS_P" rev-parse HEAD)" --rules-dir "$WS_W/rules" --repo demo --templates-dir "$WS_TPL" >/dev/null
+WS_POST="$WS_W/specs/post.md"
+for f in "$WS_PRE" "$WS_HAND" "$WS_VER" "$WS_POST"; do
+    [[ -f "$f" ]] || fail "WS の fixture が作れなかった: $f"
+done
+ws_run() {  # $1=command, $2=cwd（既定 WS_W）, $3=追加の jq, $4=hook（既定 WS_HOOK）, $5=PATH の先頭に足すディレクトリ
+    jq -n --arg c "$1" --arg w "${2:-$WS_W}" '{tool_input:{command:$c},cwd:$w}' | jq -c "${3:-.}" |
+        PATH="${5:+$5:}$PATH" bash "${4:-$WS_HOOK}" 2>&1
+    echo "${PIPESTATUS[2]}" > "$RC_FILE"
+}
+ws() {  # $1=ラベル, $2=deny|pass, $3=command, $4=cwd, $5=追加の jq
+    local out
+    out="$(ws_run "$3" "${4:-}" "${5:-}")"
+    if [[ "$2" == deny ]]; then
+        assert_hook_contains "$1" "$out" '"permissionDecision": "deny"'
+    else
+        assert_hook_empty "$1" "$out"
+    fi
+}
+WS_START="orca orchestration worker-start"
+for codex in "" '. + {turn_id:"t"}'; do
+    tag="${codex:+（Codex）}"
+    ws "WS-1 worker-start の無いコマンド → 通す$tag" pass "ls $WS_HAND" "" "$codex"
+    ws "WS-2 インラインの --spec → 通す$tag" pass "$WS_START --spec '短い依頼' --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-3 --task と --retry-of → 通す$tag" pass "$WS_START --task T1 --retry-of D1 --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-4 手書きの指示書 → deny$tag" deny "$WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-5 CLI の指示書・印と同じ起動先 → 通す$tag" pass "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-6 段 P の依頼文 → 通す$tag" pass "$WS_START --spec-file $WS_VER --worktree path:$WS_W/new --agent claude" "" "$codex"
+    # 解析の素通し: 行継続・リダイレクト・引用で 1 語になった起動（どれも手書きは deny、CLI の指示書は通す）
+    ws "WS-22a 語の間の行継続で折った手書き → deny$tag" deny "$WS_START \\
+  --spec-file $WS_HAND --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-22b orchestration の後の行継続 → deny$tag" deny "orca orchestration \\
+  worker-start --spec-file $WS_HAND --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-22c 語の内部の行継続（足切りの前） → deny$tag" deny "orca orchestration worker-\\
+start --spec-\\
+file $WS_HAND --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-22d 行継続で折った CLI の指示書 → 通す$tag" pass "$WS_START \\
+  --spec-file $WS_PRE \\
+  --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-22e 語の内部の行継続で折った CLI の指示書 → 通す$tag" pass "orca orchestration worker-\\
+start --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-23a リダイレクトの後の手書き → deny$tag" deny "$WS_START > /dev/null --spec-file $WS_HAND --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-23b 2>&1 の後の手書き → deny$tag" deny "$WS_START --json 2>&1 --spec-file $WS_HAND --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-23c 引用した記号の後の手書き → deny$tag" deny "$WS_START --task-title '>' --spec-file $WS_HAND --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-23d リダイレクトを挟んだ CLI の指示書 → 通す$tag" pass "$WS_START --json > /dev/null --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-24a bash -c の中の手書き → deny$tag" deny "bash -c '$WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude'" "" "$codex"
+    ws "WS-24b sh -lc の中の手書き → deny$tag" deny "sh -lc \"$WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude\"" "" "$codex"
+    ws "WS-24c eval の中の手書き → deny$tag" deny "eval \"$WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude\"" "" "$codex"
+    ws "WS-24d ssh の中の手書き → deny$tag" deny "ssh host '$WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude'" "" "$codex"
+    ws "WS-24e 入れ子（bash -c の中の eval）の手書き → deny$tag" deny "bash -c \"eval '$WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude'\"" "" "$codex"
+    ws "WS-24f bash -c の中の CLI の指示書 → 通す$tag" pass "bash -c '$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude'" "" "$codex"
+    # --spec の値（今の実装でも期待どおり。解析の書き直しの回帰）
+    ws "WS-25a --spec の後の本物の --spec-file（手書き） → deny$tag" deny "$WS_START --spec 'x' --spec-file $WS_HAND --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-25b --spec の値がちょうど --spec-file → 通す$tag" pass "$WS_START --spec '--spec-file' --worktree path:$WS_A --agent claude" "" "$codex"
+done
+out="$(ws_run "$WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude")"
+assert_hook_contains "WS-4b 理由に CLI の手順" "$out" "worker-spec.py context"
+assert_hook_contains "WS-4c 理由に手順書" "$out" "worker-launch.md"
+assert_hook_contains "WS-4d 理由に止めた指示書" "$out" "$WS_HAND"
+ws "WS-7 = の形の手書き → deny" deny "$WS_START --spec-file=$WS_HAND --worktree=path:$WS_A --agent claude"
+ws "WS-7b = の形の CLI の指示書 → 通す" pass "$WS_START --spec-file=$WS_PRE --worktree=path:$WS_A --agent claude"
+ws "WS-8a 単引用の CLI の指示書 → 通す" pass "$WS_START --spec-file '$WS_PRE' --worktree 'path:$WS_A' --agent claude"
+ws "WS-8b 二重引用の手書き → deny" deny "$WS_START --spec-file \"$WS_HAND\" --worktree path:$WS_A --agent claude"
+ws "WS-8c \$ を含む実在の名前を単引用 → 通す" pass "$WS_START --spec-file '$WS_W/specs/a\$b.md' --worktree path:$WS_A --agent claude"
+ws "WS-8d 展開できない \$ → deny" deny "$WS_START --spec-file \$SPEC --worktree path:$WS_A --agent claude"
+# $HOME・~ の展開: 偽の HOME の下の指示書を渡す（HOME を替えると mise の shim の python3 が壊れるので /usr/bin を先に置く）
+ws_home() {  # $1=command → 出力（RC_FILE に rc）
+    jq -n --arg c "$1" --arg w "$WS_W" '{tool_input:{command:$c},cwd:$w}' |
+        HOME="$WS_W" PATH="/usr/bin:$PATH" bash "$WS_HOOK" 2>&1
+    echo "${PIPESTATUS[1]}" > "$RC_FILE"
+}
+assert_hook_empty "WS-8e \$HOME の前置きを展開して CLI の指示書を通す" "$(ws_home "$WS_START --spec-file \$HOME/specs/pre.md --worktree path:\$HOME/a --agent claude")"
+assert_hook_empty "WS-8f ~ の前置きを展開して CLI の指示書を通す" "$(ws_home "$WS_START --spec-file ~/specs/pre.md --worktree path:~/a --agent claude")"
+out="$(ws_home "$WS_START --spec-file \${HOME}/specs/hand.md --worktree path:$WS_A --agent claude")"
+assert_hook_contains "WS-8g \${HOME} を展開して手書きを止める（展開できない理由でなく launch-check で）" "$out" "手書きの指示書"
+ws "WS-9a 標準入力の指示書 → deny" deny "$WS_START --spec-file - --worktree path:$WS_A --agent claude"
+ws "WS-9b ヒアドキュメント → deny" deny "$WS_START --spec-file - --worktree path:$WS_A --agent claude <<'EOF'
+手書きの依頼
+EOF"
+ws "WS-10 cd の後の相対パス → deny" deny "cd $WS_W/specs && $WS_START --spec-file pre.md --worktree path:$WS_A --agent claude"
+out="$(ws_run "cd $WS_W/specs && $WS_START --spec-file pre.md --worktree path:$WS_A --agent claude")"
+assert_hook_contains "WS-10b 理由に絶対パス" "$out" "絶対パス"
+ws "WS-11a コマンド名が変数 → deny" deny "\$ORCA_CLI_COMMAND orchestration worker-start --spec-file $WS_HAND --worktree path:$WS_A --agent claude"
+ws "WS-11b cd の後 → deny" deny "cd /tmp && orca orchestration worker-start --spec-file $WS_HAND --worktree path:$WS_A --agent claude"
+ws "WS-11c コマンド置換の中 → deny" deny "echo \"\$(orca orchestration worker-start --spec-file $WS_HAND --worktree path:$WS_A --agent claude)\""
+WS_LONE="$WORK/ws-lone"; mkdir -p "$WS_LONE"; cp "$WS_HOOK" "$WS_LONE/"
+out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "$WS_LONE/hook-require-worker-spec.sh")"
+assert_hook_contains "WS-12 worker-spec.py が無い → deny" "$out" '"permissionDecision": "deny"'
+assert_hook_contains "WS-12b 理由に install" "$out" "setup.sh install"
+ws "WS-13 インラインの本文に --spec-file → 通す" pass "$WS_START --spec '本文に --spec-file /x.md と書いた依頼' --worktree path:$WS_A --agent claude"
+ws "WS-14 検索の引数 → 通す" pass "rg -n \"worker-start --spec-file\" README.md"
+ws "WS-15a 印と違う起動先 → deny" deny "$WS_START --spec-file $WS_PRE --worktree path:$WS_V --agent claude"
+out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_V --agent claude")"
+assert_hook_contains "WS-15b 理由に正しい起動先" "$out" "--worktree path:$WS_A"
+ws "WS-15c --worktree current → deny" deny "$WS_START --spec-file $WS_PRE --worktree current --agent claude"
+ws "WS-15d --worktree が無い → deny" deny "$WS_START --spec-file $WS_PRE --agent claude"
+ws "WS-16 閉じない引用 → deny" deny "$WS_START --spec-file '$WS_PRE --worktree path:$WS_A"
+WS_BADPY="$WORK/ws-badpy"; mkdir -p "$WS_BADPY"; printf '#!/bin/sh\nexit 1\n' >"$WS_BADPY/python3"; chmod +x "$WS_BADPY/python3"
+out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "" "$WS_BADPY")"
+assert_hook_contains "WS-17 python3 が落ちる → deny" "$out" '"permissionDecision": "deny"'
+# python3 の stderr: 警告だけでは止めず、落ちたときだけ理由に添える。wrapper は本物の python3 の実体を exec する
+# （名前で exec すると自分自身か mise の shim を引く）
+WS_REALPY="$(python3 -c 'import sys; print(sys.executable)')"
+WS_WARNPY="$WORK/ws-warnpy"; mkdir -p "$WS_WARNPY"
+printf '#!/bin/sh\necho "DeprecationWarning: ws-warn" >&2\nexec "%s" "$@"\n' "$WS_REALPY" >"$WS_WARNPY/python3"; chmod +x "$WS_WARNPY/python3"
+out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "" "$WS_WARNPY")"
+assert_hook_empty "WS-26a python3 の警告だけでは止めない（CLI の指示書）" "$out"
+out="$(ws_run "$WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude" "" "" "" "$WS_WARNPY")"
+assert_hook_contains "WS-26b 警告があっても手書きは止める" "$out" "手書きの指示書"
+WS_ERRPY="$WORK/ws-errpy"; mkdir -p "$WS_ERRPY"; printf '#!/bin/sh\necho ws-boom-stderr >&2\nexit 1\n' >"$WS_ERRPY/python3"; chmod +x "$WS_ERRPY/python3"
+out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "" "$WS_ERRPY")"
+assert_hook_contains "WS-26c python3 が落ちたら理由に stderr" "$out" "ws-boom-stderr"
+# 時間切れ: 眠る偽の worker-spec.py。hook 全体の期限（WORKER_SPEC_HOOK_TIMEOUT）で deny し、期限の内側で戻る
+WS_SLOW="$WORK/ws-slow"; mkdir -p "$WS_SLOW"; cp "$WS_HOOK" "$WS_SLOW/"
+printf 'import time\ntime.sleep(30)\n' >"$WS_SLOW/worker-spec.py"
+ws_t0=$SECONDS
+out="$(jq -n --arg c "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" '{tool_input:{command:$c}}' |
+    WORKER_SPEC_HOOK_TIMEOUT=2 bash "$WS_SLOW/hook-require-worker-spec.sh" 2>&1)"
+ws_dt=$((SECONDS - ws_t0))
+assert_hook_contains "WS-27a 検査が期限を超えたら deny" "$out" '"permissionDecision": "deny"'
+assert_hook_contains "WS-27b 理由に時間切れ" "$out" "時間切れ"
+if [[ $ws_dt -le 10 ]]; then pass "WS-27c 期限の内側で戻る（${ws_dt} 秒）"; else fail "WS-27c 期限を過ぎても戻らない（${ws_dt} 秒）"; fi
+# 期限の不正値（数でない・0 以下）は既定の 20 秒に戻す（即座に時間切れにして正規の起動を止めない）
+for ws_lim in abc 0 -5; do
+    out="$(jq -n --arg c "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" '{tool_input:{command:$c}}' |
+        WORKER_SPEC_HOOK_TIMEOUT="$ws_lim" bash "$WS_HOOK" 2>&1)"
+    assert_hook_empty "WS-27d 期限が不正（${ws_lim}）でも CLI の指示書は通す" "$out"
+done
+# 一時ファイル（stderr の受け）を作れないときは止める（fail-closed）
+out="$(jq -n --arg c "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" '{tool_input:{command:$c}}' |
+    TMPDIR="$WORK/ws-no-such-tmpdir" bash "$WS_HOOK" 2>&1)"
+assert_hook_contains "WS-27e 一時ファイルを作れない → deny" "$out" "一時ファイルを作れない"
+# launch-check の rc=1 以外（印の壊れ rc=2）でも、理由に次の一手を出す
+{ cat "$WS_PRE"; grep '^<!-- worker-spec:' "$WS_PRE"; } >"$WS_W/specs/two.md"
+out="$(ws_run "$WS_START --spec-file $WS_W/specs/two.md --worktree path:$WS_A --agent claude")"
+assert_hook_contains "WS-28a 印が 2 つ（rc=2）→ deny" "$out" "launch-check rc=2"
+assert_hook_contains "WS-28b rc=2 でも理由に手順書" "$out" "worker-launch.md"
+ws "WS-18 PR の後で段 P の PASS が今に届いている → 通す" pass "$WS_START --spec-file $WS_POST --worktree path:$WS_P --agent claude"
+echo c >"$WS_P/c.txt"; git -C "$WS_P" add c.txt; git -C "$WS_P" commit -q -m c
+ws "WS-18b PR の後で段 P の後にコミット → deny" deny "$WS_START --spec-file $WS_POST --worktree path:$WS_P --agent claude"
+out="$(ws_run "$WS_START --spec-file $WS_POST --worktree path:$WS_P --agent claude")"
+assert_hook_contains "WS-18c 理由に段 P の手順" "$out" "verify-spec"
+out="$(printf '[]' | bash "$WS_HOOK" 2>&1)"; rc=$?
+if [[ $rc -eq 2 ]]; then pass "WS-20 オブジェクトでない入力 → exit 2"; else fail "WS-20 オブジェクトでない入力 → exit 2（rc=$rc: $out）"; fi
+# 登録: PreToolUse の Bash のグループの末尾（Codex の信頼キーの hook index を既存の hook でずらさない）
+ws_last="$(jq -r '[.hooks.PreToolUse[] | select(.matcher == "Bash")][0].hooks[-1].command' "$REPO_ROOT/claude/settings.json")"
+if [[ "$ws_last" == */.claude/scripts/hook-require-worker-spec.sh ]]; then pass "WS-21 settings.json の Bash の末尾に登録"; else fail "WS-21 settings.json の Bash の末尾が $ws_last"; fi
+ws "WS-19 2 つの起動の片方が手書き → deny" deny "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude && $WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude"
+
 echo
 echo "${pass_count} passed / ${fail_count} failed"
 [[ "$fail_count" -eq 0 ]] || exit 1

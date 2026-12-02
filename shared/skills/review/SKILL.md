@@ -497,4 +497,4 @@ Phase 4 の集約結果が以下のいずれかに該当する場合、追加の
 
 ### Phase 6: 証拠の節
 
-Phase 5 を行った場合はその結果を unified.md に統合した後、行わなかった場合は Phase 4 の後に、1 回だけ書く。`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill review --artifact tmp/review/unified.md --cmd <静的検査などで回したコマンド> --rc <終了コード> … --claim … --unverified …` で `tmp/report.md` に節を足す（回したコマンドが無ければ `--no-cmd`）。主張は Critical の要旨と件数、未確認は Codex のレビューが未実施だったことなど。終了コードの扱いは正典の表に従う
+Phase 5 を行った場合はその結果を unified.md に統合した後、行わなかった場合は Phase 4 の後に、1 回だけ書く。`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill review --artifact tmp/review/unified.md --head <Phase 1 の $head_sha の値> --cmd <静的検査などで回したコマンド> --rc <終了コード> … --claim … --unverified …` で `tmp/report.md` に節を足す（回したコマンドが無ければ `--no-cmd`）。`--head` はレビューした版で、PR の後の工程の前提（`check --verify-pr`）が段 P の HEAD と照合する（今の HEAD と違えば rc=4。レビューの間にコミットしたら、レビューをやり直す）。主張は Critical の要旨と件数、未確認は Codex のレビューが未実施だったことなど。終了コードの扱いは正典の表に従う
