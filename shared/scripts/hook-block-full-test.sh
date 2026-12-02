@@ -10,7 +10,7 @@
 #   「対象を絞った痕跡（位置引数のパス・--changed 等）が無ければ全件とみなして block」。
 #
 # 対象とする呼び出し（セグメントごと。&& ; | || で区切る）:
-#   - pnpm/npm/yarn [run] test | sql-test | test:ci | test:cov | test:watch
+#   - pnpm/npm/yarn [run] test | sql-test | test:ci | test:cov | test:watch | sql-test:ci | sql-test:cov | sql-test:watch
 #   - [pnpm exec | npx | pnpm | yarn] vitest [run|watch]（node_modules/.bin/vitest 等のパス指定も含む）
 # 絞った痕跡とみなすもの:
 #   - 位置引数（ファイル・ディレクトリ・名前のフィルタ）。値を取るオプションの値は数えない
@@ -75,7 +75,8 @@ is_full_test() {
         head="${t[i]:-}"
       else
         case "${t[i]:-}" in
-          test | sql-test | test:ci | test:cov | test:watch) kind=script; i=$((i + 1)) ;;
+          test | sql-test | test:ci | test:cov | test:watch \
+            | sql-test:ci | sql-test:cov | sql-test:watch) kind=script; i=$((i + 1)) ;;
           vitest) head=vitest ;;
           *) return 1 ;;
         esac

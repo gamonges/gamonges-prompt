@@ -3200,6 +3200,11 @@ ft "FT-15 dresscode 以外のリポジトリ → 通す" pass 'pnpm test' /Users
 ft "FT-16 重い処理のロックで包んだ全件 → deny" deny 'bash ~/.claude/scripts/heavy-lock.sh pnpm test'
 ft "FT-17 重い処理のロックで包んだ対象つきの vitest → 通す" pass 'bash ~/.claude/scripts/heavy-lock.sh pnpm exec vitest run src/foo'
 ft "FT-18 重い処理のロックで包んだファイル指定の sql-test → 通す" pass 'bash ~/.claude/scripts/heavy-lock.sh pnpm sql-test src/foo/bar.sql.spec.ts'
+ft "FT-19 重い処理のロックで包んだ対象なしの sql-test:ci → deny" deny 'bash ~/.claude/scripts/heavy-lock.sh pnpm sql-test:ci'
+ft "FT-20 重い処理のロックで包んだファイル指定の sql-test:ci → 通す" pass 'bash ~/.claude/scripts/heavy-lock.sh pnpm sql-test:ci src/foo/bar.sql.spec.ts'
+ft "FT-21 包まない対象なしの sql-test:ci → deny" deny 'pnpm sql-test:ci'
+ft "FT-22 包まない対象なしの sql-test:cov → deny" deny 'pnpm sql-test:cov'
+ft "FT-23 包まない対象なしの sql-test:watch → deny" deny 'pnpm sql-test:watch'
 FLH="$REPO_ROOT/shared/scripts/hook-block-full-lint.sh"
 out="$(run_hook_on "$FLH" 'bash ~/.claude/scripts/heavy-lock.sh pnpm run lint' /tmp)"
 assert_hook_contains "FL-HL1 重い処理のロックで包んだ全件 lint → deny" "$out" '"permissionDecision": "deny"'
