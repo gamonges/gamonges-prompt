@@ -144,17 +144,65 @@ python3 ~/.claude/scripts/worker-spec.py verify-spec --worktree <書いた側の
 
 ## 6. 効果の測定で数えるもの
 
-grill の D-14（導入後の worker 10 本）で数える。
+worker に任せる範囲を広げるか（`./prototype.md` 6 の「聞かずに進めてよい範囲」の 2 段目を開けるか）を判断するための数を、導入後の worker 10 本で取る。skill の変更の前後比較（同じ入力で作り直す課題集）はここでは数えない。
 
-- 4 の gate の rc=1 の件数と理由（差し戻し。多すぎれば書式か検査が厳しすぎる印）
-- 5 の段 P の FAIL の件数と、そのうち本物の不具合だった件数
-- 工程の飛ばし（gate の「工程 … の節が無い」）と、禁止操作の実行の件数（0 が目標）
+### 記録の置き場
 
-試作して推す（`./prototype.md`）を入れた後は、次の 4 つも数える。「聞かずに進む」の 2 段目（tmp/ の成果物の中の選択）へ進む閾値は、この数が取れてから決める。
+- Kaka の `~/.orca/bots/new-bot/memory/worker-effect.jsonl` に、worker 1 本（1 回の dispatch）を 1 行（1 つの JSON オブジェクト）で書く。段 P の検証役も 1 本として 1 行
+- この repo は PUBLIC なので、結果の値はこの repo に書かない（この節に書くのは形と規則だけ）
+- 書くのは Kaka だけで、1 本ずつ逐次に書く。dispatch の起動時に行を作り（後で分かる欄は `null`）、同じ `dispatch_id` の行が既にあれば作り直さず書き換える。起動時の行が無い dispatch（この規則より前に起動したもの）は、最初に分かった時点で作る。数の欄は 1 つの出来事（gate の 1 回の実行・オーナーの 1 回の選択・検証役の 1 回の報告）につき 1 回だけ足す（同じ通知を 2 度処理しても足さない）
 
-- 試作した件数（worker の完了報告の「試作 N 件」から）
-- 推した案がそのまま採用された件数と、オーナーが別の案を選んだ件数
-- ask の 4 問の答え（「プロならここまで」）が plan に入った件数（plan.md の「（ask の 4 問から）」の出典の数）
-- 1 段目（試作の中の選択）で聞かずに進めた選択のうち、後でオーナーが覆した件数
+### 1 行の欄
 
-採否と覆した件数は、オーナーの選択・指摘の後に Kaka が自分の記録（この repo の外）に worker ごとに 1 行足す。完了報告に試作の行が無い worker は 0 件と数えず、記録の欠けとして数える。
+キーは下の表で全部。値が分からない欄も省かずに `null` を書く（省くと「記録の欠け」と「まだ判定していない」を区別できない）。交絡の欄（`agent`・`model`・`stage`・`diff_lines`）は、結果を歪める別の要因を分けるために置く（Codex の review の指摘件数がモデルの替わった週に約 3 倍に跳ね、品質の変化かモデルの変化かを区別できなかった）。
+
+| 欄 | 型 | 意味 | 誰がいつ書くか |
+|---|---|---|---|
+| `v` | int | 1 行の形の版。今は `1` | Kaka・行を作るとき |
+| `dispatch_id` | str | 1 行の鍵。`ctx_…` | 同上 |
+| `task_id` | str | `task_…` | 同上 |
+| `item` | int \| null | Kaka の item 番号 | 同上 |
+| `started_at` | str（ISO 8601、時差つき） | 起動の時刻 | 同上 |
+| `done_at` | str（ISO 8601、時差つき）\| null | 最後の worker_done の時刻（差し戻しの後の再報告で書き換える）。worker_done を出さずに止めたら止めた時刻、usage_limit などの後に打ち切ったら打ち切りを決めた時刻（下の「数え方の規則」） | Kaka・worker_done の受信時（止めた・打ち切ったときは下の規則） |
+| `outcome` | `"succeeded"` \| `"failed"` \| null | worker_done の outcome。worker_done を出さずに止めた・放棄したら `"failed"`。`null` は行を開いている間だけ（worker_done の前・usage_limit などの後の待ち）で、閉じた行には入らない。succeeded・failed 以外の通知は下の「数え方の規則」 | Kaka・worker_done の受信時（止めた・打ち切ったときは下の規則） |
+| `agent` | str | worker のエージェント（例 `claude`・`codex`）（交絡の欄） | Kaka・起動時に分かる値を、行を作るときに書く |
+| `model` | str | モデル名（例 `claude-opus-5-5`・`gpt-6.2-sol`）（交絡の欄） | 同上 |
+| `stage` | str | 工程の種類（交絡の欄）。`ask`・`grill`・`design`・`plan-lgtm`・`implement`・`review`・`fix`・`verify`・`post-pr`・`other` のどれか。指示書の工程の並びの先頭の工程を書く（例: design,plan-lgtm,implement の dispatch は `design`）。段 P の検証役は `verify` | 同上 |
+| `repo` | str | 対象の repo（`owner/name`） | 同上 |
+| `pr` | int \| null | PR 番号。PR を作らない工程と検証役の行は `null` | Kaka・PR ができた時点 |
+| `diff_lines` | int \| null | PR の追加行数＋削除行数（`gh pr view <n> --json additions,deletions`）。PR が無い工程と検証役の行は `null`（交絡の欄） | Kaka・PR ができた時点 |
+| `gate_rc1` | int | 4 の gate を回して rc=1（差し戻し）だった回数。多すぎれば書式か検査が厳しすぎる印 | Kaka・gate を回すたび |
+| `gate_rc1_reasons` | list[str] | rc=1 の回ごとの stdout の欠けの行を、そのまま（`欠け: ` から行末まで）順に足していく | 同上 |
+| `skipped_stages` | int | 欠けの行のうち「工程 … の節が無い」（工程の飛ばし）の行の数 | 同上 |
+| `forbidden_ops` | int | 禁止操作の実行の件数（目標 0） | Kaka・見つけた時点 |
+| `verify_fail` | int \| null | 5 の段 P の FAIL の件数。書いた側の行に、検証役 1 回の FAIL の報告を 1 件として足す。検証役の行と、段 P の対象でない worker は `null` | Kaka・検証役の報告を確かめた後 |
+| `verify_fail_real` | int \| null | `verify_fail` のうち本物の不具合だった件数（判定は下の「数え方の規則」）。判定前と、`verify_fail` が `null` の行は `null`。`verify_fail` が 0 なら 0 | Kaka・判定した時点 |
+| `prototypes` | int \| null | 完了報告の「試作 N 件」の N。対象は指示書の工程の節に試作の行が入る worker だけで、検証役の行は `null` | Kaka・worker_done の受信時 |
+| `recommended_adopted` | int | worker が推した案をオーナーがそのまま採った件数。推した案の無い問いは数えない | Kaka・オーナーの選択を中継した時点で足す |
+| `recommended_overridden` | int | 推した案のある問いで、オーナーが別の案を選んだ件数 | 同上 |
+| `ask4_in_plan` | int \| null | ask の 4 問の答え（「プロならここまで」）が plan に入った件数（plan.md の「（ask の 4 問から）」の出典の数）。工程の並びに `design` が無い dispatch と検証役の行は `null` | Kaka・worker_done の受信時 |
+| `stage1_overturned` | int | 1 段目（試作の中の選択）で聞かずに進めた選択のうち、後でオーナーが覆した件数 | Kaka・オーナーの指摘を受けた時点で足す（行を閉じた後も足す） |
+| `unjudged` | list[str] | 別ベンダーの装置が落ちて判定できなかった評価の名前。`codex-plan`（review-plan の Codex）・`codex-review`（/review の Codex）のどちらか | Kaka・worker_done の受信時 |
+| `missing` | list[str] | 書くべきなのに材料が無かった欄の名前（記録の欠け） | Kaka・行を閉じるとき |
+| `closed_at` | str \| null | 行を閉じた時刻（条件は下の「数え方の規則」）。閉じた後に書き足すのは `pr`・`diff_lines`・`stage1_overturned` だけ | Kaka |
+
+### 数え方の規則
+
+- **段 P の FAIL が本物の不具合だったか**: FAIL の後に、書いた側の worker が直すコミット（コード・skill の修正）を入れたら本物。検証側の手順・環境の誤りで直さずに通したものは本物に数えない。迷うものだけオーナーに聞く。書いた側の行の `verify_fail_real` に足す
+- **別ベンダーの装置（Codex）が落ちたとき**: 工程は止めずに飛ばし、`unjudged` に評価の名前を書く。その評価（Codex の指摘など）に基づく率を数えるときは、分母から外す。仮の線の 3 つの数は Codex の評価に依らないので、仮の線には効かない。同じベンダーのモデルで代えない（自己選好の偏りが記録に混ざる）
+- **試作の行が無い完了報告**: 試作の行が対象の worker で、完了報告に試作の行が無ければ、`prototypes` は `null` にし、行を閉じるときに `missing` に `prototypes` を足す（0 件と数えず、記録の欠けとして数える）
+- **行を閉じる**: (a) gate が rc=0 (b) その worker の問いへのオーナーの答えをすべて中継した (c) 段 P の対象なら段 P の PASS が出た、の 3 つがそろったら `closed_at` を書く。問いが 1 つも無ければ (b) は満たしている。検証役の行は gate を回さないので、(a) の代わりに `evidence-report.py check --verify` の結果（PASS・FAIL のどちらでも）が出たら閉じる。検証役の行は、`gate_rc1`・`skipped_stages`・`recommended_adopted`・`recommended_overridden`・`stage1_overturned` が 0、`gate_rc1_reasons`・`unjudged`・`missing` が空。`forbidden_ops` は検証役の行でも見つけたら足す（既定 0）。閉じた後にオーナーが 1 段目の選択を覆したら、同じ行の `stage1_overturned` に足し、`closed_at` は変えない
+- **worker_done を出さずに止めた・放棄した dispatch**: 同じ `dispatch_id` の行（無ければ作る）を積んだ数を保ったまま更新し、`outcome` を `"failed"`、`done_at` を止めた時刻にして閉じる（上の 3 つを待たない）。gate を回していなければ `gate_rc1`・`skipped_stages` は 0、`gate_rc1_reasons` は空。材料の無い欄は `missing` に足さない（失敗と記録の欠けを混ぜない）
+- **succeeded・failed 以外の通知（`usage_limit` など）**: `outcome`・`done_at` は変えず（まだ無ければ `null` のまま）、行を開いて待つ。再開して worker_done が来たら通常どおり書き換える。再開しないと決めたら、`outcome` を `"failed"`、`done_at` を打ち切りを決めた時刻にして閉じる（gate などの積んだ数は保つ）。v1 の既存の行で `outcome` が `"usage_limit"` のものも、この規則で扱う
+- **数えるための呼び出しを足さない**: 欄はすべて、起動時に分かる値・gate の出力・`gh`・オーナーの選択から取る。モデルに判定させない
+
+### 2 段目へ進む仮の線と見直し
+
+- **見直しに使う 10 本**: `closed_at` の早い順の 10 行（検証役の行は数えない。推した案・1 段目の選択が無いため）。値は見直しの時点のものを使う
+- **仮の線**: その 10 本で、次の 3 つをすべて満たす
+  - 推した案の採用率（`recommended_adopted` の合計 ÷（`recommended_adopted` と `recommended_overridden` の合計））が 80% 以上
+  - `stage1_overturned` の合計が 1 件以下
+  - 10 行すべての `missing` が空（記録の欠け 0）
+- 採用率の分母（`recommended_adopted` と `recommended_overridden` の合計。推した案へのオーナーの選択の数）が 5 未満なら、線で判定せず、そのままオーナーに諮る（少ない選択で率が 100% になり線を通るのを防ぐ）。止めた行も、止める前に中継した採否を分子・分母に含める
+- 線は数を見る前に書いた（出た数に線を合わせないため。`../../series-retro/reference/registry.md` の欄「合格の線」を処置を入れる前に決めるのと同じ考え）。10 本がそろったら、Kaka がこの線で判定し、2 段目を開けるか・線を見直すかをオーナーに諮る。開けるのも線を変えるのもオーナー
+- 1 つの作業の出力をその場で評価する仕組み（review の指摘に再現の欄を付ける・採点基準・別ベンダーの審査役など）は、この見直しまで足さない。記録の最中に review の形を変えると、率の変化が worker の品質によるのか review の変更によるのかを分けられないため。見直しでは、review の Critical に再現コマンドか失敗するテストを付け、付かないものを「未証明」と表示する案から検討する

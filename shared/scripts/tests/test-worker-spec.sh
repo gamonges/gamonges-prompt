@@ -1342,6 +1342,47 @@ def load(p,n):
     sp=importlib.util.spec_from_file_location(n,p); m=importlib.util.module_from_spec(sp); sp.loader.exec_module(m); return m
 print(tuple(load(sys.argv[1],'ws').LABELS)==tuple(load(sys.argv[2],'er').LABELS))" "$WS" "$ER" 2>&1)"
     if [[ "$same" == "True" ]]; then pass "照合度ラベルが evidence-report.py と同じ"; else fail "照合度ラベルが違う: $same"; fi
+    # 効果の記録の形（6 節）。Kaka の worker-effect.py がキー名で読む契約なので、表の行が黙って消える・増えるのを止める。
+    # 語は他の節にも出るので 6 節（見出しから次の `## ` の手前まで）だけで縛り、キーは表の 1 列目だけを数える（部分一致だと、表の行を消しても本文の言及で通る）
+    local S6; S6="$(awk '/^## 6\. 効果の測定で数えるもの/{f=1; print; next} f && /^## /{exit} f' "$L")"
+    if [[ -n "$S6" ]]; then pass "worker-launch に 6 節がある"; else fail "worker-launch に 6 節の見出しが無い"; fi
+    local KEYS=(v dispatch_id task_id item started_at done_at outcome agent model stage repo pr diff_lines
+        gate_rc1 gate_rc1_reasons skipped_stages forbidden_ops verify_fail verify_fail_real prototypes
+        recommended_adopted recommended_overridden ask4_in_plan stage1_overturned unjudged missing closed_at)
+    local got k c
+    got="$(printf '%s\n' "$S6" | grep -E '^\| `[a-z_0-9]+` \|' | sed -E 's/^\| `([a-z_0-9]+)` \|.*/\1/')"
+    for k in "${KEYS[@]}"; do
+        c="$(printf '%s\n' "$got" | grep -c -x -e "${k}")"
+        if [[ "$c" == 1 ]]; then pass "6 節の表にキー ${k} が 1 行"; else fail "6 節の表のキー ${k} が ${c} 行（期待 1）"; fi
+    done
+    c="$(printf '%s\n' "$got" | grep -c -e .)"
+    if [[ "$c" == "${#KEYS[@]}" ]]; then pass "6 節の表のキーが ${#KEYS[@]} 個（余分が無い）"; else fail "6 節の表のキーが ${c} 個（期待 ${#KEYS[@]}）: $(printf '%s ' $got)"; fi
+    # shellcheck disable=SC2088 # 展開せず、本文に書いた ~ をそのまま探す
+    assert_has "6 節が記録の置き場を書く" "$S6" "~/.orca/bots/new-bot/memory/worker-effect.jsonl"
+    assert_has "6 節が結果を repo に書かない" "$S6" "結果の値はこの repo に書かない"
+    assert_has "6 節が stage の決め方を書く" "$S6" "工程の並びの先頭"
+    assert_has "6 節が段 P の FAIL の本物の判定を書く" "$S6" "直すコミット"
+    assert_has "6 節が Codex の落ちた評価を分母から外す" "$S6" "分母から外す"
+    assert_has "6 節が評価の名前 codex-plan を書く" "$S6" "codex-plan"
+    assert_has "6 節が評価の名前 codex-review を書く" "$S6" "codex-review"
+    assert_has "6 節が仮の線（採用率）を書く" "$S6" "80% 以上"
+    assert_has "6 節が仮の線（覆した件数）を書く" "$S6" "1 件以下"
+    assert_not_has "6 節に旧文（閾値は数が取れてから）が無い" "$S6" "この数が取れてから決める"
+    assert_has "6 節が採用率の分母の下限を書く" "$S6" "5 未満"
+    # 起動時に作る行は worker_done まで outcome が無いので、型に null が要る（他の欄の | null に当たらないよう outcome の行だけを見る）
+    assert_has "6 節の outcome の型に null がある" "$(printf '%s\n' "$S6" | grep -E '^\| `outcome` \|')" '\| null'
+    # 語は表の outcome・done_at の行にも出るので、規則の項目の行だけで縛る（項目を消すと落ちるように）
+    local UL; UL="$(printf '%s\n' "$S6" | grep -E '^- \*\*succeeded・failed 以外の通知')"
+    assert_has "6 節の規則が usage_limit の扱いを書く" "$UL" "usage_limit"
+    assert_has "6 節の規則が打ち切りの done_at を書く" "$UL" "打ち切りを決めた時刻"
+    assert_has "6 節が起動時に行を作る" "$S6" "起動時に行を作り"
+    assert_not_has "6 節に旧文（最初の worker_done で行を作る）が無い" "$S6" "最初の worker_done で行を作り"
+    assert_has "6 節が止めたとき積んだ数を保つ" "$S6" "積んだ数を保ったまま"
+    assert_has "6 節が検証役の forbidden_ops を書く" "$S6" "検証役の行でも見つけたら足す"
+    assert_has "6 節が gate_rc1_reasons を空と書く" "$S6" '`gate_rc1_reasons` は空'
+    assert_not_has "6 節に「gate の 3 欄」（list の欄まで 0 と読める言い方）が無い" "$S6" "gate の 3 欄"
+    assert_has "6 節が Codex の分母の外しは仮の線に効かないと書く" "$S6" "仮の線には効かない"
+    assert_has "prototype.md が仮の線の置き場（worker-launch.md の 6）を指す" "$(cat "$TPL/prototype.md")" '`./worker-launch.md` の 6）'
 }
 
 # ============================================================ 実行
