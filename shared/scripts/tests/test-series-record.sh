@@ -140,7 +140,8 @@ elif variant in ("rich", "q110"):
                   "- Q-7・Q-8（be1）: 二つの問いを 1 行に並べた\n")
     if variant == "q110":
         rows = ("| Q-1 | ③ | be1 | 問い一 | 直さない | 前提（cmd: true） |  | 未提示 |\n"
-                "| Q-10 | ③ | be1 | 問い十 | 直さない | 前提（cmd: true） |  | 未提示 |\n")
+                "| Q-10 | ③ | be1 | 問い十 | 直さない | 前提（cmd: true） |  | 未提示 |\n"
+                "| Q-2 | ③ | be1 | 問い二 | 直さない | 前提（cmd: true） |  | 未提示 |\n")
         s = s.replace("| R-1 |", rows + "| R-1 |", 1)
         s = s.replace("- Q-7・Q-8（be1）: 二つの問いを 1 行に並べた\n",
                       "- Q-7・Q-8（be1）: 二つの問いを 1 行に並べた\n"
@@ -405,9 +406,9 @@ run_question_tests() {
     assert_eq "SR-29 前後に空白があっても同じ番号" "Q-1" "$OUT"
     assert_has "SR-29 書いていない旨を出す" "$ERR" "既にある"
     assert_eq "SR-29 Q の行は 1 つだけ" 1 "$(grep -c '^| Q-[0-9]* | ③ |' "$S")"
-    fc "SR-29 --recommend が空" 2 "が空" question --state "$S" --now "$NOW1" --unit be4 --content "別の問い" \
+    fc "SR-29 --recommend が空" 2 "--recommend が空" question --state "$S" --now "$NOW1" --unit be4 --content "別の問い" \
         --recommend "" --premise "$P_A" --auto
-    fc "SR-29 --content が空白だけ" 2 "が空" question --state "$S" --now "$NOW1" --unit be4 --content "   "
+    fc "SR-29 --content が空白だけ" 2 "--content が空" question --state "$S" --now "$NOW1" --unit be4 --content "   "
     fc "SR-29 --url の末尾の改行" 2 "改行" thread --state "$S" --now "$NOW1" --unit be1 --label triage \
         --url "${URL_C}"$'\n' --decision "直す" --worktree "$WT"
 
@@ -610,8 +611,8 @@ run_thread_tests() {
     printf '[1, 2]\n' >"$GHDIR/$GH_COMMENT.json"
     fc "SR-16 応答が配列（オブジェクトでない）" 4 "オブジェクトでない" thread --state "$S" --now "$NOW1" --unit be1 --label triage \
         --url "$URL_C" --decision "直す" --worktree "$WT"
-    gh_json "$GH_COMMENT" "review-bot[bot]" Bot ",\"pull_request_url\":\"https://api.github.com/repos/acme/api/pulls/12\""
-    fc "SR-16 応答に original_commit_id が無い" 4 "original_commit_id が無い" thread --state "$S" --now "$NOW1" --unit be1 \
+    gh_json "$GH_COMMENT" "review-bot[bot]" Bot ",\"commit_id\":\"$SHA_B\",\"pull_request_url\":\"https://api.github.com/repos/acme/api/pulls/12\""
+    fc "SR-16 応答に original_commit_id が無い（commit_id があっても退避しない）" 4 "original_commit_id が無い" thread --state "$S" --now "$NOW1" --unit be1 \
         --label triage --url "$URL_C" --decision "直す" --worktree "$WT"
     gh_comment_default
     mkdir -p "$WORK/emptybin"
@@ -687,7 +688,7 @@ p, h = sys.argv[1], sys.argv[2]
 s = open(p, encoding="utf-8").read()
 assert s.count(h) == 1
 open(p, "w", encoding="utf-8").write(s.replace(h, h + " 余り |"))' "$S" "$ROW_HEADER8"
-    fc "SR-19b 見出しが 8 列でない" 3 "節が読めない" question --state "$S" --now "$NOW1" --unit be4 --content "問い"
+    fc "SR-19b 見出しが 8 列でない" 3 "の表の見出しの行" question --state "$S" --now "$NOW1" --unit be4 --content "問い"
 
     # --- SR-20: 読んだ後に外から変わった ---
     new_state sr20 rich
