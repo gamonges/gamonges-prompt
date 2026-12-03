@@ -89,6 +89,8 @@ export OTEL_EXPORTER_OTLP_HEADERS="DD-API-KEY=$CLAUDE_CODE_TELEMETRY_DD_API_KEY"
 
 `hook-require-worker-spec.sh`（PreToolUse / Bash）: worker-start の手書きの指示書と、段 P を飛ばした PR の後の指示書を `deny` する。判断（`--spec-file` だけ・fail-closed・create-pr は変えない・抜け道）は README の「worker の起動の検査」
 
+`hook-pr-local-checks.sh --gate`（PreToolUse / Bash。Bash グループの末尾）: PR の今の head に検査の通った記録が無い `gh pr ready` を `deny` する。判断（検査は流さず照合だけ・fail-closed・repo は gh と同じ順・抜け道・残る穴）は README の「Ready の前の検査」
+
 ### hook の判断記録（Codex）
 
 `~/.codex/hooks.json` の自前エントリ（command が `/.claude/scripts/` を含む hook）は、`claude/settings.json` から生成する。定義の正本は 1 か所。

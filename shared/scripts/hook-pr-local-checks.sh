@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # PostToolUse hook（asyncRewake）: PR を作った後に、その worktree で型検査と起動スモークを 1 組流す
 # 公式: https://code.claude.com/docs/en/hooks
-# 登録: settings.json の PostToolUse・matcher "Bash" に asyncRewake: true・timeout: 1800 で置く
+# 登録: settings.json の PostToolUse・matcher "Bash" に asyncRewake: true・timeout: 1800 で置く。
+#   同じスクリプトの --gate を PreToolUse・matcher "Bash" の末尾に timeout: 60 で置く（下の「Ready の前の照合」）
 #
 # 目的: draft の PR では CI が skip されるため、段に固有の型エラー・DI のエラーが Ready の後に初めて
 #   見つかる。PR を作った直後にローカルで流し、結果を PR を作ったセッションに返す。
-#   ローカルで typecheck を流さない決まりの例外は、この hook と --run だけ（同時に 1 組・プロジェクトのロックの中）。
+#   ローカルで typecheck を流さない決まりの例外は、この hook と --run・--pre-ready だけ（同時に 1 組・プロジェクトのロックの中）。
 #
 # 発火: heredoc の本文を除いたコマンドのどれかのセグメント（置換の中を含む）が gh pr create / gh stack submit
 #   （先頭の VAR=value は許す）で、stdout に https://github.com/<owner>/<repo>/pull/<n> があり、その owner/repo が
@@ -29,6 +30,11 @@
 #   checkout 中のブランチの PR を対象にする。gh pr ready は期待する head を受け取れないので、引き直しと Ready の間の
 #   push は防げず、Ready の後の引き直しで検出して done-head-changed で起こすだけ（Ready は戻さない）
 #
+# Ready の前（--gate / --pre-ready）: --gate は gh pr ready の PR の今の head に verified_head の記録があるかを照合し、
+#   無ければ deny する（検査は流さない）。--pre-ready [--pr N] [<dir>] は --run と同じ検査を TIMEOUT 420 秒以内で流し、
+#   trigger pre-ready で記録する（--pr が checkout 中のブランチの PR と違えば pr-mismatch）。照合の判定は
+#   ${PR_LOCAL_CHECKS_LOG_DIR:-$HOME/.claude/logs}/pr-ready-gate.jsonl に 1 候補 1 行
+#
 # 設定: ${PR_LOCAL_CHECKS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-prompt/pr-local-checks}/<owner>__<repo>.conf
 #   KEY=VALUE。source しない（既知のキーだけを文字列として読む）。キー:
 #     WORKDIR             worktree のルートからの相対パス（既定 .）。.. と絶対パスは拒否
@@ -45,16 +51,18 @@
 #
 # 記録（外の automation が読む。キーを変えるときは README も直す）:
 #   ${PR_LOCAL_CHECKS_LOG_DIR:-$HOME/.claude/logs}/pr-local-checks.jsonl に 1 回 2 行（event: start / end）。end が無い start は途中で殺された回。
-#   end の行: {"schema":1,"event":"end","run_id":…,"trigger":"create|stack|manual","repo":"o/r","branch":…,"head":…,"pr":12,
+#   end の行: {"schema":1,"event":"end","run_id":…,"trigger":"create|stack|manual|pre-ready","repo":"o/r","branch":…,"head":…,"pr":12,
 #     "session_kind":"orca-worker|other","started_at":ISO8601,"lock_acquired_at":ISO8601|null,"ended_at":ISO8601,
 #     "lock_wait_s":12,"total_s":191,"timeout_s":1200,"dirty":false,"lock_rc":0,
 #     "typecheck":{"status":"passed|failed|skipped-prereq|not-configured|not-run","duration_s":48,"errors":3,"errors_in_diff":2},
-#     "smoke":{"status":…,"duration_s":131},"outcome":"passed|failed|timeout|skipped-prereq|skipped-moved|lock-error|inner-error|no-pr|gh-error|config-error",
+#     "smoke":{"status":…,"duration_s":131},"outcome":"passed|failed|timeout|skipped-prereq|skipped-moved|lock-error|inner-error|no-pr|pr-mismatch|gh-error|config-error",
 #     "phase":"lock-wait|typecheck-precheck|typecheck|smoke-precheck|smoke|unknown|null",
 #     "skip_reason":"生成物・依存が古い: …|<kind>-precheck が失敗しました（…）|null",
-#     "checked_head":"<検査した HEAD>|null","ready":"off|off-stack|done|already|done-head-changed|skipped-unbound|
+#     "checked_head":"<検査した HEAD>|null","verified_head":"<検査した HEAD>|null",
+#     "ready":"off|off-stack|done|already|done-head-changed|skipped-unbound|
 #       skipped-incomplete|skipped-dirty|skipped-changed|skipped-head|skipped-closed|failed"}
 #   checked_head: 内側がロックの中で見た HEAD（検査が走らなかった回は null）。head は終わった時点のローカルの HEAD
+#   verified_head: Ready の条件（verify_checked）を満たした回だけ checked_head と同じ値。READY_ON_PASS によらず付き、--gate が読む
 #   ready: off は設定で無効か outcome が passed でない回。値の意味は README の「PR 作成後のローカル検査」
 #   lock_wait_s: ロックを取りに行ってから取れるまで。取れなかった回は諦めるまで（時間切れは止め始めるまで）。ロックまで行かなかった回は null
 #   null になるもの: phase は outcome が timeout 以外のとき・pr は PR を引けなかったとき・lock_acquired_at はロックを取れなかったとき・
@@ -68,7 +76,11 @@ set -uo pipefail
 
 # jq が無い環境では何もしない（全 Bash で走るので、入力を読めないまま exit 2 で毎回セッションを起こさない）
 if [ "${1:-}" != "--inner" ] && ! command -v jq >/dev/null 2>&1; then
-    [ "${1:-}" = "--run" ] && { echo "[pr-local-checks] jq がありません"; exit 1; }
+    case "${1:-}" in --run | --pre-ready) echo "[pr-local-checks] jq がありません"; exit 1 ;; esac
+    if [ "${1:-}" = --gate ]; then
+        # 入力を読めないので PR を確かめられない。gh pr ready だけは止める（PreToolUse の exit 2 はツールを止める）
+        case "$(cat)" in *"pr ready"*) echo "[pr-local-checks] jq が無いので Ready の前の検査の記録を確かめられません。jq を入れてから gh pr ready を打ち直す" >&2; exit 2 ;; esac
+    fi
     exit 0
 fi
 
@@ -77,6 +89,7 @@ CONFIG_DIR="${PR_LOCAL_CHECKS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamo
 LOG_DIR="${PR_LOCAL_CHECKS_LOG_DIR:-$HOME/.claude/logs}"
 STATE_DIR="${PR_LOCAL_CHECKS_STATE_DIR:-$HOME/.local/state/pr-local-checks}"
 JSONL="$LOG_DIR/pr-local-checks.jsonl"
+GATE_JSONL="$LOG_DIR/pr-ready-gate.jsonl"
 RUNS_DIR="$LOG_DIR/pr-local-checks"
 KEEP_RUNS=30
 # 以下はテストで短くするための値（README には書かない）
@@ -84,7 +97,13 @@ PRECHECK_TIMEOUT="${PR_LOCAL_CHECKS_PRECHECK_TIMEOUT:-60}"
 KILL_GRACE="${PR_LOCAL_CHECKS_KILL_GRACE:-10}"
 LOCK_GRACE="${PR_LOCAL_CHECKS_LOCK_GRACE:-5}"
 GH_TIMEOUT="${PR_LOCAL_CHECKS_GH_TIMEOUT:-30}"
-PYTHON="${PR_LOCAL_CHECKS_PYTHON:-python3}"  # python3 が使えないときの判定を確かめるため
+PYTHON="${PR_LOCAL_CHECKS_PYTHON:-python3}"
+# Ready の前の検査（--pre-ready）の TIMEOUT の上限。要件は 1 回 10 分以内で、TIMEOUT の外に gh の時間切れ（各 GH_TIMEOUT 30 秒）が
+# 最大 5 回（PR の引き直し・差分・Ready の前の引き直し・gh pr ready・Ready の後の引き直し）と停止の猶予 15 秒が足されるので、
+# 420 + 165 = 585 秒で全部が重なっても 10 分に収まる
+PRE_READY_TIMEOUT_CAP=420
+# --gate の全体の期限（settings.json の timeout 60 秒の内側。gh の期限は残りに合わせて縮める）
+GATE_DEADLINE="${PR_LOCAL_CHECKS_GATE_DEADLINE:-45}"
 
 is_uint() { case "$1" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
@@ -358,11 +377,12 @@ read_conf() {  # $1=ファイル
     [ -z "$CONF_ERR" ]
 }
 
-append_jsonl() {  # $1=1 行の JSON。複数プロジェクトの hook が同時に書くので短いロックで直列化する
+append_jsonl() {  # $1=1 行の JSON [$2=書き先（既定 $JSONL）]。複数プロジェクトの hook が同時に書くので短いロックで直列化する
+    local f="${2:-$JSONL}"
     # 行を作る jq が失敗すると空になる。空の行を書いて成功にすると、記録の欠けが黙る
     [ -n "$1" ] || return 1
     mkdir -p "$LOG_DIR" 2>/dev/null || return 1
-    lockf -k -t 10 "$JSONL.lock" /bin/sh -c 'printf "%s\n" "$1" >>"$2"' _ "$1" "$JSONL" 2>/dev/null
+    lockf -k -t 10 "$f.lock" /bin/sh -c 'printf "%s\n" "$1" >>"$2"' _ "$1" "$f" 2>/dev/null
 }
 
 file_or() { if [ -s "$1" ]; then cat "$1"; else printf '%s' "$2"; fi; }
@@ -431,9 +451,40 @@ on_signal() {
     exit 143
 }
 
+# verify_checked: 検査した HEAD が Ready の条件（outcome passed・両方 passed・検査の間に HEAD と範囲が変わらない・
+# 範囲がきれい）を満たしたかを決める。結果を VERIFY（verified か理由のコード）と VERIFY_NOTE に入れる。
+# 自動の Ready（try_ready）と Ready の前の照合（--gate が読む記録の verified_head）の条件はここだけで決める
+verify_checked() {  # $1=run_dir $2=型検査の status $3=起動スモークの status
+    local rd="$1"
+    VERIFY=verified
+    VERIFY_NOTE=""
+    if [ "$OUTCOME" != passed ]; then
+        VERIFY=not-passed
+        VERIFY_NOTE="outcome が passed でない（${OUTCOME}）"
+    elif [ "$2" != passed ] || [ "$3" != passed ]; then
+        VERIFY=skipped-incomplete
+        VERIFY_NOTE="型検査と起動スモークの両方が passed でない（型検査: $2・起動スモーク: $3）"
+    elif [ -e "$rd/changed_during" ]; then
+        VERIFY=skipped-changed
+        VERIFY_NOTE="検査の間に HEAD か検査範囲（$(tr '\n' ' ' <"$rd/scope" 2>/dev/null)）の中身が変わった"
+    else
+        case "$(file_or "$rd/scope_state" "")" in
+            clean) ;;
+            dirty)
+                VERIFY=skipped-dirty
+                VERIFY_NOTE="検査範囲に未コミットの変更がある: $(head -5 "$rd/scope_before" | tr '\n' ' ')"
+                ;;
+            *)
+                VERIFY=skipped-dirty
+                VERIFY_NOTE="検査範囲の状態を確かめられなかった"
+                ;;
+        esac
+    fi
+}
+
 # try_ready: passed の回に、検査した PR を Ready にするかを決めて打つ。結果を READY（記録の ready の値）と READY_NOTE に入れる。
 # 外に出る操作は、この回に作って検査した PR 1 本への gh pr ready だけ（--undo・push・コメントはしない）
-try_ready() {  # $1=trigger $2=worktree のルート $3=PR 番号 $4=run_dir $5=型検査の status $6=起動スモークの status
+try_ready() {  # $1=trigger $2=worktree のルート $3=PR 番号 $4=run_dir（verify_checked を先に呼んでおく）
     local trigger="$1" top="$2" pr="$3" rd="$4" checked view rc st draft h
     READY=off
     READY_NOTE=""
@@ -456,29 +507,11 @@ $pr
                 ;;
         esac
     fi
-    if [ "$5" != passed ] || [ "$6" != passed ]; then
-        READY=skipped-incomplete
-        READY_NOTE="型検査と起動スモークの両方が passed でない（型検査: $5・起動スモーク: $6）"
+    if [ "$VERIFY" != verified ]; then
+        READY="$VERIFY"
+        READY_NOTE="$VERIFY_NOTE"
         return 0
     fi
-    if [ -e "$rd/changed_during" ]; then
-        READY=skipped-changed
-        READY_NOTE="検査の間に HEAD か検査範囲（$(tr '\n' ' ' <"$rd/scope" 2>/dev/null)）の中身が変わった"
-        return 0
-    fi
-    case "$(file_or "$rd/scope_state" "")" in
-        clean) ;;
-        dirty)
-            READY=skipped-dirty
-            READY_NOTE="検査範囲に未コミットの変更がある: $(head -5 "$rd/scope_before" | tr '\n' ' ')"
-            return 0
-            ;;
-        *)
-            READY=skipped-dirty
-            READY_NOTE="検査範囲の状態を確かめられなかった"
-            return 0
-            ;;
-    esac
     checked="$(file_or "$rd/head" "")"
     view="$(cd "$top" && with_deadline "$GH_TIMEOUT" gh pr view "$pr" --json isDraft,headRefOid,state 2>"$rd/ready.err")"
     rc=$?
@@ -571,6 +604,10 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
             fi
         done <<<"$C_FRESHNESS"
     fi
+    # 設定が読めた回だけ C_TIMEOUT は数値
+    if [ -z "$OUTCOME" ] && [ "$trigger" = pre-ready ] && [ "$C_TIMEOUT" -gt "$PRE_READY_TIMEOUT_CAP" ]; then
+        C_TIMEOUT=$PRE_READY_TIMEOUT_CAP
+    fi
 
     if [ -z "$OUTCOME" ]; then
         view="$(cd "$top" && with_deadline "$GH_TIMEOUT" gh pr view --json number,headRefOid,headRefName,url 2>"$rd/gh.err")"
@@ -589,6 +626,10 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
             if [ -z "$pr" ] || [ -z "$pr_head" ]; then
                 OUTCOME=gh-error
                 DETAIL="gh pr view の出力を読めませんでした"
+            elif [ -n "${WANT_PR:-}" ] && [ "$pr" != "$WANT_PR" ]; then
+                # 別の PR の検査結果で Ready にしない（READY_ON_PASS=1 なら try_ready が checkout 中のブランチの PR を Ready にする）
+                OUTCOME=pr-mismatch
+                DETAIL="指定した PR #${WANT_PR} が、${top} で checkout 中のブランチ（${branch}）の PR #${pr} と違うので流しませんでした"
             fi
         fi
     fi
@@ -683,11 +724,13 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
         fi
     fi
 
-    try_ready "$trigger" "$top" "$pr" "$rd" "$tc_status" "$sm_status"
+    verify_checked "$rd" "$tc_status" "$sm_status"
+    try_ready "$trigger" "$top" "$pr" "$rd"
     case "$READY" in off | off-stack | done | already) READY_OK=1 ;; *) READY_OK="" ;; esac
     # 検査した HEAD: 検査が 1 つでも走った回だけ（ロック待ちで動いた回・鮮度で飛ばした回は null）
-    local checked_head=""
+    local checked_head="" verified_head=""
     case "$tc_status $sm_status" in *passed* | *failed*) checked_head="$(file_or "$rd/head" "")" ;; esac
+    [ "$VERIFY" = verified ] && verified_head="$checked_head"
 
     # ロック待ち = ロックを取りに行ってから取れるまで。取れなかった回は諦めるまで（時間切れなら止め始めるまで）。
     # ロックまで行かなかった回は null
@@ -710,12 +753,12 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
         --argjson pr "${pr:-null}" --arg k "$session_kind" --arg a "$(iso "$started")" --argjson la "$lock_acq_iso" \
         --arg e "$(iso "$ended")" --argjson lw "$lock_wait" --argjson tt $((ended - started)) --argjson d "$dirty" \
         --argjson lr "$lock_rc" --argjson to "$timeout_json" --arg sr "$skip_reason" --arg ts "$tc_status" --argjson td "$tc_dur" --argjson ec "$err_count" --argjson ed "$in_diff" \
-        --arg ss "$sm_status" --argjson sd "$sm_dur" --arg o "$OUTCOME" --argjson ph "$phase_json" --arg ch "$checked_head" --arg rdy "$READY" \
+        --arg ss "$sm_status" --argjson sd "$sm_dur" --arg o "$OUTCOME" --argjson ph "$phase_json" --arg ch "$checked_head" --arg vh "$verified_head" --arg rdy "$READY" \
         '{schema:1,event:"end",run_id:$r,trigger:$t,repo:$s,branch:$b,head:$h,pr:$pr,session_kind:$k,started_at:$a,
           lock_acquired_at:$la,ended_at:$e,lock_wait_s:$lw,total_s:$tt,timeout_s:$to,dirty:$d,lock_rc:$lr,
           typecheck:{status:$ts,duration_s:$td,errors:$ec,errors_in_diff:$ed},smoke:{status:$ss,duration_s:$sd},
           outcome:$o,phase:$ph,skip_reason:(if $sr == "" then null else $sr end),
-          checked_head:(if $ch == "" then null else $ch end),ready:$rdy}')" || JSONL_FAILED=1
+          checked_head:(if $ch == "" then null else $ch end),verified_head:(if $vh == "" then null else $vh end),ready:$rdy}')" || JSONL_FAILED=1
     : >"$rd/done"
     cleanup_runs
 
@@ -778,6 +821,22 @@ ${rline}"
 - Ready にしなかった（${READY}）: ${READY_NOTE}。直したら push してから --run を流し直す（passed なら hook が Ready にする）。自分で Ready にしない"
             ;;
     esac
+    if [ "$trigger" = pre-ready ]; then
+        if [ "$OUTCOME" = passed ] && [ "$VERIFY" = verified ]; then
+            case "$READY" in
+                done | already) MSG="${MSG}
+- Ready の前の検査: 通った（head ${short_head}）。hook が Ready にした／既に Ready" ;;
+                *) MSG="${MSG}
+- Ready の前の検査: 通った（head ${short_head}）。gh pr ready を打てる" ;;
+            esac
+        elif [ "$OUTCOME" = passed ]; then
+            MSG="${MSG}
+- Ready の前の検査: Ready の条件を満たさない（${VERIFY}）: ${VERIFY_NOTE}"
+        else
+            MSG="${MSG}
+- Ready の前の検査: 通らなかった（${OUTCOME}）"
+        fi
+    fi
     [ -n "$lock_acq" ] && MSG="${MSG}
 - ロック待ち: ${lock_wait} 秒 / 合計: $((ended - started)) 秒"
     [ "$dirty" = true ] && MSG="${MSG}
@@ -792,6 +851,7 @@ ${rline}"
             skipped-prereq) next="前提（生成コード・依存の install・DB など）を揃えてから流し直す（hook は worktree を書き換えない）。前提の確認の出力は ${rd}/ にある。" ;;
             timeout) next="ロック待ちか検査が長すぎた。他の重い処理が動いていないか確かめてから流し直す。" ;;
             inner-error) next="内側が途中で終わった（強制終了・メモリ不足など）。${rd}/lock.log と各ログを確かめてから流し直す。" ;;
+            pr-mismatch) next="指定した PR のブランチを checkout した worktree を渡して流し直す。" ;;
             *) next="設定・gh・ロックを確かめる。" ;;
         esac
         if [ "${C_READY_ON_PASS:-0}" = 1 ]; then
@@ -810,17 +870,32 @@ ${rline}"
 # ============================================================
 # 手動の再実行
 # ============================================================
-if [ "${1:-}" = "--run" ]; then
-    dir="${2:-$PWD}"
+if [ "${1:-}" = "--run" ] || [ "${1:-}" = "--pre-ready" ]; then
+    mode="$1"
+    shift
+    WANT_PR=""
+    if [ "$mode" = --pre-ready ] && [ "${1:-}" = --pr ]; then
+        WANT_PR="${2:-}"
+        is_uint "$WANT_PR" || { echo "[pr-local-checks] --pr には PR の番号を渡します（${WANT_PR}）"; exit 1; }
+        shift 2
+    fi
+    dir="${1:-$PWD}"
     top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || { echo "[pr-local-checks] ${dir} は git の worktree ではありません"; exit 1; }
     slug="$(origin_slug "$top")" || { echo "[pr-local-checks] origin を読めません（${top}）"; exit 1; }
     conf="$(conf_path "$slug")"
     [ -f "$conf" ] || { echo "[pr-local-checks] 設定がありません（${conf}）"; exit 1; }
     trap on_signal TERM HUP INT
-    run_checks manual "$top" "$slug"
+    if [ "$mode" = --run ]; then
+        run_checks manual "$top" "$slug"
+        printf '%s\n' "$MSG"
+        # passed でも Ready にできなかった回（skipped-*・failed・done-head-changed）は 1。記録の失敗は入れない
+        [ "$OUTCOME" = passed ] && [ -n "$READY_OK" ]
+        exit $?
+    fi
+    run_checks pre-ready "$top" "$slug"
     printf '%s\n' "$MSG"
-    # passed でも Ready にできなかった回（skipped-*・failed・done-head-changed）は 1。記録の失敗は入れない
-    [ "$OUTCOME" = passed ] && [ -n "$READY_OK" ]
+    # 0 は --gate がこの回の記録で gh pr ready を通せるときだけ（記録を書けなかった回は、gate が記録なしで止める）
+    [ "$OUTCOME" = passed ] && [ "$VERIFY" = verified ] && [ -n "$READY_OK" ] && [ -z "${JSONL_FAILED:-}" ]
     exit $?
 fi
 
@@ -831,13 +906,13 @@ fi
 # 発火の候補を探す判定。出力は 1 候補 1 行の「<create|stack><TAB><gh を打った場所の絶対パス>」（コマンドの中の順）。
 # プログラムはコマンド置換の外で読む（bash 3.2 は $(...) の中のヒアドキュメントにあるバッククォートで構文エラーになる）
 read -r -d '' FIND_TRIGGER <<'PY' || true
-import os, re, shlex
+import json, os, re, shlex
 
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # { } と if・while の中は今のシェルで走るので、外した後の cd は外に効く
 PREFIX = {"{", "!", "if", "then", "else", "elif", "do", "while", "until", "time", "builtin", "command"}
 REDIR = re.compile(r"(\d+|&)?(>>|>&|<&|>\||<>|<<<|<<-?|>|<)(.*)", re.S)
-KINDS = {("gh", "pr", "create"): "create", ("gh", "stack", "submit"): "stack"}
+KINDS = {("gh", "pr", "create"): "create", ("gh", "stack", "submit"): "stack", ("gh", "pr", "ready"): "ready"}
 
 
 def close_paren(s, k):
@@ -1098,6 +1173,23 @@ def words(seg):
     return w
 
 
+def lead_assigns(seg):
+    # セグメントの先頭の VAR=value（--gate が GH_REPO と抜け道の代入を読む）
+    try:
+        raw = shlex.split(seg)
+    except ValueError:
+        return {}
+    out = {}
+    for t in raw:
+        if t in PREFIX:
+            continue
+        if not ASSIGN.match(t):
+            break
+        k, v = t.split("=", 1)
+        out[k] = v
+    return out
+
+
 def resolve(args, here):
     # cd の行き先。読めなければ None（変数・置換・glob・-・~user・引数なし・引数が 2 つ以上）
     while args and args[0] in ("-L", "-P", "--"):
@@ -1118,7 +1210,8 @@ def resolve(args, here):
 
 
 def scan(s, here, allow_cd):
-    """戻り値: (候補の並び, cd があったか, 置換の中身の並び)。読めない cd の後の候補は出さない"""
+    """戻り値: (候補の並び, cd があったか, 置換の中身の並び)。読めない cd の後の create・stack は出さない。
+    ready は場所を空（""）にして出す（gate では拾わないと通すことになる。-R・URL で repo が決まれば照合する）"""
     # 引用無しの heredoc の本文の中の置換は読まない（拾わない形）
     _, body, subs, unquoted_bodies = walk(s)
     out, saw_cd = [], False
@@ -1128,38 +1221,263 @@ def scan(s, here, allow_cd):
             continue
         if w[0] in ("pushd", "popd"):
             saw_cd = True
-            break
+            here = None
+            continue
         if w[0] == "cd":
             saw_cd = True
             piped = "|" in (prev, nxt) or "&" in (prev, nxt)
-            here = resolve(w[1:], here) if allow_cd and depth == 0 and not piped else None
-            if here is None:
-                break
+            if here is not None:
+                here = resolve(w[1:], here) if allow_cd and depth == 0 and not piped else None
             continue
         kind = KINDS.get(tuple(w[:3]))
-        if kind:
-            out.append((kind, here))
+        if here is None and kind != "ready":
+            continue
+        if kind == "ready":
+            a = lead_assigns(seg)
+            out.append((kind, here or "", json.dumps({"args": w[3:], "skip": a.get("PR_LOCAL_CHECKS_READY_GATE") == "skip",
+                                                "gh_repo": a.get("GH_REPO", "")})))
+        elif kind:
+            out.append((kind, here, None))
     return out, saw_cd, subs
 
 
 def find(s, here):
     out, saw_cd, subs = scan(s, here, True)
-    # 置換の位置を持たないので、cd のあるコマンドでは置換の中を読まない
-    if not saw_cd:
-        stack = list(subs)
-        while stack:
-            got, sub_cd, more = scan(stack.pop(0), here, False)
-            out.extend(got)
-            if not sub_cd:
-                stack.extend(more)
+    # 置換の位置を持たないので、cd のあるコマンドでは置換の中の場所を読まない（ready だけ場所を空にして拾う）
+    stack = [(x, saw_cd) for x in subs]
+    while stack:
+        sub, lost = stack.pop(0)
+        got, sub_cd, more = scan(sub, None if lost else here, False)
+        out.extend(got)
+        stack.extend((x, lost or sub_cd) for x in more)
     return out
 
 
-for kind, where in find(os.environ.get("PRLC_CMD", ""), os.environ.get("PRLC_CWD", "")):
-    # 出力の区切り（タブ・改行）を含む場所は出さない（拾わない側に倒す）
+for kind, where, extra in find(os.environ.get("PRLC_CMD", ""), os.environ.get("PRLC_CWD", "")):
+    # 出力の区切り（タブ・改行）を含む場所は出さない（拾わない側に倒す）。ready は 3 つ目の欄に JSON（区切りを含まない）
     if "\t" not in where and "\n" not in where:
-        print(kind + "\t" + where)
+        print(kind + "\t" + where + ("\t" + extra if extra else ""))
 PY
+
+# ============================================================
+# Ready の前の照合（--gate。PreToolUse・matcher Bash）
+# ============================================================
+# gh pr ready を見つけたら、PR の今の head に verified_head の記録（verify_checked を満たした回）があるかを見る。
+# あれば通す（作成時から head が変わっていなければ何も流さない）。無ければ deny し、--pre-ready を流す手順を理由に書く。
+# 検査そのものはここで流さない（最長 10 分セッションを固めるため。--pre-ready はロックの中で 1 組）。
+# 設定のある repo で PR を確かめられない（gh の失敗・期限切れ）ときは止める。repo が決まらないとき（gh も決められない）・
+# 設定の無い repo・--undo・止めているとき（disabled）は通す。判定は $GATE_JSONL に 1 行残す（設定のある repo だけ）
+
+# repo の指定（[HOST/]OWNER/REPO・https://HOST/OWNER/REPO）を小文字の owner/repo にする。github.com 以外は空
+norm_repo() {  # $1=値
+    local v="${1#https://}" n
+    v="${v#http://}"
+    v="${v%/}"
+    v="${v%.git}"
+    n="$(printf '%s' "$v" | awk -F/ '{ print NF }')"
+    case "$n" in
+        2) ;;
+        3) case "$v" in github.com/* | GITHUB.COM/* | Github.com/*) v="${v#*/}" ;; *) return 0 ;; esac ;;
+        *) return 0 ;;
+    esac
+    case "$v" in */*) printf '%s' "$v" | tr '[:upper:]' '[:lower:]' ;; esac
+}
+
+# python3 が使えないときの候補: 最初の行・最初のセグメントだけを見る（先頭の VAR=value を読み、残りを空白で分ける）
+gate_fallback_candidates() {  # $1=command $2=場所
+    local first gh_repo="" skip=false
+    first="$(printf '%s\n' "$1" | head -1 | sed -E 's/(\&\&|\|\||;|\|).*$//')"
+    set -f
+    # shellcheck disable=SC2086
+    set -- $first
+    set +f
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            GH_REPO=*) gh_repo="${1#GH_REPO=}"; shift ;;
+            PR_LOCAL_CHECKS_READY_GATE=skip) skip=true; shift ;;
+            [A-Za-z_]*=*) shift ;;
+            *) break ;;
+        esac
+    done
+    [ "${1:-} ${2:-} ${3:-}" = "gh pr ready" ] || return 0
+    shift 3
+    # 引用は外すだけ（引用の中の空白は扱わない。PR の番号・URL・owner/repo は空白を含まない）
+    local a
+    local -a plain=()
+    for a in "$@"; do plain+=("$(printf '%s' "$a" | tr -d "\"'")"); done
+    set -- ${plain[@]+"${plain[@]}"}
+    # 引数は 1 行の中から取ったので改行を含まない。--args だと -R などを jq 自身のオプションと読む
+    printf 'ready\t%s\t%s\n' "$G_WHERE_FALLBACK" \
+        "$({ [ $# -gt 0 ] && printf '%s\n' "$@"; } | jq -R . | jq -cs --arg g "$gh_repo" --argjson s "$skip" '{args: ., skip: $s, gh_repo: $g}')"
+}
+
+gate_log() {  # $1=slug $2=pr $3=head $4=decision $5=run_id $6=detail
+    append_jsonl "$(jq -cn --arg at "$(iso "$(date +%s)")" --arg r "$1" --arg p "$2" --arg h "$3" --arg d "$4" --arg id "$5" --arg dt "$6" \
+        '{schema:1,at:$at,repo:$r,pr:(if $p == "" then null else ($p | tonumber? // null) end),head:(if $h == "" then null else $h end),
+          decision:$d,run_id:(if $id == "" then null else $id end),detail:(if $dt == "" then null else $dt end)}')" "$GATE_JSONL" || true
+}
+
+# PR のブランチを checkout している worktree（場所の repo の worktree の中から）。無ければ空
+gate_worktree_of() {  # $1=場所 $2=ブランチ名
+    git -C "$1" worktree list --porcelain 2>/dev/null |
+        awk -v b="branch refs/heads/$2" '/^worktree / { w = substr($0, 10) } $0 == b { print w; exit }'
+}
+
+gate_main() {
+    local input cmd cwd cands line kind where extra parsed sel repo undo gh_repo skip slug url_pr conf top
+    local started now left t view rc num h hname draft st match why deny_msg="" wt next
+    started=$(date +%s)
+    input="$(cat)"
+    if ! cmd="$(printf '%s' "$input" | jq -r 'if type == "object" and ((.tool_input | type) | . == "object" or . == "null")
+            then (.tool_input.command // "") else error("malformed") end' 2>/dev/null)"; then
+        echo "$(basename "$0") --gate: malformed input JSON" >&2
+        exit 2
+    fi
+    # 全 Bash で走るので、ready を含まないコマンドは外部コマンドを起こさずに抜ける
+    case "$cmd" in *ready*) ;; *) exit 0 ;; esac
+    [ -e "$STATE_DIR/disabled" ] && exit 0
+    # Codex の exec_command は workdir を持つ（入力に届くかは未確認。届けばそれを起点にする）
+    cwd="$(printf '%s' "$input" | jq -r '(.tool_input.workdir // "") as $w | if $w != "" then $w else (.cwd // "") end')"
+    [ -n "$cwd" ] || cwd="$PWD"
+    if ! cands="$(PRLC_CMD="$cmd" PRLC_CWD="$cwd" "$PYTHON" -c "$FIND_TRIGGER" 2>/dev/null)"; then
+        G_WHERE_FALLBACK="$cwd"
+        cands="$(gate_fallback_candidates "$cmd")"
+        # 最初のセグメントの外の gh pr ready は読めない。読まずに通すと黙って開くので止める（jq が無いときと同じ扱い）
+        if [ -z "$cands" ]; then
+            case "$cmd" in
+                *"pr ready"*)
+                    jq -n --arg r "[pr-local-checks] python3（${PYTHON}）が使えず、gh pr ready を含むコマンドを読めないので止めました。gh pr ready を単独の Bash 呼び出しで打ち直す（最初のセグメントなら読める）。python3 を直すのが先" \
+                        '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
+                    exit 0
+                    ;;
+            esac
+        fi
+    fi
+    while IFS= read -r line; do
+        kind="${line%%"$TAB"*}"
+        [ "$kind" = ready ] || continue
+        where="${line#*"$TAB"}"
+        extra="${where#*"$TAB"}"
+        where="${where%%"$TAB"*}"
+        # 引数の読み: 最初の非オプションがセレクタ（番号・URL・ブランチ）。-R/--repo の値・--undo
+        parsed="$(printf '%s' "$extra" | jq -r '
+            .args as $a
+            | reduce range(0; $a | length) as $i ({sel: null, repo: null, undo: false, skip_next: false};
+                if .skip_next then .skip_next = false
+                else $a[$i] as $t
+                | if $t == "--undo" or $t == "--help" or $t == "-h" then .undo = true
+                  elif $t == "-R" or $t == "--repo" then (.repo = $a[$i + 1]) | (.skip_next = true)
+                  elif ($t | startswith("--repo=")) then .repo = ($t | sub("^--repo="; ""))
+                  elif ($t | startswith("-R")) then .repo = ($t | .[2:])
+                  elif ($t | startswith("-")) then .
+                  elif .sel == null then .sel = $t
+                  else . end
+                end)
+            | [(.sel // ""), (.repo // ""), (if .undo then "1" else "" end)] | join("\u001f")' 2>/dev/null)" || parsed=""
+        gh_repo="$(printf '%s' "$extra" | jq -r '.gh_repo // ""' 2>/dev/null)"
+        skip="$(printf '%s' "$extra" | jq -r '.skip // false' 2>/dev/null)"
+        IFS=$'\037' read -r sel repo undo <<EOF
+$parsed
+EOF
+        [ -n "$undo" ] && continue  # --undo・--help は Ready にしない
+        # repo を gh と同じ順で決める: -R → URL → 先頭の代入の GH_REPO → 環境の GH_REPO → 場所の origin
+        slug="" url_pr=""
+        case "$sel" in
+            https://github.com/*/pull/*)
+                url_pr="$(printf '%s' "$sel" | sed -E 's#^https://github\.com/[^/]+/[^/]+/pull/([0-9]+).*#\1#')"
+                ;;
+        esac
+        if [ -n "$repo" ]; then
+            slug="$(norm_repo "$repo")"
+        elif [ -n "$url_pr" ]; then
+            slug="$(printf '%s' "$sel" | sed -E 's#^https://github\.com/([^/]+/[^/]+)/pull/.*#\1#' | tr '[:upper:]' '[:lower:]')"
+        elif [ -n "$gh_repo" ]; then
+            slug="$(norm_repo "$gh_repo")"
+        elif [ -n "${GH_REPO:-}" ]; then
+            slug="$(norm_repo "$GH_REPO")"
+        elif [ -n "$where" ] && top="$(git -C "$where" rev-parse --show-toplevel 2>/dev/null)"; then
+            slug="$(origin_slug "$top")" || slug=""
+        fi
+        [ -n "$slug" ] || continue
+        conf="$(conf_path "$slug")"
+        [ -f "$conf" ] || continue
+        if [ "$skip" = true ]; then
+            gate_log "$slug" "${url_pr:-$sel}" "" allow-skip "" "PR_LOCAL_CHECKS_READY_GATE=skip"
+            continue
+        fi
+        C_READY_ON_PASS=0 CONF_ERR=""
+        read_conf "$conf" >/dev/null 2>&1 || C_READY_ON_PASS=0
+        now=$(date +%s)
+        left=$((GATE_DEADLINE - (now - started)))
+        if [ "$left" -le 0 ]; then
+            view="" rc=124
+        else
+            t="$GH_TIMEOUT"
+            [ "$left" -lt "$t" ] && t="$left"
+            local -a ghargs=(pr view)
+            [ -n "$sel" ] && ghargs+=("$sel" -R "$slug")
+            ghargs+=(--json number,headRefOid,headRefName,isDraft,state)
+            view="$(cd "${where:-/}" 2>/dev/null || cd /; GH_REPO="${gh_repo:-${GH_REPO:-}}" with_deadline "$t" gh "${ghargs[@]}" 2>/dev/null)"
+            rc=$?
+        fi
+        num="$(printf '%s' "$view" | jq -r '.number // empty' 2>/dev/null)"
+        h="$(printf '%s' "$view" | jq -r '.headRefOid // empty' 2>/dev/null)"
+        hname="$(printf '%s' "$view" | jq -r '.headRefName // empty' 2>/dev/null)"
+        draft="$(printf '%s' "$view" | jq -r '.isDraft' 2>/dev/null)"
+        st="$(printf '%s' "$view" | jq -r '.state // empty' 2>/dev/null)"
+        if [ "$rc" -ne 0 ] || ! is_uint "$num" || [ -z "$h" ] || { [ "$draft" != true ] && [ "$draft" != false ]; }; then
+            why="PR（${sel:-checkout 中のブランチ}・${slug}）の状態を確かめられない（gh pr view の rc=${rc}$([ "$rc" = 124 ] && echo '・期限切れ')）"
+            gate_log "$slug" "${url_pr:-$sel}" "" deny-error "" "$why"
+            [ -z "$deny_msg" ] && deny_msg="[pr-local-checks] ${why}。Ready の前の検査の記録を照合できないので止めました。少し待って gh pr ready を打ち直す。続くなら gh auth status と回線を確かめる"
+            continue
+        fi
+        if [ "$draft" = false ] || [ "$st" != OPEN ]; then
+            gate_log "$slug" "$num" "$h" allow-not-draft "" "isDraft=${draft} state=${st}"
+            continue
+        fi
+        # 今の head の verified の記録（head の sha で絞ってから jq。壊れた行は飛ばす）
+        match="$(grep -F "\"verified_head\":\"$h\"" "$JSONL" 2>/dev/null |
+            jq -rR --arg s "$slug" --argjson p "$num" 'fromjson? | select(.event == "end" and .repo == $s and .pr == $p) | .run_id' 2>/dev/null | tail -1)"
+        if [ -n "$match" ]; then
+            gate_log "$slug" "$num" "$h" allow-verified "$match" ""
+            continue
+        fi
+        why="$(grep -F "\"pr\":$num," "$JSONL" 2>/dev/null |
+            jq -rR --arg s "$slug" --argjson p "$num" --arg h "$h" 'fromjson? | select(.event == "end" and .repo == $s and .pr == $p)
+                | if .checked_head == $h then "same" else "other" end' 2>/dev/null | sort -u | tr '\n' ' ')"
+        case "$why" in
+            *same*) why="今の head で流した回はあるが、Ready の条件を満たさない回だけ（範囲の未コミットの変更・検査中の変化・片方の検査が無い・passed でない）" ;;
+            *other*) why="古い head の記録だけ（作成時の後にコミットが積まれている）" ;;
+            *) why="この PR の検査の記録がありません" ;;
+        esac
+        gate_log "$slug" "$num" "$h" deny-unverified "" "$why"
+        if [ -z "$deny_msg" ]; then
+            wt=""
+            [ -d "$where" ] && [ -n "$hname" ] && wt="$(gate_worktree_of "$where" "$hname")"
+            [ -n "$wt" ] || wt="<PR のブランチ（${hname}）を checkout した worktree>"
+            if [ "${C_READY_ON_PASS:-0}" = 1 ]; then
+                next="passed なら hook が Ready にする（gh pr ready を打ち直さない）"
+            else
+                next="passed（exit 0）なら gh pr ready を打ち直す"
+            fi
+            [ -n "${CONF_ERR:-}" ] && next="${next}。ただし設定 ${conf} に誤りがあり、直すまで --pre-ready は config-error で通らない: ${CONF_ERR}"
+            deny_msg="[pr-local-checks] PR #${num}（${slug}）の今の head（$(printf '%s' "$h" | cut -c1-8)）で型検査と起動スモークが通った記録がないので、Ready にする前に止めました: ${why}。
+次にすること: push 済みであることを確かめ、${SELF} --pre-ready --pr ${num} ${wt} を 1 回流す（Claude Code は Bash の run_in_background で。Codex はそのまま。同じロックで順番待ちする）。${next}。typecheck を直接・並べて流さない。
+急ぎで検査を飛ばすときは、オーナーに確かめたうえで PR_LOCAL_CHECKS_READY_GATE=skip gh pr ready … と打つ（記録に残る）"
+        fi
+    done <<EOF
+$cands
+EOF
+    if [ -n "$deny_msg" ]; then
+        jq -n --arg r "$deny_msg" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
+    fi
+    exit 0
+}
+
+if [ "${1:-}" = "--gate" ]; then
+    TAB="$(printf '\t')"
+    gate_main
+fi
 
 INPUT="$(cat)"
 # 入力の検査と command の取り出しを 1 回の jq で行う（全 Bash で走るので、大きい stdout を何度も読まない）
