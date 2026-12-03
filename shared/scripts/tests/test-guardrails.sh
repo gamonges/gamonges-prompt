@@ -3668,9 +3668,14 @@ out="$(ws_run "$WS_START --spec-file $WS_POST --worktree path:$WS_P --agent clau
 assert_hook_contains "WS-18c 理由に段 P の手順" "$out" "verify-spec"
 out="$(printf '[]' | bash "$WS_HOOK" 2>&1)"; rc=$?
 if [[ $rc -eq 2 ]]; then pass "WS-20 オブジェクトでない入力 → exit 2"; else fail "WS-20 オブジェクトでない入力 → exit 2（rc=$rc: $out）"; fi
-# 登録: PreToolUse の Bash のグループの末尾（Codex の信頼キーの hook index を既存の hook でずらさない）
-ws_last="$(jq -r '[.hooks.PreToolUse[] | select(.matcher == "Bash")][0].hooks[-1].command' "$REPO_ROOT/claude/settings.json")"
-if [[ "$ws_last" == */.claude/scripts/hook-require-worker-spec.sh ]]; then pass "WS-21 settings.json の Bash の末尾に登録"; else fail "WS-21 settings.json の Bash の末尾が $ws_last"; fi
+# 登録: PreToolUse の Bash のグループで worker-spec の後に Ready の前の照合（--gate）だけが続く
+# （Codex の信頼キーは hook の index なので、後から足した hook は末尾に置いて既存の index をずらさない）
+ws_tail="$(jq -c '[.hooks.PreToolUse[] | select(.matcher == "Bash")][0].hooks[-2:] | map({c: (.command | sub("^.*/\\.claude/scripts/"; "")), t: .timeout})' "$REPO_ROOT/claude/settings.json")"
+if [[ "$ws_tail" == '[{"c":"hook-require-worker-spec.sh","t":null},{"c":"hook-pr-local-checks.sh --gate","t":60}]' ]]; then
+    pass "WS-21 settings.json の Bash の末尾が worker-spec → --gate（timeout 60）"
+else
+    fail "WS-21 settings.json の Bash の末尾 2 つが $ws_tail"
+fi
 ws "WS-19 2 つの起動の片方が手書き → deny" deny "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude && $WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude"
 
 echo

@@ -63,10 +63,12 @@ cat >"$BIN/gh" <<'EOF'
 echo "gh $*" >>"${FAKE_CALLS:?}"
 case "$1 $2" in
   "pr view")
+    [ -n "${FAKE_GH_PIDFILE:-}" ] && echo "$$" >"$FAKE_GH_PIDFILE"
     [ -n "${FAKE_GH_VIEW_SLEEP:-}" ] && sleep "$FAKE_GH_VIEW_SLEEP"
     case "${FAKE_GH_VIEW:-ok}" in
       fail) echo "HTTP 502" >&2; exit 1 ;;
       nopr) echo 'no pull requests found for branch "feat"' >&2; exit 1 ;;
+      nourl) printf '{"number":12,"headRefOid":"%s","headRefName":"feat","isDraft":true,"state":"OPEN"}\n' "${FAKE_GH_HEAD:-$(git rev-parse HEAD)}"; exit 0 ;;
     esac
     # Ready の前後の引き直しは、呼ばれた順序で切り替える（1 回目の pr view = 検査の前・gh pr ready の後 = Ready の後・その間 = Ready の前）
     head="${FAKE_GH_HEAD:-$(git rev-parse HEAD)}"
@@ -80,8 +82,8 @@ case "$1 $2" in
         head="${FAKE_GH_HEAD_AFTER:-$head}"
       fi
     fi
-    printf '{"number":%s,"headRefOid":"%s","headRefName":"feat","url":"https://github.com/o/r/pull/%s","isDraft":%s,"state":"%s"}\n' \
-      "${FAKE_GH_NUMBER:-12}" "$head" "${FAKE_GH_NUMBER:-12}" "${FAKE_GH_DRAFT:-true}" "${FAKE_GH_STATE:-OPEN}"
+    printf '{"number":%s,"headRefOid":"%s","headRefName":"feat","url":"https://github.com/%s/pull/%s","isDraft":%s,"state":"%s"}\n' \
+      "${FAKE_GH_NUMBER:-12}" "$head" "${FAKE_GH_URL_REPO:-o/r}" "${FAKE_GH_NUMBER:-12}" "${FAKE_GH_DRAFT:-true}" "${FAKE_GH_STATE:-OPEN}"
     ;;
   "pr ready")
     if [ "${FAKE_GH_READY:-}" = fail ]; then echo "boom ready" >&2; exit 1; fi
@@ -98,6 +100,8 @@ EOF
 cat >"$BIN/git" <<EOF
 #!/bin/bash
 echo "git \$*" >>"\${FAKE_CALLS:?}"
+# worktree list だけを遅らせる（--gate の中断できない処理が長引いたときの見張りを確かめる）
+case " \$* " in *" worktree list "*) [ -n "\${FAKE_GIT_WT_SLEEP:-}" ] && sleep "\$FAKE_GIT_WT_SLEEP" ;; esac
 exec "$REAL_GIT" "\$@"
 EOF
 # 偽の検査: 開始・終了を時系列のファイルに書き、環境変数で秒数・出力・終了コードを変える
@@ -147,6 +151,8 @@ status=0
 wait "$child" || status=$?
 while kill -0 "$child" 2>/dev/null; do status=0; wait "$child" || status=$?; done
 while kill -0 -- "-$child" 2>/dev/null; do sleep 0.2; done
+# 子が最後まで走った後にロックだけが失敗する回（outcome inner-error）を作る
+[ -n "${FAKE_LOCK_RC_AFTER:-}" ] && status="$FAKE_LOCK_RC_AFTER"
 exit "$status"
 EOF
 chmod +x "$BIN"/*
@@ -1230,6 +1236,446 @@ assert_eq "R21 設定キー無し・記録を書けない --run の passed は 0
 new_case; conf_ready
 run_hook "$(pr_input)" FAKE_GH_VIEW_POST=fail
 ready_case "R22 Ready の後の引き直しが失敗しても done" 0 "done" 1
+
+# ============================================================
+# verified_head: Ready の条件（outcome passed・両方 passed・検査中に変化なし・範囲がきれい）を満たした回だけ
+# 検査した HEAD を書く。READY_ON_PASS によらず付く（gate が読む）
+# ============================================================
+head_of() { "$REAL_GIT" -C "$C_REPO" rev-parse HEAD; }
+
+new_case
+run_hook "$(pr_input)"
+assert_eq "V-1 両方 passed・範囲がきれい → verified_head は検査した HEAD" "$(head_of)" "$(jq_end .verified_head)"
+
+new_case; conf_ready
+run_hook "$(pr_input)"
+assert_eq "V-1b READY_ON_PASS=1 の done の回も verified_head が付く" "$(head_of)" "$(jq_end .verified_head)"
+
+new_case
+echo changed >>"$C_REPO/v2/a.txt"
+run_hook "$(pr_input)"
+assert_eq "V-2 範囲に未コミットの変更 → verified_head は null" "null" "$(jq_end .verified_head)"
+assert_eq "V-2 outcome は passed のまま（Ready の条件だけが満たない）" "passed" "$(jq_end .outcome)"
+
+new_case
+run_hook "$(pr_input)" FAKE_TYPECHECK_SIDE='git commit -q --allow-empty -m moved'
+assert_eq "V-3 検査の間に HEAD が動いた → null" "null" "$(jq_end .verified_head)"
+
+new_case
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1
+assert_eq "V-4 型検査が failed → null" "null" "$(jq_end .verified_head)"
+new_case
+write_conf o__r <<EOF2
+WORKDIR=v2
+LOCK=bash $BIN/fake-lock.sh
+TYPECHECK=fake-check.sh typecheck
+EOF2
+run_hook "$(pr_input)"
+assert_eq "V-4b 起動スモークが設定に無い → null" "null" "$(jq_end .verified_head)"
+
+new_case
+run_hook "$(pr_input)" FAKE_LOCK_RC_AFTER=3
+assert_eq "V-5 両方の status を書いた後にロックが rc≠0 → outcome inner-error" "inner-error" "$(jq_end .outcome)"
+assert_eq "V-5 inner-error の回は verified_head が null" "null" "$(jq_end .verified_head)"
+
+# ============================================================
+# Ready の前の検査（--pre-ready）: --run と同じ流れを trigger pre-ready・上限 420 秒で流す。
+# exit 0 は passed・verified・Ready の条件 OK・記録を書けた回だけ（gate がその記録で通すため）
+# ============================================================
+pre_ready() {  # 引数は --pre-ready の後ろ（例: --pr 12 <dir>）。環境変数は PRE_ENV（配列）で足す
+    ( cd "$REPO_ROOT" && hook_env "${PRE_ENV[@]+"${PRE_ENV[@]}"}" bash shared/scripts/hook-pr-local-checks.sh --pre-ready "$@" ) >"$C/out" 2>"$C/err"
+    RC=$?
+    OUT="$(cat "$C/out")"
+}
+PRE_ENV=()
+
+new_case
+pre_ready --pr 12 "$C_REPO"
+assert_eq "P-1 passed・範囲がきれい → exit 0" "0" "$RC"
+assert_eq "P-1 trigger=pre-ready（作成時の回と区別できる）" "pre-ready" "$(jq_end .trigger)"
+assert_eq "P-1 verified_head は検査した HEAD" "$(head_of)" "$(jq_end .verified_head)"
+assert_contains "P-1 stdout に Ready の前の検査の結果" "$OUT" "Ready の前の検査: 通った"
+
+for pair in "1200:420" "300:300"; do
+    new_case
+    { conf_base; echo "TIMEOUT=${pair%%:*}"; } | write_conf o__r
+    pre_ready --pr 12 "$C_REPO"
+    assert_eq "P-2 TIMEOUT=${pair%%:*} の --pre-ready は ${pair#*:} 秒" "${pair#*:}" "$(jq_end .timeout_s)"
+done
+new_case
+{ conf_base; echo "TIMEOUT=1200"; } | write_conf o__r
+run_hook "$(pr_input)"
+assert_eq "P-2b 作成時の回の上限は変えない（1200）" "1200" "$(jq_end .timeout_s)"
+
+new_case
+echo changed >>"$C_REPO/v2/a.txt"
+pre_ready --pr 12 "$C_REPO"
+assert_eq "P-3 範囲に未コミットの変更 → exit 1" "1" "$RC"
+assert_contains "P-3 理由を出す" "$OUT" "検査範囲に未コミットの変更がある"
+
+new_case
+PRE_ENV=(FAKE_GH_HEAD=0000000000000000000000000000000000000000)
+pre_ready --pr 12 "$C_REPO"
+PRE_ENV=()
+assert_eq "P-4 PR の head がローカルの HEAD と違う → skipped-moved" "skipped-moved" "$(jq_end .outcome)"
+assert_eq "P-4 exit 1" "1" "$RC"
+
+new_case; conf_ready
+pre_ready --pr 12 "$C_REPO"
+assert_eq "P-5 READY_ON_PASS=1 では hook が Ready にして exit 0" "0" "$RC"
+assert_eq "P-5 gh pr ready を 1 回" "gh pr ready 12" "$(grep '^gh pr ready' "$CALLS")"
+
+new_case; conf_ready
+PRE_ENV=(FAKE_LOCK_ARGS="$C/lockargs")
+pre_ready --pr 13 "$C_REPO"
+PRE_ENV=()
+assert_eq "P-6 --pr が checkout 中のブランチの PR と違う → pr-mismatch" "pr-mismatch" "$(jq_end .outcome)"
+assert_eq "P-6 exit 1" "1" "$RC"
+assert_eq "P-6 READY_ON_PASS=1 でも gh pr ready を打たない" "0" "$(ready_calls)"
+assert_eq "P-6 ロックを起動しない" "no" "$([ -e "$C/lockargs" ] && echo yes || echo no)"
+assert_eq "P-6 検査を流さない" "" "$(cat "$C_TIMELINE")"
+assert_contains "P-6 両方の番号を出す" "$OUT" "#13"
+assert_contains "P-6 両方の番号を出す（checkout 中の PR）" "$OUT" "#12"
+
+new_case
+mkdir -p "$C_JSONL"
+pre_ready --pr 12 "$C_REPO"
+assert_eq "P-7 記録を書けない回は passed でも exit 1" "1" "$RC"
+
+new_case
+( cd "$REPO_ROOT" && env -i PATH="$BIN:/bin" HOME="$C/home" PR_LOCAL_CHECKS_CONFIG_DIR="$C/config" \
+    PR_LOCAL_CHECKS_LOG_DIR="$C_LOG" FAKE_CALLS="$CALLS" /bin/bash shared/scripts/hook-pr-local-checks.sh --pre-ready --pr 12 "$C_REPO" ) >"$C/out" 2>"$C/err"
+assert_eq "P-8 jq が無ければ exit 1" "1" "$?"
+
+for bad in 'abc' ''; do
+    new_case
+    if [ -n "$bad" ]; then pre_ready --pr "$bad" "$C_REPO"; else pre_ready --pr; fi
+    assert_eq "P-9 --pr の値が「${bad:-なし}」なら exit 1" "1" "$RC"
+    assert_contains "P-9 --pr の値が「${bad:-なし}」なら番号を求める" "$OUT" "PR の番号を渡します"
+    assert_eq "P-9 --pr の値が「${bad:-なし}」なら検査を流さない" "" "$(cat "$C_TIMELINE")"
+done
+
+new_case; conf_ready
+PRE_ENV=(FAKE_GH_READY=fail)
+pre_ready --pr 12 "$C_REPO"
+PRE_ENV=()
+assert_eq "P-10 READY_ON_PASS=1 で gh pr ready が失敗した回は exit 1" "1" "$RC"
+assert_eq "P-10 記録は passed（gate は通す）" "passed" "$(jq_end .outcome)"
+
+# ============================================================
+# Ready の前の照合（--gate。PreToolUse）: gh pr ready の PR の今の head に verified_head の記録が無ければ deny する
+# ============================================================
+GATE_JSONL_NAME=pr-ready-gate.jsonl
+gate_input() {  # $1=command $2=cwd [$3=turn_id] [$4=tool_input.workdir]
+    "$REAL_JQ" -cn --arg c "$1" --arg d "$2" --arg t "${3:-}" --arg w "${4:-}" \
+        '{hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:({command:$c} + (if $w == "" then {} else {workdir:$w} end)),cwd:$d,session_id:"s"}
+         + (if $t == "" then {} else {turn_id:$t} end)'
+}
+run_gate() {  # $1=入力の JSON、以降 KEY=VALUE
+    local input="$1"
+    shift
+    printf '%s' "$input" | hook_env "$@" bash "$HOOK" --gate >"$C/out" 2>"$C/err"
+    RC=$?
+    OUT="$(cat "$C/out")"
+    ERR="$(cat "$C/err")"
+}
+gate_decision() {  # 出力なしは通す（PreToolUse の既定）
+    if [ -z "$OUT" ]; then echo allow; return; fi
+    printf '%s' "$OUT" | "$REAL_JQ" -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || echo "unparsable"
+}
+gate_reason() { printf '%s' "$OUT" | "$REAL_JQ" -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null; }
+gate_log_last() { tail -1 "$C_LOG/$GATE_JSONL_NAME" 2>/dev/null | "$REAL_JQ" -r "$1"; }
+gh_calls() { grep -c '^gh ' "$CALLS" 2>/dev/null; }
+write_end() {  # $1=repo $2=pr $3=verified_head（null は空）$4=checked_head
+    mkdir -p "$C_LOG"
+    "$REAL_JQ" -cn --arg r "$1" --argjson p "$2" --arg v "$3" --arg c "$4" \
+        '{schema:1,event:"end",run_id:"manual-1",trigger:"create",repo:$r,pr:$p,outcome:"passed",checked_head:$c,
+          verified_head:(if $v == "" then null else $v end),ready:"off"}' >>"$C_JSONL"
+}
+clear_calls() { : >"$CALLS"; : >"$C_TIMELINE"; }
+
+# --- 通す: 作成時の回（実際の create の記録）で今の head が verified ---
+new_case
+run_hook "$(pr_input)"
+clear_calls
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+assert_eq "G-1 作成時から head が変わっていなければ通す（出力なし）" "allow" "$(gate_decision)"
+assert_eq "G-1 rc 0" "0" "$RC"
+assert_eq "G-1 検査を流さない" "" "$(cat "$C_TIMELINE")"
+assert_eq "G-1 gh は pr view の 1 回だけ" "1" "$(gh_calls)"
+assert_eq "G-1 判定を記録する" "allow-verified" "$(gate_log_last .decision)"
+assert_eq "G-1 合った回の run_id を残す" "$(jq_end .run_id)" "$(gate_log_last .run_id)"
+
+# --- 入口から出口まで（AC-3）: 記録なしで止まる → --pre-ready → 同じ head で通る ---
+new_case
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+assert_eq "G-1b 記録なしは deny" "deny" "$(gate_decision)"
+pre_ready --pr 12 "$C_REPO"
+assert_eq "G-1b --pre-ready は exit 0" "0" "$RC"
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+assert_eq "G-1b --pre-ready の記録で通す" "allow" "$(gate_decision)"
+
+# --- 止める: 記録なし（Claude Code と Codex の入力の両方。Codex は workdir が届いた形。届かない形は G-32）---
+for tid in "" "t-1"; do
+    new_case
+    run_gate "$(gate_input 'gh pr ready 12' "$C_REPO" "$tid" "${tid:+$C_REPO}")"
+    assert_eq "G-2 記録なしは deny（turn_id=${tid:-なし}）" "deny" "$(gate_decision)"
+    assert_eq "G-2 deny でも rc 0（JSON で伝える）" "0" "$RC"
+    assert_contains "G-2 理由に --pre-ready --pr 12" "$(gate_reason)" "--pre-ready --pr 12"
+    assert_contains "G-2 理由に PR のブランチの worktree（引用つき）" "$(gate_reason)" "--pre-ready --pr 12 '$C_REPO'"
+    assert_eq "G-2 判定を記録する" "deny-unverified" "$(gate_log_last .decision)"
+done
+
+new_case
+write_end o/r 12 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+assert_eq "G-3 古い head の記録だけなら deny" "deny" "$(gate_decision)"
+assert_contains "G-3 古い head の記録だけと書く" "$(gate_reason)" "古い head"
+
+# #13512 型: 作成時に型検査が落ち、直したコミットが未検査のまま
+new_case
+run_hook "$(pr_input)" FAKE_RC_TYPECHECK=1
+"$REAL_GIT" -C "$C_REPO" commit -q --allow-empty -m fix
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+assert_eq "G-3b 作成時 failed → 直した head は未検査で deny（AC-11）" "deny" "$(gate_decision)"
+
+new_case
+write_end o/r 12 "" "$(head_of)"
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+assert_eq "G-4 verified_head が null の回（旧形式・条件を満たさない回）だけなら deny" "deny" "$(gate_decision)"
+assert_contains "G-4 条件を満たさない回だけと書く" "$(gate_reason)" "条件を満たさない"
+
+new_case
+write_end o/r 99 "$(head_of)" "$(head_of)"
+write_end x/y 12 "$(head_of)" "$(head_of)"
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+assert_eq "G-5 別の PR・別の repo の記録は効かない" "deny" "$(gate_decision)"
+
+for tc in "READY_ON_PASS=1:hook が Ready にする" "READY_ON_PASS=0:gh pr ready を打ち直す"; do
+    new_case
+    { conf_base; echo "${tc%%:*}"; } | write_conf o__r
+    run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+    assert_contains "G-17 ${tc%%:*} の手順" "$(gate_reason)" "${tc#*:}"
+done
+
+# --- PR を確かめられない・期限・draft でない・抜け道 ---
+new_case
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")" FAKE_GH_VIEW=fail
+assert_eq "G-8 gh pr view が失敗したら deny（fail-closed）" "deny" "$(gate_decision)"
+assert_contains "G-8 確かめられないと書く" "$(gate_reason)" "確かめられない"
+assert_eq "G-8 判定を記録する" "deny-error" "$(gate_log_last .decision)"
+
+new_case
+t0=$(date +%s)
+run_gate "$(gate_input 'gh pr ready 12; gh pr ready 12' "$C_REPO")" FAKE_GH_VIEW_SLEEP=20 PR_LOCAL_CHECKS_GATE_DEADLINE=2
+t1=$(date +%s)
+assert_eq "G-21 全体の期限を超えたら deny" "deny" "$(gate_decision)"
+assert_eq "G-21 2 つの候補でも期限 + 数秒で返る" "true" "$([ $((t1 - t0)) -le 10 ] && echo true || echo "false($((t1 - t0)) 秒)")"
+
+# ログのロックを他者が握っていても、期限 + 数秒で deny を返す（hook の時間切れは操作を止めない）
+new_case
+mkdir -p "$C_LOG"
+lockf -k "$C_LOG/$GATE_JSONL_NAME.lock" sleep 30 &
+holder=$!
+sleep 0.5
+t0=$(date +%s)
+run_gate "$(gate_input 'gh pr ready 12; gh pr ready 12' "$C_REPO")" PR_LOCAL_CHECKS_GATE_DEADLINE=6
+t1=$(date +%s)
+pkill -P "$holder" 2>/dev/null; kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+assert_eq "G-21b ログのロックが握られていても deny" "deny" "$(gate_decision)"
+assert_eq "G-21b ログのロック待ちで期限を超えない" "true" "$([ $((t1 - t0)) -le 10 ] && echo true || echo "false($((t1 - t0)) 秒)")"
+
+# 中断できない処理（git worktree list）が長引いても、期限で deny を返す
+new_case
+t0=$(date +%s)
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")" FAKE_GIT_WT_SLEEP=30 PR_LOCAL_CHECKS_GATE_DEADLINE=4
+t1=$(date +%s)
+assert_eq "G-21c 案内の git が長引いても deny" "deny" "$(gate_decision)"
+assert_contains "G-21c 期限内に照合できなかったと書く" "$(gate_reason)" "期限"
+assert_eq "G-21c 期限 + 数秒で返る" "true" "$([ $((t1 - t0)) -le 8 ] && echo true || echo "false($((t1 - t0)) 秒)")"
+
+# 見張りが本体を打ち切ったとき、本体が起こした gh を残さない
+new_case
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")" FAKE_GH_VIEW_SLEEP=30 FAKE_GH_PIDFILE="$C/ghpid" \
+    PR_LOCAL_CHECKS_GATE_DEADLINE=2 PR_LOCAL_CHECKS_GATE_INNER_DEADLINE=30
+assert_eq "G-21d 見張りの打ち切りで deny" "deny" "$(gate_decision)"
+sleep 3
+ghpid="$(cat "$C/ghpid" 2>/dev/null)"
+assert_eq "G-21d gh を起動していた（打ち切りの前に gh まで進んだ）" "true" "$([ -n "$ghpid" ] && echo true || echo false)"
+assert_eq "G-21d 打ち切った後に gh が残らない" "gone" "$({ [ -n "$ghpid" ] && kill -0 "$ghpid" 2>/dev/null; } && echo "alive($ghpid)" || echo gone)"
+
+new_case
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")" FAKE_GH_DRAFT=false
+assert_eq "G-11 draft でない PR は通す" "allow" "$(gate_decision)"
+assert_eq "G-11 判定を記録する" "allow-not-draft" "$(gate_log_last .decision)"
+
+new_case
+run_gate "$(gate_input 'PR_LOCAL_CHECKS_READY_GATE=skip gh pr ready 12' "$C_REPO")"
+assert_eq "G-12 抜け道の代入は通す" "allow" "$(gate_decision)"
+assert_eq "G-12 抜け道は記録に残す" "allow-skip" "$(gate_log_last .decision)"
+
+# --- 対象外は何もしない（gh を呼ばない）---
+for cmd in 'gh pr ready 12 --undo' 'echo gh pr ready' 'gh pr create --fill' 'gh pr view 12' 'ls ready'; do
+    new_case
+    run_gate "$(gate_input "$cmd" "$C_REPO")"
+    assert_eq "G-7/15 「${cmd}」は通す" "allow" "$(gate_decision)"
+    assert_eq "G-7/15 「${cmd}」で gh を呼ばない" "0" "$(gh_calls)"
+done
+new_case
+rm -f "$C/config/o__r.conf"
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+assert_eq "G-6 設定の無い repo は通す" "allow" "$(gate_decision)"
+assert_eq "G-6 設定の無い repo で gh を呼ばない" "0" "$(gh_calls)"
+new_case
+touch "$C/state/disabled"
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")"
+assert_eq "G-13 止めている間は通す" "allow" "$(gate_decision)"
+assert_eq "G-13 止めている間は gh を呼ばない" "0" "$(gh_calls)"
+
+# --- repo の決め方（gh と同じ順: -R・URL・GH_REPO の代入・環境の GH_REPO・workdir・cd の先）---
+new_case
+run_hook "$(pr_input)"
+H="$(head_of)"
+clear_calls
+run_gate "$(gate_input 'gh pr ready 12 -R o/r' "$C/home")" FAKE_GH_HEAD="$H"
+assert_eq "G-9 git でない場所からの -R o/r でも記録で通す" "allow" "$(gate_decision)"
+assert_contains "G-9 gh pr view に -R を渡す" "$(cat "$CALLS")" "-R o/r"
+new_case
+for cmd in 'gh pr ready 12 -R o/r' 'gh pr ready 12 --repo=O/R' 'gh pr ready https://github.com/o/r/pull/12' 'GH_REPO=o/r gh pr ready 12' "cd $C_REPO && gh pr ready 12"; do
+    run_gate "$(gate_input "$cmd" "$C/home")" FAKE_GH_HEAD="$(head_of)"
+    assert_eq "G-9/10/16/18 「${cmd}」は o/r の設定で判定（記録なしで deny）" "deny/deny-unverified" "$(gate_decision)/$(gate_log_last .decision)"
+done
+for gr in o/r github.com/o/r; do
+    run_gate "$(gate_input 'gh pr ready 12' "$C/home")" FAKE_GH_HEAD="$(head_of)" GH_REPO="$gr"
+    assert_eq "G-19 環境の GH_REPO=${gr} で判定" "deny/deny-unverified" "$(gate_decision)/$(gate_log_last .decision)"
+done
+run_gate "$(gate_input 'gh pr ready 12' "$C/home" t-1 "$C_REPO")"
+assert_eq "G-20 Codex の workdir の repo で判定" "deny/deny-unverified" "$(gate_decision)/$(gate_log_last .decision)"
+run_gate "$(gate_input 'gh pr ready 12' "$C/home")"
+assert_eq "G-20b repo が決まらなければ通す（gh も決められない）" "allow" "$(gate_decision)"
+run_gate "$(gate_input 'GH_REPO=GitHub.com/o/r gh pr ready 12' "$C/home")" FAKE_GH_HEAD="$(head_of)"
+assert_eq "G-18b host が大文字の GH_REPO でも o/r で判定" "deny/deny-unverified" "$(gate_decision)/$(gate_log_last .decision)"
+
+# --- gh が Ready にする PR とそろえる（URL は -R より優先・推定した repo を補わない・gh の url を正とする）---
+new_case
+clear_calls
+run_gate "$(gate_input 'gh pr ready https://github.com/o/r/pull/12 -R x/y' "$C/home")" FAKE_GH_HEAD="$(head_of)"
+assert_eq "G-28 URL のセレクタは -R より優先（o/r の設定で判定）" "deny/deny-unverified/o/r" "$(gate_decision)/$(gate_log_last .decision)/$(gate_log_last .repo)"
+new_case
+run_gate "$(gate_input 'gh pr ready -R o/r' "$C/home")"
+assert_eq "G-29 セレクタ無しの -R は通す（gh 自身が拒否する形）" "allow" "$(gate_decision)"
+assert_eq "G-29 セレクタ無しの -R で gh を呼ばない" "0" "$(gh_calls)"
+new_case
+conf_base | write_conf u__v
+write_end o/r 12 "$(head_of)" "$(head_of)"
+clear_calls
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")" FAKE_GH_URL_REPO=u/v FAKE_GH_HEAD="$(head_of)"
+assert_eq "G-30 gh が別の repo（u/v）に解決したら u/v の記録で照合する" "deny/deny-unverified/u/v" "$(gate_decision)/$(gate_log_last .decision)/$(gate_log_last .repo)"
+assert_not_contains "G-30 推定した repo を -R に補わない" "$(grep '^gh pr view' "$CALLS")" "-R"
+assert_not_contains "G-30c origin が違う worktree の具体的なコマンドは出さない" "$(gate_reason)" "--pre-ready --pr 12 '$C_REPO'"
+assert_contains "G-30c 要る worktree の条件（origin が u/v）を書く" "$(gate_reason)" "origin が u/v"
+new_case
+write_end o/r 12 "$(head_of)" "$(head_of)"
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")" FAKE_GH_URL_REPO=u/v FAKE_GH_HEAD="$(head_of)"
+assert_eq "G-30b gh が解決した repo に設定が無ければ通す" "allow/allow-other-repo/u/v" "$(gate_decision)/$(gate_log_last .decision)/$(gate_log_last .repo)"
+assert_contains "G-30b 照合を試みた repo を detail に残す" "$(gate_log_last .detail)" "o/r"
+new_case
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")" FAKE_GH_VIEW=nourl
+assert_eq "G-31 gh pr view の出力に url が無ければ deny-error" "deny/deny-error" "$(gate_decision)/$(gate_log_last .decision)"
+
+# --- Codex で workdir が届かないとき、PR を暗黙に決める形は止める（どの worktree の PR か確かめられない）---
+for cmd in 'gh pr ready 12' 'gh pr ready' 'GH_REPO=o/r gh pr ready' 'PR_LOCAL_CHECKS_READY_GATE=skip gh pr ready 12' 'gh pr ready -R o/r'; do
+    new_case
+    run_gate "$(gate_input "$cmd" "$C_REPO" t-1)"
+    assert_eq "G-32/32b/32e/32f 「${cmd}」は deny-implicit" "deny/deny-implicit" "$(gate_decision)/$(gate_log_last .decision)"
+    assert_eq "G-32 「${cmd}」で gh を呼ばない" "0" "$(gh_calls)"
+    assert_contains "G-32 「${cmd}」の理由に URL" "$(gate_reason)" "pull/<番号>"
+    assert_contains "G-32 「${cmd}」の理由に -R" "$(gate_reason)" "-R <owner>/<repo>"
+    assert_eq "G-32 「${cmd}」の記録の repo は null（分からない）" "null" "$(gate_log_last .repo)"
+done
+# 見張りの一時ディレクトリを作れなければ、照合できないので止める
+new_case
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")" TMPDIR="$C/no-such-dir"
+assert_eq "G-34 一時ディレクトリを作れなければ deny" "deny" "$(gate_decision)"
+assert_contains "G-34 理由に TMPDIR" "$(gate_reason)" "TMPDIR"
+assert_eq "G-34 gh を呼ばない" "0" "$(gh_calls)"
+new_case
+rm -f "$C/config/o__r.conf"
+run_gate "$(gate_input 'gh pr ready 12' "$C/home" t-1)"
+assert_eq "G-32c git でない場所・設定なしでも止める" "deny/deny-implicit" "$(gate_decision)/$(gate_log_last .decision)"
+new_case
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO" t-1)" PR_LOCAL_CHECKS_PYTHON=false
+assert_eq "G-32d python3 が使えなくても Codex の暗黙の形は deny-implicit" "deny/deny-implicit" "$(gate_decision)/$(gate_log_last .decision)"
+for cmd in 'gh pr ready 12 --undo' 'gh pr ready --help'; do
+    new_case
+    run_gate "$(gate_input "$cmd" "$C_REPO" t-1)"
+    assert_eq "G-32g Codex でも「${cmd}」は通す" "allow" "$(gate_decision)"
+done
+for cmd in 'gh pr ready https://github.com/o/r/pull/12' 'gh pr ready 12 -R o/r' 'GH_REPO=o/r gh pr ready 12'; do
+    new_case
+    run_gate "$(gate_input "$cmd" "$C/home" t-1)" FAKE_GH_HEAD="$(head_of)"
+    assert_eq "G-33/33b Codex でも「${cmd}」は照合する" "deny/deny-unverified" "$(gate_decision)/$(gate_log_last .decision)"
+done
+# 読めない cd・pushd・cd のあるコマンドの置換の中でも、-R・URL で repo が決まれば照合する（場所が読めないだけで通さない）
+for cmd in 'cd - && gh pr ready 12 -R o/r' 'pushd /tmp && gh pr ready 12 -R o/r' '(cd /tmp && gh pr ready https://github.com/o/r/pull/12)' 'cd /tmp && echo $(gh pr ready 12 -R o/r)'; do
+    new_case
+    run_gate "$(gate_input "$cmd" "$C_REPO")" FAKE_GH_HEAD="$(head_of)"
+    assert_eq "G-25 「${cmd}」は -R・URL の repo で判定" "deny/deny-unverified" "$(gate_decision)/$(gate_log_last .decision)"
+done
+new_case
+run_gate "$(gate_input 'cd - && gh pr ready 12' "$C_REPO")"
+assert_eq "G-25b 読めない cd の後で repo の指定も無ければ通す（gh も場所を決められない）" "allow" "$(gate_decision)"
+new_case
+run_gate "$(gate_input 'gh pr ready --help' "$C_REPO")"
+assert_eq "G-26 --help は通す" "allow" "$(gate_decision)"
+assert_eq "G-26 --help で gh を呼ばない" "0" "$(gh_calls)"
+new_case
+printf 'READY_ON_PASS=2\n' >>"$C/config/o__r.conf"
+run_gate "$(gate_input 'gh pr ready 12' "$C_REPO")" FAKE_GH_HEAD="$(head_of)"
+assert_eq "G-27 設定が不正でも止める" "deny" "$(gate_decision)"
+assert_contains "G-27 理由に設定の誤りを書く（--pre-ready は config-error で通らない）" "$(gate_reason)" "READY_ON_PASS は 0 か 1"
+
+# --- 依存が欠けても素通しにしない ---
+new_case
+for pair in 'gh pr ready 12:2' 'ls:0'; do
+    printf '%s' "$(gate_input "${pair%:*}" "$C_REPO")" | env -i PATH="$BIN:/bin" HOME="$C/home" \
+        PR_LOCAL_CHECKS_CONFIG_DIR="$C/config" PR_LOCAL_CHECKS_LOG_DIR="$C_LOG" FAKE_CALLS="$CALLS" \
+        /bin/bash "$HOOK" --gate >"$C/out" 2>"$C/err"
+    assert_eq "G-22 jq が無いとき「${pair%:*}」は rc ${pair##*:}" "${pair##*:}" "$?"
+done
+# 入力は JSON のままなので、command の中のタブは \t の 2 文字になる
+TABCMD="$(printf 'true; gh\tpr\tready 12')"
+printf '%s' "$(gate_input "$TABCMD" "$C_REPO")" | env -i PATH="$BIN:/bin" HOME="$C/home" \
+    PR_LOCAL_CHECKS_CONFIG_DIR="$C/config" PR_LOCAL_CHECKS_LOG_DIR="$C_LOG" FAKE_CALLS="$CALLS" \
+    /bin/bash "$HOOK" --gate >"$C/out" 2>"$C/err"
+assert_eq "G-22b jq が無いときタブ区切りの gh pr ready も rc 2" "2" "$?"
+new_case
+run_gate "$(gate_input 'true && gh  pr  ready 12 -R o/r' "$C/home")" PR_LOCAL_CHECKS_PYTHON=false
+assert_eq "G-23d python3 が使えず後ろに多重空白の gh pr ready → deny" "deny" "$(gate_decision)"
+assert_contains "G-23d 理由に python3" "$(gate_reason)" "python3"
+new_case
+run_hook "$(pr_input)"
+H="$(head_of)"
+run_gate "$(gate_input 'gh pr ready 12 -R o/r && gh pr ready 13' "$C/home")" FAKE_GH_HEAD="$H" PR_LOCAL_CHECKS_PYTHON=false
+assert_eq "G-23e python3 が使えず先頭は読めても後ろに gh pr ready があれば deny" "deny" "$(gate_decision)"
+assert_contains "G-23e 理由に python3" "$(gate_reason)" "python3"
+new_case
+run_gate "$(gate_input 'gh pr ready 12 -R o/r' "$C/home")" FAKE_GH_HEAD="$(head_of)" PR_LOCAL_CHECKS_PYTHON=false
+assert_eq "G-23 python3 が使えなくても最初のセグメントの -R で判定" "deny/deny-unverified" "$(gate_decision)/$(gate_log_last .decision)"
+# python3 が使えないとき、最初のセグメントに無い gh pr ready は読めないので止める
+new_case
+run_gate "$(gate_input 'git push && gh pr ready 12' "$C/home")" PR_LOCAL_CHECKS_PYTHON=false
+assert_eq "G-23b python3 が使えず先頭以外の gh pr ready → deny" "deny" "$(gate_decision)"
+assert_contains "G-23b 理由に python3" "$(gate_reason)" "python3"
+new_case
+run_gate "$(gate_input 'gh pr ready "12" -R o/r' "$C/home")" FAKE_GH_HEAD="$(head_of)" PR_LOCAL_CHECKS_PYTHON=false
+assert_contains "G-23c python3 が使えなくても引用を外して gh に渡す" "$(cat "$CALLS")" "pr view 12 -R o/r"
+for bad in '[]' '{"tool_input":' '{"tool_input":"x"}'; do
+    new_case
+    run_gate "$bad"
+    assert_eq "G-24 壊れた入力（${bad}）は exit 2" "2" "$RC"
+    assert_contains "G-24 壊れた入力（${bad}）の理由" "$ERR" "malformed"
+done
 
 # ============================================================
 # settings.json の登録の形
