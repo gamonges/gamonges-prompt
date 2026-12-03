@@ -31,9 +31,14 @@
 #   push は防げず、Ready の後の引き直しで検出して done-head-changed で起こすだけ（Ready は戻さない）
 #
 # Ready の前（--gate / --pre-ready）: --gate は gh pr ready の PR の今の head に verified_head の記録があるかを照合し、
-#   無ければ deny する（検査は流さない）。--pre-ready [--pr N] [<dir>] は --run と同じ検査を TIMEOUT 420 秒以内で流し、
-#   trigger pre-ready で記録する（--pr が checkout 中のブランチの PR と違えば pr-mismatch）。照合の判定は
-#   ${PR_LOCAL_CHECKS_LOG_DIR:-$HOME/.claude/logs}/pr-ready-gate.jsonl に 1 候補 1 行
+#   無ければ deny する（検査は流さない）。本体は子（--gate-inner）で走らせ、親が期限で打ち切って deny を返す（hook の
+#   時間切れは操作を止めないため）。照合する repo は gh pr view の url で決める（推定は gh を呼ぶかを決めるだけ）。Codex で
+#   workdir が届かず PR を暗黙に決める形（URL も、-R・先頭の GH_REPO= と番号も無い）は照合せずに止める。
+#   --pre-ready [--pr N] [<dir>] は --run と同じ検査を TIMEOUT 420 秒以内で流し、trigger pre-ready で記録する
+#   （--pr が checkout 中のブランチの PR と違えば pr-mismatch）。照合の判定は
+#   ${PR_LOCAL_CHECKS_LOG_DIR:-$HOME/.claude/logs}/pr-ready-gate.jsonl に、設定のある repo の候補ごとに 1 行（decision は
+#   allow-verified / allow-not-draft / allow-skip / allow-other-repo / deny-unverified / deny-error / deny-implicit。
+#   deny-implicit は repo が分からないので repo が null で、設定の有無によらず 1 行）
 #
 # 設定: ${PR_LOCAL_CHECKS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gamonges-prompt/pr-local-checks}/<owner>__<repo>.conf
 #   KEY=VALUE。source しない（既知のキーだけを文字列として読む）。キー:
@@ -74,12 +79,29 @@
 
 set -uo pipefail
 
+# gh pr ready を含むか（読めない経路で止める側の判定。grep 自体が失敗したら含むとみなす）
+has_pr_ready() {  # $1=デコード済みのコマンド
+    # grep を起こす前に glob で絞る（grep が無い・失敗したときに無関係なコマンドまで止めない）
+    case "$1" in *pr*ready*) ;; *) return 1 ;; esac
+    printf '%s' "$1" | grep -Eq '(^|[^[:alnum:]_./-])gh[[:space:]]+pr[[:space:]]+ready([[:space:]]|$)'
+    [ $? -ne 1 ]
+}
+# jq が無いときは入力を JSON のまま見るので、command の中のタブ・改行は \t・\n の 2 文字になっている
+json_has_pr_ready() {  # $1=入力の JSON
+    case "$1" in *pr*ready*) ;; *) return 1 ;; esac
+    printf '%s' "$1" | grep -Eq 'gh([[:space:]]|\\[tnr])+pr([[:space:]]|\\[tnr])+ready'
+    [ $? -ne 1 ]
+}
+
 # jq が無い環境では何もしない（全 Bash で走るので、入力を読めないまま exit 2 で毎回セッションを起こさない）
 if [ "${1:-}" != "--inner" ] && ! command -v jq >/dev/null 2>&1; then
     case "${1:-}" in --run | --pre-ready) echo "[pr-local-checks] jq がありません"; exit 1 ;; esac
     if [ "${1:-}" = --gate ]; then
         # 入力を読めないので PR を確かめられない。gh pr ready だけは止める（PreToolUse の exit 2 はツールを止める）
-        case "$(cat)" in *"pr ready"*) echo "[pr-local-checks] jq が無いので Ready の前の検査の記録を確かめられません。jq を入れてから gh pr ready を打ち直す" >&2; exit 2 ;; esac
+        if json_has_pr_ready "$(cat)"; then
+            echo "[pr-local-checks] jq が無いので Ready の前の検査の記録を確かめられません。jq を入れてから gh pr ready を打ち直す" >&2
+            exit 2
+        fi
     fi
     exit 0
 fi
@@ -102,8 +124,12 @@ PYTHON="${PR_LOCAL_CHECKS_PYTHON:-python3}"
 # 最大 5 回（PR の引き直し・差分・Ready の前の引き直し・gh pr ready・Ready の後の引き直し）と停止の猶予 15 秒が足されるので、
 # 420 + 165 = 585 秒で全部が重なっても 10 分に収まる
 PRE_READY_TIMEOUT_CAP=420
-# --gate の全体の期限（settings.json の timeout 60 秒の内側。gh の期限は残りに合わせて縮める）
+# --gate の全体の期限（settings.json の timeout 60 秒の内側）。本体（--gate-inner）を子で走らせ、親がこの期限で打ち切る。
+# 子は少し短い持ち時間の中で gh とログのロックの待ちを配分し、普段は自分で期限切れを判定して返る
 GATE_DEADLINE="${PR_LOCAL_CHECKS_GATE_DEADLINE:-45}"
+GATE_INNER_DEADLINE="${PR_LOCAL_CHECKS_GATE_INNER_DEADLINE:-$((GATE_DEADLINE - 2))}"
+# 1 のとき with_deadline は子を別のプロセスグループにしない（--gate-inner が立てる。親の打ち切りで一緒に止まるように）
+WD_SAME_GROUP=0
 
 is_uint() { case "$1" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
@@ -114,20 +140,26 @@ iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-
 with_deadline() {
     local secs="$1" pid waited=0 rc
     shift
-    set -m
-    "$@" </dev/null &
-    pid=$!
-    set +m
+    if [ "$WD_SAME_GROUP" = 1 ]; then
+        "$@" </dev/null &
+        pid=$!
+    else
+        set -m
+        "$@" </dev/null &
+        pid=$!
+        set +m
+    fi
+    # 経過は 0.1 秒単位で数える（gh が速く終わる回に 1 秒の刻みを待たせない）
     while kill -0 "$pid" 2>/dev/null; do
-        if [ "$waited" -ge "$secs" ]; then
+        if [ "$waited" -ge "$((secs * 10))" ]; then
             kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
             sleep 1
             kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
             wait "$pid" 2>/dev/null
             return 124
         fi
-        sleep 1
-        waited=$((waited + 1))
+        sleep 0.2
+        waited=$((waited + 2))
     done
     wait "$pid"
     rc=$?
@@ -377,12 +409,12 @@ read_conf() {  # $1=ファイル
     [ -z "$CONF_ERR" ]
 }
 
-append_jsonl() {  # $1=1 行の JSON [$2=書き先（既定 $JSONL）]。複数プロジェクトの hook が同時に書くので短いロックで直列化する
+append_jsonl() {  # $1=1 行の JSON [$2=書き先（既定 $JSONL）] [$3=ロックの待ちの秒数（既定 10）]。複数プロジェクトの hook が同時に書くので短いロックで直列化する
     local f="${2:-$JSONL}"
     # 行を作る jq が失敗すると空になる。空の行を書いて成功にすると、記録の欠けが黙る
     [ -n "$1" ] || return 1
     mkdir -p "$LOG_DIR" 2>/dev/null || return 1
-    lockf -k -t 10 "$f.lock" /bin/sh -c 'printf "%s\n" "$1" >>"$2"' _ "$1" "$f" 2>/dev/null
+    lockf -k -t "${3:-10}" "$f.lock" /bin/sh -c 'printf "%s\n" "$1" >>"$2"' _ "$1" "$f" 2>/dev/null
 }
 
 file_or() { if [ -s "$1" ]; then cat "$1"; else printf '%s' "$2"; fi; }
@@ -569,6 +601,8 @@ run_checks() {  # $1=trigger $2=worktree のルート $3=repo の slug
     local pr="" pr_head="" branch head workdir_abs lock_acq lock_rc=0 view session_kind
     local tc_status sm_status tc_dur sm_dur errs="" err_count=0 in_diff="null" diff_note="" dirty=false
     JSONL_FAILED=""
+    # try_ready が前の回の判定を読まないように、この回の verify_checked の前に空にする
+    VERIFY="" VERIFY_NOTE=""
     LOCK_PID=""
     LOCK_SUB=""
     RUN_DIR=""
@@ -1270,17 +1304,20 @@ PY
 
 # repo の指定（[HOST/]OWNER/REPO・https://HOST/OWNER/REPO）を小文字の owner/repo にする。github.com 以外は空
 norm_repo() {  # $1=値
-    local v="${1#https://}" n
+    local v n
+    # host の大文字小文字（GitHub.com など）で判定が割れないよう、先に全体を小文字にする
+    v="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    v="${v#https://}"
     v="${v#http://}"
     v="${v%/}"
     v="${v%.git}"
     n="$(printf '%s' "$v" | awk -F/ '{ print NF }')"
     case "$n" in
         2) ;;
-        3) case "$v" in github.com/* | GITHUB.COM/* | Github.com/*) v="${v#*/}" ;; *) return 0 ;; esac ;;
+        3) case "$v" in github.com/*) v="${v#*/}" ;; *) return 0 ;; esac ;;
         *) return 0 ;;
     esac
-    case "$v" in */*) printf '%s' "$v" | tr '[:upper:]' '[:lower:]' ;; esac
+    case "$v" in */*) printf '%s' "$v" ;; esac
 }
 
 # python3 が使えないときの候補: 最初の行・最初のセグメントだけを見る（先頭の VAR=value を読み、残りを空白で分ける）
@@ -1311,10 +1348,16 @@ gate_fallback_candidates() {  # $1=command $2=場所
         "$({ [ $# -gt 0 ] && printf '%s\n' "$@"; } | jq -R . | jq -cs --arg g "$gh_repo" --argjson s "$skip" '{args: ., skip: $s, gh_repo: $g}')"
 }
 
-gate_log() {  # $1=slug $2=pr $3=head $4=decision $5=run_id $6=detail
+# hook の時間切れは操作を止めない（non-blocking）ので、判定を返す前に持ち時間をログのロック待ちで使い切らない
+gate_left() { echo $((GATE_INNER_DEADLINE - ($(date +%s) - GATE_STARTED))); }
+gate_log() {  # $1=slug（空は null）$2=pr $3=head $4=decision $5=run_id $6=detail
+    local w
+    w="$(gate_left)"
+    [ "$w" -gt 10 ] && w=10
+    [ "$w" -lt 0 ] && w=0
     append_jsonl "$(jq -cn --arg at "$(iso "$(date +%s)")" --arg r "$1" --arg p "$2" --arg h "$3" --arg d "$4" --arg id "$5" --arg dt "$6" \
-        '{schema:1,at:$at,repo:$r,pr:(if $p == "" then null else ($p | tonumber? // null) end),head:(if $h == "" then null else $h end),
-          decision:$d,run_id:(if $id == "" then null else $id end),detail:(if $dt == "" then null else $dt end)}')" "$GATE_JSONL" || true
+        '{schema:1,at:$at,repo:(if $r == "" then null else $r end),pr:(if $p == "" then null else ($p | tonumber? // null) end),head:(if $h == "" then null else $h end),
+          decision:$d,run_id:(if $id == "" then null else $id end),detail:(if $dt == "" then null else $dt end)}')" "$GATE_JSONL" "$w" || true
 }
 
 # PR のブランチを checkout している worktree（場所の repo の worktree の中から）。無ければ空
@@ -1323,39 +1366,94 @@ gate_worktree_of() {  # $1=場所 $2=ブランチ名
         awk -v b="branch refs/heads/$2" '/^worktree / { w = substr($0, 10) } $0 == b { print w; exit }'
 }
 
-gate_main() {
-    local input cmd cwd cands line kind where extra parsed sel repo undo gh_repo skip slug url_pr conf top
-    local started now left t view rc num h hname draft st match why deny_msg="" wt next
-    started=$(date +%s)
-    input="$(cat)"
-    if ! cmd="$(printf '%s' "$input" | jq -r 'if type == "object" and ((.tool_input | type) | . == "object" or . == "null")
-            then (.tool_input.command // "") else error("malformed") end' 2>/dev/null)"; then
+gate_deny() {  # $1=理由
+    jq -n --arg r "$1" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
+}
+
+gate_command_of() {  # $1=入力の JSON。壊れていれば exit 2
+    if ! printf '%s' "$1" | jq -r 'if type == "object" and ((.tool_input | type) | . == "object" or . == "null")
+            then (.tool_input.command // "") else error("malformed") end' 2>/dev/null; then
         echo "$(basename "$0") --gate: malformed input JSON" >&2
         exit 2
     fi
-    # 全 Bash で走るので、ready を含まないコマンドは外部コマンドを起こさずに抜ける
+}
+
+# hook の時間切れは操作を止めない（non-blocking）。中断できない処理（python・grep・jq・git）が長引いても判定を返すため、
+# 本体を子（--gate-inner）で走らせ、親が期限で子のプロセスグループごと打ち切って deny を返す
+gate_main() {
+    local input cmd started tmpd cpid waited=0 rc
+    started=$(date +%s)
+    input="$(cat)"
+    cmd="$(gate_command_of "$input")" || exit 2
+    # 全 Bash で走るので、ready を含まないコマンドは子を起こさずに抜ける
     case "$cmd" in *ready*) ;; *) exit 0 ;; esac
     [ -e "$STATE_DIR/disabled" ] && exit 0
-    # Codex の exec_command は workdir を持つ（入力に届くかは未確認。届けばそれを起点にする）
-    cwd="$(printf '%s' "$input" | jq -r '(.tool_input.workdir // "") as $w | if $w != "" then $w else (.cwd // "") end')"
+    tmpd="$(mktemp -d "${TMPDIR:-/tmp}/pr-ready-gate.XXXXXX")" || {
+        gate_deny "[pr-local-checks] 一時ディレクトリを作れず、Ready の前の検査の記録を照合できないので止めました。TMPDIR を確かめてから gh pr ready を打ち直す"
+        exit 0
+    }
+    trap 'rm -rf "$tmpd"' EXIT
+    printf '%s' "$input" >"$tmpd/in"
+    set -m
+    PRLC_GATE_STARTED="$started" "$BASH" "$SELF" --gate-inner "$tmpd/in" </dev/null >"$tmpd/out" 2>"$tmpd/err" &
+    cpid=$!
+    set +m
+    while kill -0 "$cpid" 2>/dev/null; do
+        if [ "$waited" -ge "$((GATE_DEADLINE * 10))" ]; then
+            kill -TERM -- "-$cpid" 2>/dev/null || kill -TERM "$cpid" 2>/dev/null
+            sleep 1
+            kill -KILL -- "-$cpid" 2>/dev/null || kill -KILL "$cpid" 2>/dev/null
+            wait "$cpid" 2>/dev/null
+            # ログは書かない（ロックで待つと期限の内に返せない）
+            gate_deny "[pr-local-checks] 期限（${GATE_DEADLINE} 秒）内に Ready の前の検査の記録を照合できなかったので止めました。少し待って gh pr ready を打ち直す。続くなら gh auth status と回線・ログのロックを確かめる"
+            exit 0
+        fi
+        sleep 0.2
+        waited=$((waited + 2))
+    done
+    wait "$cpid"
+    rc=$?
+    cat "$tmpd/out"
+    cat "$tmpd/err" >&2
+    exit "$rc"
+}
+
+gate_inner() {  # $1=入力のファイル
+    local input cmd cwd tid wd cands line kind where extra parsed sel repo undo gh_repo skip slug url_pr conf top explicit
+    local left t view rc num h hname draft st url vslug match why deny_msg="" wt run first line1 rest
+    # 子の gh は同じグループに残す（親の打ち切りで一緒に止まる。コマンド置換は捕まえたシグナルの trap を既定に戻すので trap では道連れにできない）
+    WD_SAME_GROUP=1
+    GATE_STARTED="${PRLC_GATE_STARTED:-$(date +%s)}"
+    input="$(cat "$1")"
+    cmd="$(gate_command_of "$input")" || exit 2
+    # Codex の exec_command は workdir を持つ（入力に届けばそれを起点にする）。turn_id があれば Codex
+    IFS=$'\037' read -r tid wd cwd <<EOF
+$(printf '%s' "$input" | jq -r '[(.turn_id // "" | tostring), (.tool_input.workdir // ""), (.cwd // "")] | join("\u001f")')
+EOF
+    [ -n "$wd" ] && cwd="$wd"
     [ -n "$cwd" ] || cwd="$PWD"
     if ! cands="$(PRLC_CMD="$cmd" PRLC_CWD="$cwd" "$PYTHON" -c "$FIND_TRIGGER" 2>/dev/null)"; then
         G_WHERE_FALLBACK="$cwd"
         cands="$(gate_fallback_candidates "$cmd")"
-        # 最初のセグメントの外の gh pr ready は読めない。読まずに通すと黙って開くので止める（jq が無いときと同じ扱い）
-        if [ -z "$cands" ]; then
-            case "$cmd" in
-                *"pr ready"*)
-                    jq -n --arg r "[pr-local-checks] python3（${PYTHON}）が使えず、gh pr ready を含むコマンドを読めないので止めました。gh pr ready を単独の Bash 呼び出しで打ち直す（最初のセグメントなら読める）。python3 を直すのが先" \
-                        '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
-                    exit 0
-                    ;;
-            esac
+        # 最初のセグメントの外の gh pr ready は読めない。読まずに通すと黙って開くので止める（jq が無いときと同じ扱い）。
+        # 後ろにあれば先頭の候補も照合しない（一部だけ通さない）
+        line1="$(printf '%s\n' "$cmd" | head -1)"
+        first="$(printf '%s\n' "$line1" | sed -E 's/(\&\&|\|\||;|\|).*$//')"
+        rest="${line1:${#first}}
+$(printf '%s\n' "$cmd" | tail -n +2)"
+        if has_pr_ready "$rest" || { [ -z "$cands" ] && has_pr_ready "$cmd"; }; then
+            gate_deny "[pr-local-checks] python3（${PYTHON}）が使えず、gh pr ready を含むコマンドを読めないので止めました。gh pr ready を単独の Bash 呼び出しで打ち直す（最初のセグメントなら読める）。python3 を直すのが先"
+            exit 0
         fi
     fi
     while IFS= read -r line; do
         kind="${line%%"$TAB"*}"
         [ "$kind" = ready ] || continue
+        # 期限を過ぎたら残りの候補は読まずに止める
+        if [ "$(gate_left)" -le 0 ]; then
+            [ -z "$deny_msg" ] && deny_msg="[pr-local-checks] 期限（${GATE_DEADLINE} 秒）内に Ready の前の検査の記録を照合できなかったので止めました。少し待って gh pr ready を打ち直す。続くなら gh auth status と回線・ログのロックを確かめる"
+            break
+        fi
         where="${line#*"$TAB"}"
         extra="${where#*"$TAB"}"
         where="${where%%"$TAB"*}"
@@ -1380,17 +1478,36 @@ gate_main() {
 $parsed
 EOF
         [ -n "$undo" ] && continue  # --undo・--help は Ready にしない
-        # repo を gh と同じ順で決める: -R → URL → 先頭の代入の GH_REPO → 環境の GH_REPO → 場所の origin
-        slug="" url_pr=""
+        url_pr=""
         case "$sel" in
             https://github.com/*/pull/*)
                 url_pr="$(printf '%s' "$sel" | sed -E 's#^https://github\.com/[^/]+/[^/]+/pull/([0-9]+).*#\1#')"
                 ;;
         esac
-        if [ -n "$repo" ]; then
+        # Codex は workdir を hook に渡さず cwd はターンの作業ディレクトリなので、暗黙の PR は別の worktree のものを照合しうる。
+        # 黙って通さず明示（URL、または -R・先頭の GH_REPO= と番号）を求める。環境の GH_REPO は exec のシェルと同じとは限らないので数えない
+        if [ -n "$tid" ] && [ -z "$wd" ]; then
+            explicit=""
+            if [ -n "$url_pr" ]; then
+                explicit=1
+            elif [ -n "$sel" ] && { [ -n "$repo" ] || [ -n "$gh_repo" ]; }; then
+                explicit=1
+            fi
+            if [ -z "$explicit" ]; then
+                gate_log "" "$sel" "" deny-implicit "" "Codex の入力に workdir が無い・PR の URL も repo の明示と番号も無い"
+                [ -z "$deny_msg" ] && deny_msg="[pr-local-checks] Codex では gh pr ready を打った場所（workdir）が hook に届かないので、どの PR を Ready にするかを確かめられず止めました。PR の URL（gh pr ready https://github.com/<owner>/<repo>/pull/<番号>）か、番号と -R（gh pr ready <番号> -R <owner>/<repo>）で打ち直す"
+                continue
+            fi
+        fi
+        # -R だけ（セレクタ無し）は gh 自身が引数のエラーで拒否する
+        [ -n "$repo" ] && [ -z "$sel" ] && continue
+        # 設定があるか（gh を呼ぶか）を決めるための推定。URL のセレクタは -R より優先（gh の Find）。
+        # 暗黙の repo は gh が set-default・fork の親で決めるので、照合は gh pr view の url の repo を正とする
+        slug=""
+        if [ -n "$url_pr" ]; then
+            slug="$(norm_repo "$(printf '%s' "$sel" | sed -E 's#/pull/.*$##')")"
+        elif [ -n "$repo" ]; then
             slug="$(norm_repo "$repo")"
-        elif [ -n "$url_pr" ]; then
-            slug="$(printf '%s' "$sel" | sed -E 's#^https://github\.com/([^/]+/[^/]+)/pull/.*#\1#' | tr '[:upper:]' '[:lower:]')"
         elif [ -n "$gh_repo" ]; then
             slug="$(norm_repo "$gh_repo")"
         elif [ -n "${GH_REPO:-}" ]; then
@@ -1407,16 +1524,17 @@ EOF
         fi
         C_READY_ON_PASS=0 CONF_ERR=""
         read_conf "$conf" >/dev/null 2>&1 || C_READY_ON_PASS=0
-        now=$(date +%s)
-        left=$((GATE_DEADLINE - (now - started)))
+        left="$(gate_left)"
         if [ "$left" -le 0 ]; then
             view="" rc=124
         else
             t="$GH_TIMEOUT"
             [ "$left" -lt "$t" ] && t="$left"
+            # gh に渡すのは入力にあったものだけ（推定した repo を足すと gh の set-default・fork の親での解決を上書きする）
             local -a ghargs=(pr view)
-            [ -n "$sel" ] && ghargs+=("$sel" -R "$slug")
-            ghargs+=(--json number,headRefOid,headRefName,isDraft,state)
+            [ -n "$sel" ] && ghargs+=("$sel")
+            [ -n "$repo" ] && ghargs+=(-R "$repo")
+            ghargs+=(--json number,headRefOid,headRefName,isDraft,state,url)
             view="$(cd "${where:-/}" 2>/dev/null || cd /; GH_REPO="${gh_repo:-${GH_REPO:-}}" with_deadline "$t" gh "${ghargs[@]}" 2>/dev/null)"
             rc=$?
         fi
@@ -1425,11 +1543,24 @@ EOF
         hname="$(printf '%s' "$view" | jq -r '.headRefName // empty' 2>/dev/null)"
         draft="$(printf '%s' "$view" | jq -r '.isDraft' 2>/dev/null)"
         st="$(printf '%s' "$view" | jq -r '.state // empty' 2>/dev/null)"
-        if [ "$rc" -ne 0 ] || ! is_uint "$num" || [ -z "$h" ] || { [ "$draft" != true ] && [ "$draft" != false ]; }; then
+        url="$(printf '%s' "$view" | jq -r '.url // empty' 2>/dev/null)"
+        vslug=""
+        case "$url" in */pull/*) vslug="$(norm_repo "${url%%/pull/*}")" ;; esac
+        if [ "$rc" -ne 0 ] || ! is_uint "$num" || [ -z "$h" ] || [ -z "$vslug" ] || { [ "$draft" != true ] && [ "$draft" != false ]; }; then
             why="PR（${sel:-checkout 中のブランチ}・${slug}）の状態を確かめられない（gh pr view の rc=${rc}$([ "$rc" = 124 ] && echo '・期限切れ')）"
             gate_log "$slug" "${url_pr:-$sel}" "" deny-error "" "$why"
             [ -z "$deny_msg" ] && deny_msg="[pr-local-checks] ${why}。Ready の前の検査の記録を照合できないので止めました。少し待って gh pr ready を打ち直す。続くなら gh auth status と回線を確かめる"
             continue
+        fi
+        if [ "$vslug" != "$slug" ]; then
+            if [ ! -f "$(conf_path "$vslug")" ]; then
+                gate_log "$vslug" "$num" "$h" allow-other-repo "" "推定した ${slug} ではなく gh が ${vslug} に解決した（設定なし）"
+                continue
+            fi
+            slug="$vslug"
+            conf="$(conf_path "$slug")"
+            C_READY_ON_PASS=0 CONF_ERR=""
+            read_conf "$conf" >/dev/null 2>&1 || C_READY_ON_PASS=0
         fi
         if [ "$draft" = false ] || [ "$st" != OPEN ]; then
             gate_log "$slug" "$num" "$h" allow-not-draft "" "isDraft=${draft} state=${st}"
@@ -1442,7 +1573,7 @@ EOF
             gate_log "$slug" "$num" "$h" allow-verified "$match" ""
             continue
         fi
-        why="$(grep -F "\"pr\":$num," "$JSONL" 2>/dev/null |
+        why="$(grep -E "\"pr\":${num}[,}]" "$JSONL" 2>/dev/null |
             jq -rR --arg s "$slug" --argjson p "$num" --arg h "$h" 'fromjson? | select(.event == "end" and .repo == $s and .pr == $p)
                 | if .checked_head == $h then "same" else "other" end' 2>/dev/null | sort -u | tr '\n' ' ')"
         case "$why" in
@@ -1452,9 +1583,14 @@ EOF
         esac
         gate_log "$slug" "$num" "$h" deny-unverified "" "$why"
         if [ -z "$deny_msg" ]; then
+            # --pre-ready は worktree の origin で記録のキーを決めるので、origin が照合した repo の worktree だけを名指しする
             wt=""
             [ -d "$where" ] && [ -n "$hname" ] && wt="$(gate_worktree_of "$where" "$hname")"
-            [ -n "$wt" ] || wt="<PR のブランチ（${hname}）を checkout した worktree>"
+            if [ -n "$wt" ] && [ "$(origin_slug "$wt" 2>/dev/null)" = "$slug" ]; then
+                run="'${SELF}' --pre-ready --pr ${num} '${wt}' を 1 回流す"
+            else
+                run="origin が ${slug} で、PR のブランチ（${hname}）を checkout した worktree で '${SELF}' --pre-ready --pr ${num} <その worktree> を 1 回流す"
+            fi
             if [ "${C_READY_ON_PASS:-0}" = 1 ]; then
                 next="passed なら hook が Ready にする（gh pr ready を打ち直さない）"
             else
@@ -1462,21 +1598,23 @@ EOF
             fi
             [ -n "${CONF_ERR:-}" ] && next="${next}。ただし設定 ${conf} に誤りがあり、直すまで --pre-ready は config-error で通らない: ${CONF_ERR}"
             deny_msg="[pr-local-checks] PR #${num}（${slug}）の今の head（$(printf '%s' "$h" | cut -c1-8)）で型検査と起動スモークが通った記録がないので、Ready にする前に止めました: ${why}。
-次にすること: push 済みであることを確かめ、${SELF} --pre-ready --pr ${num} ${wt} を 1 回流す（Claude Code は Bash の run_in_background で。Codex はそのまま。同じロックで順番待ちする）。${next}。typecheck を直接・並べて流さない。
+次にすること: push 済みであることを確かめ、${run}（Claude Code は Bash の run_in_background で。Codex はそのまま。同じロックで順番待ちする）。${next}。typecheck を直接・並べて流さない。
 急ぎで検査を飛ばすときは、オーナーに確かめたうえで PR_LOCAL_CHECKS_READY_GATE=skip gh pr ready … と打つ（記録に残る）"
         fi
     done <<EOF
 $cands
 EOF
-    if [ -n "$deny_msg" ]; then
-        jq -n --arg r "$deny_msg" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
-    fi
+    [ -n "$deny_msg" ] && gate_deny "$deny_msg"
     exit 0
 }
 
 if [ "${1:-}" = "--gate" ]; then
     TAB="$(printf '\t')"
     gate_main
+fi
+if [ "${1:-}" = "--gate-inner" ]; then
+    TAB="$(printf '\t')"
+    gate_inner "${2:-}"
 fi
 
 INPUT="$(cat)"

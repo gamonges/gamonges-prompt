@@ -278,7 +278,7 @@ gh pr create \
 
 ドラフト PR として作成し、ユーザーが内容を確認してから公開できるようにします。
 
-ローカル検査の設定（`~/.config/gamonges-prompt/pr-local-checks/<owner>__<repo>.conf`）が `READY_ON_PASS=1` の repo では、依頼に「draft にしない」とあっても `--draft` を外さない。Ready は hook が、その HEAD で型検査と起動スモークが passed になった後に出す。Codex で動いているとき・hook を止めているとき（`~/.local/state/pr-local-checks/disabled`）は hook が動かないので、PR を作った後に `~/.claude/scripts/hook-pr-local-checks.sh --run` を 1 回流す（passed なら同じ判定で Ready になる）。
+ローカル検査の設定（`~/.config/gamonges-prompt/pr-local-checks/<owner>__<repo>.conf`）が `READY_ON_PASS=1` の repo では、依頼に「draft にしない」とあっても `--draft` を外さない。Ready は hook が、その HEAD で型検査と起動スモークが passed になった後に出す。Codex で動いているとき・hook を止めているとき（`~/.local/state/pr-local-checks/disabled`）は hook が動かないので、PR を作った後に `~/.claude/scripts/hook-pr-local-checks.sh --run` を 1 回流す（passed なら同じ判定で Ready になる）。hook が Ready にできなかった回の後に手で `gh pr ready` を打つと、今の head の検査記録が無ければ hook（`--gate`）が止める。理由の文どおり `--pre-ready` を流す。終了コード 0 なら Ready まで済んでいる。1 なら出力の理由を読む（検査が passed でも Ready の操作が失敗した回を含む）。
 
 ### Phase 6.5: シリーズへの登録と同期
 
