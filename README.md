@@ -514,7 +514,6 @@ Redash の MCP（redash-mcp-server）を、全セッションで共有する常�
 - `ddd-expert.md` - 戦術的 DDD（Entity / Value Object の分類・集約の設計）
 - `documenter.md` - 仕様・計画とコードの同期（`/implement` Phase 5.5）
 - `frontend-developer.md` - フロントエンド開発
-- `fullstack-developer.md` - フルスタック開発
 - `ui-designer.md` - UI デザイン
 
 ### Language Specialists
@@ -523,35 +522,16 @@ Redash の MCP（redash-mcp-server）を、全セッションで共有する常�
 ### Infrastructure
 - `cloud-architect.md` - クラウドアーキテクト
 - `database-administrator.md` - データベース管理
-- `devops-engineer.md` - DevOps エンジニア
-- `devops-incident-responder.md` - DevOps インシデント対応
-- `security-engineer.md` - セキュリティエンジニア
 - `sql-pro.md` - SQL エキスパート
-- `sre-engineer.md` - SRE エンジニア
 
 ### Quality & Security
-- `accessibility-tester.md` - アクセシビリティテスト
-- `ad-security-reviewer.md` - AD セキュリティレビュー
 - `architect-reviewer.md` - アーキテクチャレビュー
-- `chaos-engineer.md` - カオスエンジニアリング
-- `compliance-auditor.md` - コンプライアンス監査
-- `debugger.md` - デバッグ
-- `error-detective.md` - エラー調査
-- `penetration-tester.md` - ペネトレーションテスト
-- `performance-engineer.md` - パフォーマンスエンジニアリング
-- `powershell-security-hardening.md` - PowerShell セキュリティ強化
 - `pr-lens-reviewer.md` - `/review` の観点の読み取り専用の実行役（観点ごとに 1 本起動。結果は最終メッセージで返し、書き込みは `/review` が行う）
 - `security-auditor.md` - セキュリティ監査
 - `test-auditor.md` - テストの価値の読み取り専用判定役（`/implement` の主担当表・変更監査。`test-audit` を preload）
-- `test-automator.md` - テスト自動化
-
-### Business Analysis
-- `bpmn-expert.md` - BPMN 2.0 と BPM の実装設計
-- `process-modeler.md` - 業務プロセスの分析・モデリング
 
 ### Architecture
 - `design-system-architect.md` - デザインシステム・UI 基盤
-- `frontend-architect.md` - フロントエンドアーキテクチャ
 - `react-architect.md` - React エコシステムのアーキテクチャ
 - `senior-architect.md` - 設計フェーズの非機能要件の評価・技術選定
 - `strategic-ddd-designer.md` - 戦略的 DDD（`strategic-ddd` を preload）
