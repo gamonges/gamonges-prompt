@@ -911,8 +911,8 @@ assert_eq "C-8 repo の agent と同名の手書き TOML（test-auditor）は上
 assert_contains "C-8 同名の手書き TOML は warn で知らせる（配置先のパスで見る）" "$install_out" ".codex/agents/test-auditor.toml"
 mkdir -p "$WORK/cx-gen-ref"
 python3 "$REPO_ROOT/codex/gen-agents.py" --out "$WORK/cx-gen-ref" >/dev/null 2>&1
-assert_eq "C-8 生成した TOML は生成器の出力と一致する（agent: ad-security-reviewer）" "0" \
-    "$(cmp -s "$WORK/cx-gen-ref/ad-security-reviewer.toml" "$HC/.codex/agents/ad-security-reviewer.toml"; echo $?)"
+assert_eq "C-8 生成した TOML は生成器の出力と一致する（agent: architect-reviewer）" "0" \
+    "$(cmp -s "$WORK/cx-gen-ref/architect-reviewer.toml" "$HC/.codex/agents/architect-reviewer.toml"; echo $?)"
 
 # --- AGENTS.md ---
 agents_md="$HC/.codex/AGENTS.md"
@@ -939,14 +939,14 @@ assert_eq "C-12 自前以外の hook の (event, グループ index, hook index,
 
 # 2 回目の install は何も変えない（ブロックが重複しない・TOML を書き直さない・hooks.json に触れない）
 snap_agents_md="$(cat "$agents_md")"
-snap_toml_mtime="$(perl -e 'print((stat $ARGV[0])[9])' "$HC/.codex/agents/ad-security-reviewer.toml")"
+snap_toml_mtime="$(perl -e 'print((stat $ARGV[0])[9])' "$HC/.codex/agents/architect-reviewer.toml")"
 assert_positive "前提: 1 回目の install で生成された TOML の mtime を取れている（無いと不変の比較が空 == 空で通る）" "${snap_toml_mtime:-0}"
 sleep 1
 run_setup "$HC" install
 assert_eq "C-8 2 回目の install も成功する" "0" "$(last_rc)"
 assert_eq "C-10 2 回目の install で AGENTS.md は変わらない（ブロックが重複しない）" "$snap_agents_md" "$(cat "$agents_md")"
 assert_eq "C-8 2 回目の install は差分の無い TOML を書き直さない（mtime 不変）" "$snap_toml_mtime" \
-    "$(perl -e 'print((stat $ARGV[0])[9])' "$HC/.codex/agents/ad-security-reviewer.toml")"
+    "$(perl -e 'print((stat $ARGV[0])[9])' "$HC/.codex/agents/architect-reviewer.toml")"
 assert_eq "C-12 2 回目の install でも hooks.json は不変" "0" "$(cmp -s "$WORK/hooks.json.snapshot" "$HC/.codex/hooks.json"; echo $?)"
 
 # --- hooks.json: 自前グループを 1 つ古くした fixture（hook を 1 本外す）→ 同じ位置で差し替える ---
@@ -1544,7 +1544,7 @@ assert_contains "C-8 実物の test-auditor.toml の本文の先頭で test-audi
 
 # --- C-25: TOML を 1 件古くする → check 10 だけが warn ---
 HT="$(make_verify_home toml)"
-printf '%s\n' '# edited by hand' >>"$HT/.codex/agents/ad-security-reviewer.toml"
+printf '%s\n' '# edited by hand' >>"$HT/.codex/agents/architect-reviewer.toml"
 out="$(verify_run "$HT")"
 assert_eq "C-25 TOML を 1 件古くすると check 10 が warn を 1 件にまとめて出す" "1" "$(count_tag "$(verify_section "$out" 10)" '[WARN]')"
 assert_contains "C-25 warn は ./setup.sh install を案内する（install 待ちの扱い）" "$(verify_section "$out" 10)" "./setup.sh install"
@@ -1552,7 +1552,7 @@ assert_eq "C-25 他の Codex check（11・12）は増えない" "0" "$(( $(count
 assert_eq "C-25 TOML のずれは fail にしない" "0" "$(cat "$WORK/verify.rc")"
 
 HT2="$(make_verify_home toml2)"
-printf '%s\n' '# edited by hand' >>"$HT2/.codex/agents/ad-security-reviewer.toml"
+printf '%s\n' '# edited by hand' >>"$HT2/.codex/agents/architect-reviewer.toml"
 rm "$HT2/.codex/agents/api-designer.toml"
 out="$(verify_run "$HT2")"
 assert_eq "C-25 古い TOML が複数（差分 1 件・未配置 1 件）でも、check 10 は warn を 1 件にまとめる（件数分は出さない）" "1" "$(count_tag "$(verify_section "$out" 10)" '[WARN]')"
