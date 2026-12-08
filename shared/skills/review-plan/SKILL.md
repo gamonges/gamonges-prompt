@@ -24,7 +24,7 @@ description: 実装計画 plan.md をスタッフエンジニア視点でレビ�
 |------------------|----------------|
 | `../design/reference/phase-details.md` | 観点 3.2・3.3 の太字項目の詳細テンプレートと BAD/GOOD 例を確認する時 |
 | `../brief/reference/derive-or-store.md` | 観点 3.3 の「状態の持ち方の比較」を点検する時（計画に状態を足す・書き換える案が出てくる時。状態に当たるか迷う案が出てくる時を含む） |
-| `../brief/reference/value-contract.md` の `## いつ当てるか`・`## 欠けの重さ` | 観点 3.3 の「値の意味の契約」を点検する時（計画の basename が `fix-plan.md` でない時） |
+| `../brief/reference/value-contract.md` の `## いつ当てるか`・`## 欠けの重さ` | 観点 3.3 の「値の意味の契約」を点検する時（design が作る計画の時。修正計画は除く: 点検項目の「値の意味の契約」） |
 
 「念のため全部読む」は禁止。条件付きの表はトリガー条件に該当する場合のみ読み込む。
 
@@ -172,7 +172,7 @@ Codex はフェーズ 1 の後に 1 回だけ起動し、観点の往復のた�
 - [ ] **完了パスツリー**: 成功 / 失敗 / partial / retryable / cancelled 等の分岐が tree で書き出され、各葉に AC が割り当たっているか
 - [ ] Stub と本番の gap（テスト時のモックと本番挙動の差）が明示されているか
 - [ ] **状態の持ち方の比較**: 計画に出てくる、状態を足す・書き換える案を先に列挙する（採る・退けるを問わない。概要・データモデル変更・実装ステップ・検討した代替案を、正典 `../brief/reference/derive-or-store.md` の「いつ当てるか」に照らす）。出てこなければ指摘なし（状態に当たるか迷う案は、正典の「欠けの重さ」の Info として Note で出す）。出てくれば、状態ごとに正典の「欠けの重さ」を当てる（重さと条件は正典にあり、ここでは再宣言しない）
-- [ ] **値の意味の契約**: 計画の basename が `fix-plan.md` で終わらなければ、`test -f ~/.claude/scripts/value-contract.py` で確かめてから `python3 ~/.claude/scripts/value-contract.py check --doc <計画> --block all` を流し、stdout の `欠け:` の行を正典 `../brief/reference/value-contract.md` の「欠けの重さ」で Critical・Warning にする（重さは正典にあり、ここでは再宣言しない。rc=0 の stderr に「未確認のセル」があれば Warning の候補として読む）。スクリプトが無ければ Warning で「`./setup.sh install` が要る」と書き、レビューは止めない。rc=2・4・5 は Warning でその 1 行を写す。`fix-plan.md` には当てない（値の意味を変える修正は design に戻す。正典の「欠けの重さ」）。検査は形だけを見るので、節の判定が設計の候補に合うか（当たらないと書いたが、実装ステップが既存の値を書く・意味を変える）と、表の入口・変換が設計の候補をすべて含むかは、計画の本文と照らして読む（欠けは Critical）
+- [ ] **値の意味の契約**: design が作る計画（`tmp/plan.md` 系）なら、`test -f ~/.claude/scripts/value-contract.py` で確かめてから `python3 ~/.claude/scripts/value-contract.py check --doc <計画> --block all` を流し、stdout の `欠け:` の行を正典 `../brief/reference/value-contract.md` の「欠けの重さ」で Critical・Warning にする（重さは正典にあり、ここでは再宣言しない。rc=0 の stderr に「未確認のセル」があれば Warning の候補として読む）。スクリプトが無ければ Warning で「`./setup.sh install` が要る」と書き、レビューは止めない。rc=2・4・5 は Warning でその 1 行を写す。修正計画には当てない: frontmatter の `type` が `Fix Plan`・basename が `fix-plan.md` で終わる、のどちらか（値の意味を変える修正は design に戻す。正典の「欠けの重さ」）。検査は形だけを見るので、節の判定が設計の候補に合うか（当たらないと書いたが、実装ステップが既存の値を書く・意味を変える）と、表の入口・変換が設計の候補をすべて含むか、反例の `結果:` が同じ保存値の 2 つの解釈を出力として示しているか（疑わしく、安全に再実行できるコマンドなら流して照らす）は、計画の本文と照らして読む（欠けは Critical）
 - [ ] **grill から先送りした項目の照合**: フェーズ 1 で読んだ grill.md の「対象の未決」（定義は `../design/reference/phase-details.md` の「任意セクションの該当判定」。ここでは再宣言しない）1 件ごとに、次の評価順で最初に当たった行の重さにする
 
   先に題材の判定を 1 回だけ当てる（照合欄がある計画だけ。照合欄の有無は見出し `## grill から先送りした項目の照合` で決める）:

@@ -54,6 +54,8 @@ KNOWN = STANDARD + ("verify", "grill")
 # 証拠の節を書く前に、値の意味の契約（shared/skills/brief/reference/value-contract.md）を検査する工程と対象のブロック。
 # ask の research.md は追記型なので今回のブロック、design の計画は全体を見る
 VALUE_CONTRACT_BLOCK = {"ask": "last", "design": "all"}
+# 値の意味の契約を検査する文書は工程の主成果物に固定する（合格した別の文書を検査させて、欠けた成果物を完了扱いにさせないため）
+VALUE_CONTRACT_DOC = {"ask": "tmp/research.md", "design": "tmp/plan.md"}
 DASH = " — "
 HEADER = re.compile(r"^## (\S+) — (\S+) — (.+)$")
 
@@ -407,8 +409,14 @@ def validate_append(a, root):
     if skill in VALUE_CONTRACT_BLOCK:
         if not a.value_contract:
             die(2, "引数: ask・design は --value-contract が要る（値の意味の契約を検査する文書。tmp/research.md か tmp/plan.md）")
-        if not os.path.isfile(a.value_contract):
-            die(2, "引数: --value-contract が実在しない（{}）".format(a.value_contract))
+        doc = VALUE_CONTRACT_DOC[skill]
+        if rel_to_root(root, a.value_contract, "--value-contract") != doc:
+            die(2, "引数: {} の --value-contract は {}（工程の主成果物。{}）".format(skill, doc, a.value_contract))
+        if doc not in arts:
+            die(2, "引数: --value-contract の {} を --artifact にも渡す（検査した文書を節に成果物として記録するため）".format(doc))
+        if not os.path.isfile(os.path.join(root, doc)):
+            # 名前付きパイプ・ディレクトリは開かない（open が報告ファイルのロックの中で待つ・失敗するため）
+            die(2, "引数: --value-contract は通常ファイル（{}）".format(a.value_contract))
     elif a.value_contract:
         die(2, "引数: --value-contract は ask・design の節だけが持つ")
     plan = None
@@ -515,7 +523,7 @@ def cmd_append(a):
             if problems:
                 for p in problems:
                     print(p)
-                die(1, "欠け: 値の意味の契約に {} 件。証拠の節は書かない（{} を直して流し直す）".format(len(problems), a.value_contract))
+                die(1, "欠け: 値の意味の契約に {} 件。証拠の節は書かない（{} か --cmd・--rc を直して流し直す）".format(len(problems), a.value_contract))
         if a.skill == "plan-lgtm":
             # plan-lgtm の節は今回の review-plan の節を写したもの。照合せずに書くと、判定の後に差し替わった計画に LGTM が付く
             rp = find_review_plan(sections, clean(a.run))

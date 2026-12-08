@@ -139,7 +139,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 
 `tmp/plan.md` を書いたら、`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill design --artifact tmp/plan.md --value-contract tmp/plan.md …` で `tmp/report.md` に節を足す。コマンドは調査で回したもの（無ければ `--no-cmd`）、主張は計画の前提・断言の根拠の主なもの、未確認は確信度が medium・low の項目から書く。値の意味の契約が当たるときは、計画の反例の `実行:` のコマンドを、書いたとおりの文字列で `--cmd`・`--rc` に必ず含める（research.md の反例を写したときも、design で流し直して入れる）。
 
-append は節を書く前に、計画の全体の値の意味の契約を検査する（`../brief/reference/value-contract.md` の「検査の契約」）。rc=1 なら stdout の `欠け:` の行に従って計画を直し、append を流し直す（rc=0 になるまで完了としない）。rc=2・4・5 は止めて報告する。それ以外の終了コードの扱いは正典の表に従う
+append は節を書く前に、計画の全体の値の意味の契約を検査する（`../brief/reference/value-contract.md` の「検査の契約」）。rc=1 なら stdout の `欠け:` の行に従って計画を直し、append を流し直す（rc=0 になるまで完了としない）。`反例のコマンドが --cmd に無い` は、反例の `実行:` のコマンドを実行し、書いたとおりの文字列を `--cmd` と終了コードの `--rc` の組で渡して流し直す（`--no-cmd` なら外す。文書のコマンドを、実行せずに書き換えない）。rc=2・4・5 は止めて報告する。それ以外の終了コードの扱いは正典の表に従う
 
 ### フェーズ 6: 完了報告
 

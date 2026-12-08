@@ -11,7 +11,7 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 
 ## 0. 呼ぶ前に
 
-`test -f ~/.claude/scripts/worker-spec.py` と `test -f ~/.claude/scripts/evidence-report.py` で存在を確かめる。無ければ「`./setup.sh install` が要る（scripts は実体コピーで、install するまで入らない）」と報告して止める。`python3 <無いスクリプト>` も rc=2 を返すので、確かめないと引数不正と取り違える。
+`test -f ~/.claude/scripts/worker-spec.py`・`test -f ~/.claude/scripts/evidence-report.py`・`test -f ~/.claude/scripts/value-contract.py`（ask・design の worker の append が値の意味の契約の検査に使う）で存在を確かめる。無ければ「`./setup.sh install` が要る（scripts は実体コピーで、install するまで入らない）」と報告して止める。`python3 <無いスクリプト>` も rc=2 を返すので、確かめないと引数不正と取り違える。
 
 外部の情報を書く（下の「外部の情報を集めて書く」）ときは、`python3 ~/.claude/scripts/worker-spec.py context --help` に `--external-file` が出るかも確かめる。出なければ同じく「`./setup.sh install` が要る」と報告して止める（この手順書は main のマージで反映され、CLI は install で入るので、間に古い CLI が残る）。
 

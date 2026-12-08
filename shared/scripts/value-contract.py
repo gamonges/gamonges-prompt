@@ -45,6 +45,25 @@ def norm_cmd(c):
     return re.sub(r"[\r\n\t]+", " ", c).strip().replace("`", "'")
 
 
+def comment_start(s):
+    """行の中の HTML コメントの開始の位置。バッククォートの span の中の <!-- は飛ばす（説明文の見本で以降を隠さないため）"""
+    i = 0
+    while i < len(s):
+        if s[i] == "`":
+            n = len(s) - len(s[i:].lstrip("`"))
+            run = s[i:n]
+            close = s.find(run, n)
+            if close < 0:
+                i = n
+                continue
+            i = close + len(run)
+            continue
+        if s.startswith("<!--", i):
+            return i
+        i += 1
+    return -1
+
+
 def visible_lines(text):
     """frontmatter の後の行を返す。コードフェンスの中の行は空にし、HTML コメントの部分は取り除く（行番号は保つ）"""
     lines = text.splitlines()
@@ -83,7 +102,7 @@ def visible_lines(text):
                     in_comment = False
                     rest = rest[j + 3:]
             else:
-                j = rest.find("<!--")
+                j = comment_start(rest)
                 if j < 0:
                     kept.append(rest)
                     rest = ""
@@ -122,12 +141,14 @@ def section_of(lines):
 
 
 def split_cells(line):
+    """GFM の表と同じく、\\| だけをセルの中の | として扱う（バッククォートの中の素の | も区切り）"""
     s = line.strip()
     if s.startswith("|"):
         s = s[1:]
-    if s.endswith("|"):
+    if s.endswith("|") and not s.endswith("\\|"):
         s = s[:-1]
-    return [c.strip() for c in s.split("|")]
+    cells = re.split(r"(?<!\\)\|", s)
+    return [c.replace("\\|", "|").strip() for c in cells]
 
 
 def first_table(lines):
@@ -155,7 +176,17 @@ def check_table(lines, problems):
     missing = [n for n in COLUMNS if n not in idx]
     if missing:
         problems.append("欠け: 表の列が足りない（無い列: {}）".format("・".join(missing)))
-    data = [r for r in rows[1:] if not all(SEPARATOR_CELL.match(c) for c in r if c)]
+    # 区切り行はヘッダの直後で、列数がヘッダと同じで、全セルが区切りの記号のものだけ（位置で決める。全セルが - のデータ行を落とさない）
+    sep = rows[1] if len(rows) > 1 else None
+    if sep is None or len(sep) != len(header) or not all(SEPARATOR_CELL.match(c) for c in sep):
+        problems.append("欠け: 表の区切り行が無い")
+        data = rows[1:]
+    else:
+        data = rows[2:]
+    for n, row in enumerate(data, 1):
+        if len(row) != len(header):
+            # 列がずれると、空のセルが隣の値で埋まって見える
+            problems.append("欠け: 表の行の列数がヘッダと違う（行 {}・{} 列、ヘッダは {} 列）".format(n, len(row), len(header)))
     if len(data) < 2:
         problems.append("欠け: 表の行が 2 未満（{} 行）".format(len(data)))
     for n, row in enumerate(data, 1):
@@ -174,7 +205,7 @@ def check_counter(lines, cmds, problems):
             break
     if start is None:
         problems.append("欠け: 反例の節（{}）が無い".format(COUNTER))
-        return
+        return 0
     body = []
     for line in lines[start + 1:]:
         if re.match(r"^#{1,3} ", line):
@@ -200,6 +231,7 @@ def check_counter(lines, cmds, problems):
         for e in execs:
             if norm_cmd(e) not in known:
                 problems.append("欠け: 反例のコマンドが --cmd に無い（`{}`）".format(norm_cmd(e)))
+    return len(execs)
 
 
 def check(text, block, cmds=None):
@@ -213,8 +245,10 @@ def check(text, block, cmds=None):
     lines = block_of(visible_lines(text), block)
     sec = section_of(lines)
     if sec is None:
-        target = "最後の追記ブロック" if block == "last" else "全体"
-        return ["欠け: 値の意味の契約の節が無い（対象: {}）".format(target)], ""
+        if block == "last":
+            # 今回のブロックの中に水平線を書くと、そこが追記の区切りに見えて節が範囲の外に出る
+            return ["欠け: 値の意味の契約の節が無い（対象: 最後の追記ブロック）。最後の --- 行より後だけを見る（今回のブロックの中に --- を書かない）"], ""
+        return ["欠け: 値の意味の契約の節が無い（対象: 全体）"], ""
     problems = []
     verdict = None
     for line in sec:
@@ -233,10 +267,10 @@ def check(text, block, cmds=None):
     if word == "当たらない":
         return [], "合格: 当たらない"
     rows = check_table(sec, problems)
-    check_counter(sec, cmds, problems)
+    execs = check_counter(sec, cmds, problems)
     unconfirmed = sum(1 for row in first_table(sec)[1:] for c in row if "未確認" in c)
     note = "（未確認のセル {}）".format(unconfirmed) if unconfirmed else ""
-    return problems, "合格: 当たる（表 {} 行・反例 1）{}".format(rows, note)
+    return problems, "合格: 当たる（表 {} 行・反例の実行 {}）{}".format(rows, execs, note)
 
 
 def read_doc(path):

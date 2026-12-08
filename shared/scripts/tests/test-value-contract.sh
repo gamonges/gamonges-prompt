@@ -49,8 +49,10 @@ assert_has() {  # $1=名前 $2=本文 $3=含むべき語
     if [[ "$2" == *"$3"* ]]; then pass "$1"; else fail "${1}（「${3}」が無い）: ${2:0:400}"; fi
 }
 
-# 合格の fixture の反例のコマンド（--cmd に渡すもの）
-APPLIES_CMD="TZ=Asia/Tokyo date -j -f '%Y-%m-%dT%H:%M:%SZ' 2026-04-01T00:00:00Z"
+# 合格の fixture の反例のコマンド（--cmd に渡すもの。同じ保存値を、日付として読んだ値と時差 +9 の時刻として表示した値の 2 行で出す）
+IFS= read -r APPLIES_CMD <<'CMDEOF'
+printf '日付として: %s\n' 2026-04-01; TZ=Asia/Tokyo date -r "$(date -u -j -f '%Y-%m-%dT%H:%M:%SZ' 2026-04-01T00:00:00Z +%s)" '+時刻として: %Y-%m-%d %H:%M'
+CMDEOF
 SINGLE_CMD='python3 -c "print(1200 / 100)"'
 
 run_all() {
@@ -58,7 +60,11 @@ run_all() {
     vc check --doc "$FX/research-applies.md" --block last --cmd "$APPLIES_CMD"
     assert_rc "当たる・表 3 行・反例・--cmd 一致 rc=0" 0
     if [[ -z "$OUT" ]]; then pass "合格は stdout が空"; else fail "合格の stdout: $OUT"; fi
-    assert_has "合格の要約が stderr" "$ERR" "合格: 当たる"
+    assert_has "合格の要約が stderr" "$ERR" "合格: 当たる（表 3 行・反例の実行 1）"
+    # 要約の件数は反例の 実行: の行の数（数えていない値を出さない）
+    sed 's/^\(結果: .*\)$/\1\n実行: `echo second`\n結果: second/' "$FX/research-applies.md" >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD" --cmd "echo second"
+    assert_has "反例の実行が 2 行なら要約は 2" "$ERR" "合格: 当たる（表 3 行・反例の実行 2）"
     vc check --doc "$FX/research-not-applies.md" --block last
     assert_rc "当たらない＋理由 rc=0" 0
     assert_has "当たらないの要約" "$ERR" "合格: 当たらない"
@@ -118,6 +124,37 @@ CASEEOF
     if [[ "$(printf '%s\n' "$OUT" | grep -c '^欠け: ')" == 2 ]]; then pass "欠け 2 件は 2 行"; else fail "欠け 2 件の行数: $OUT"; fi
     assert_has "件数が stderr" "$ERR" "2 件"
 
+    # ---------------------------------------------------- 表のセルの | と区切り行（GFM の表と同じ読み）
+    # セル内の \| は区切りでない（今の値がそのまま 1 セル）
+    sed 's/^| 画面の作成・編集 | 2026-04-01T00:00:00Z |/| 画面の作成・編集 | 2026-04-01T00:00:00Z \\| 日付 |/' "$FX/research-applies.md" >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
+    assert_rc "セル内の \\| は 1 セルのまま rc=0" 0
+    sed 's/^| 画面の作成・編集 | 2026-04-01T00:00:00Z | \(.*\) | 同じ値 |$/| 画面の作成・編集 | 2026-04-01T00:00:00Z \\| 日付 | \1 |  |/' "$FX/research-applies.md" >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
+    assert_rc "セル内の \\| があっても空の再編集は欠け rc=1" 1
+    assert_has "セル内の \\| と空の再編集 の行" "$OUT" "欠け: 表のセルが空（行 1・列「再編集」）"
+    # バッククォートの中の素の | は GFM と同じく区切り（列がずれて欠けになる）
+    sed 's/^| 画面の作成・編集 | 2026-04-01T00:00:00Z | 日付の入力を UTC の 0 時にする |/| 画面の作成・編集 | 2026-04-01T00:00:00Z | `string | null` |/' "$FX/research-applies.md" >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
+    assert_rc "バッククォートの中の素の | は区切り rc=1" 1
+    assert_has "バッククォートの中の素の | は列数の欠け" "$OUT" "欠け: 表の行の列数がヘッダと違う（行 1・"
+    # 区切り行はヘッダの直後・同じ列数・全セルが区切りの記号
+    local SEPL='^|------|------------------------|'
+    sed "/${SEPL}/d" "$FX/research-applies.md" >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
+    assert_rc "区切り行が無い rc=1" 1
+    assert_has "区切り行が無い の行" "$OUT" "欠け: 表の区切り行が無い"
+    sed "s/${SEPL}.*/| x |  |  |  |  |/" "$FX/research-applies.md" >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
+    assert_has "2 行目が空セルを含む行なら区切り行でない" "$OUT" "欠け: 表の区切り行が無い"
+    sed "s/${SEPL}.*/|---|---|/" "$FX/research-applies.md" >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
+    assert_has "列の少ない区切り行は区切り行でない" "$OUT" "欠け: 表の区切り行が無い"
+    # 全セルが - のデータ行は区切りでなくデータ行に数える（- は空でない）
+    sed '/^| 一括取込/d;/^| 外部の同期 /s/.*/| - | - | - | - | - |/' "$FX/research-applies.md" >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
+    assert_rc "全セルが - のデータ行も行に数える（2 行）rc=0" 0
+
     # ---------------------------------------------------- --cmd との照合（C-3）
     vc check --doc "$FX/research-applies.md" --block last --cmd "echo other"
     assert_rc "反例のコマンドが --cmd に無い rc=1" 1
@@ -146,6 +183,19 @@ CASEEOF
     { cat "$FX/research-applies.md"; printf '\n```text\n---\n```\n'; } >"$BASE/case.md"
     vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
     assert_rc "フェンスの中の --- は区切りでない rc=0" 0
+
+    # 節の後ろの水平線で今回のブロックが切れたときは、既存の文言の後ろに区切りの案内を出す
+    { cat "$FX/research-applies.md"; printf '\n---\n\n## 補足\n'; } >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
+    assert_rc "節の後ろの水平線 rc=1" 1
+    assert_has "節の後ろの水平線 既存の文言" "$OUT" "欠け: 値の意味の契約の節が無い（対象: 最後の追記ブロック）"
+    assert_has "節の後ろの水平線 区切りの案内" "$OUT" "最後の --- 行より後だけを見る"
+    vc check --doc "$FX/research-past-failure.md" --block all
+    if [[ "$OUT" != *"最後の --- 行"* ]]; then pass "--block all には区切りの案内を出さない"; else fail "--block all に区切りの案内: $OUT"; fi
+    # インラインコードの中の <!-- はコメントの開始ではない（以降を隠さない）
+    sed 's/^## 前提の判定$/## 前提の判定\n見本は `<!--` で囲む/' "$FX/research-applies.md" >"$BASE/case.md"
+    vc check --doc "$BASE/case.md" --block last --cmd "$APPLIES_CMD"
+    assert_rc "インラインコードの中の <!-- は以降を隠さない rc=0" 0
 
     # ---------------------------------------------------- 見本（C-5）
     vc check --doc "$FX/plan-sample-only.md" --block all

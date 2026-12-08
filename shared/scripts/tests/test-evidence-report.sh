@@ -24,7 +24,10 @@ KN="$REPO_ROOT/shared/scripts/knowledge.py"
 SK="$REPO_ROOT/shared/skills"
 VFX="$SCRIPT_DIR/fixtures/value-contract"
 # value-contract の合格の fixture の反例のコマンド（append の --cmd に入れるもの）
-APPLIES_CMD="TZ=Asia/Tokyo date -j -f '%Y-%m-%dT%H:%M:%SZ' 2026-04-01T00:00:00Z"
+# 合格の fixture の反例（同じ保存値を、日付として読んだ値と時差 +9 の時刻として表示した値の 2 行で出す）
+IFS= read -r APPLIES_CMD <<'CMDEOF'
+printf '日付として: %s\n' 2026-04-01; TZ=Asia/Tokyo date -r "$(date -u -j -f '%Y-%m-%dT%H:%M:%SZ' 2026-04-01T00:00:00Z +%s)" '+時刻として: %Y-%m-%d %H:%M'
+CMDEOF
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -91,16 +94,23 @@ new_repo() {
     R="$(pwd -P)"
 }
 
-# VC_OK: ask・design の append に渡す、値の意味の契約に合格する文書（判定: 当たらない）。cwd の repo の tmp/ に置く
-VC_OK="tmp/vc-ok.md"
-vc_ok() {
-    [[ -f "$VC_OK" ]] || printf '# 調査\n\n## 値の意味の契約\n判定: 当たらない（読むだけ）\n' >"$VC_OK"
+# vc_ok: ask・design の append が検査する主成果物（ask は tmp/research.md、design は tmp/plan.md）を、
+# 値の意味の契約に合格する形にして VC_OK に置く。既にある主成果物は上書きせず、節が無いときだけ末尾に足す
+# （tmp/plan.md は計画の hash の照合にも使うので、中身を作り直さない）
+VC_OK=""
+vc_ok() {  # $1=skill（既定 ask）
+    if [[ "${1:-ask}" == design ]]; then VC_OK="tmp/plan.md"; else VC_OK="tmp/research.md"; fi
+    if [[ ! -f "$VC_OK" ]]; then
+        printf '# 調査\n\n## 値の意味の契約\n判定: 当たらない（読むだけ）\n' >"$VC_OK"
+    elif ! grep -q '^## 値の意味の契約$' "$VC_OK"; then
+        printf '\n## 値の意味の契約\n判定: 当たらない（読むだけ）\n' >>"$VC_OK"
+    fi
 }
 
-# ok_append: 形のそろった節を 1 つ足す（cwd の repo。成果物は a.txt）。ask・design は --value-contract が要る
+# ok_append: 形のそろった節を 1 つ足す（cwd の repo。成果物は a.txt）。ask・design は主成果物を --artifact と --value-contract に渡す
 ok_append() {  # $1=skill
     local -a vc=()
-    if [[ "$1" == ask || "$1" == design ]]; then vc_ok; vc=(--value-contract "$VC_OK"); fi
+    if [[ "$1" == ask || "$1" == design ]]; then vc_ok "$1"; vc=(--artifact "$VC_OK" --value-contract "$VC_OK"); fi
     er append --skill "$1" --artifact a.txt ${vc[@]+"${vc[@]}"} --cmd "echo ok" --rc 0 --claim "[Read] a.txt がある（a.txt:L1）" --unverified なし
 }
 
@@ -133,7 +143,7 @@ run_all() {
     # ---------------------------------------------------- append の作成・追記（C-1）
     new_repo || return
     vc_ok
-    er append --skill ask --title "題材の名前" --artifact a.txt --value-contract "$VC_OK" --no-cmd --claim "[Read] x" --unverified なし
+    er append --skill ask --title "題材の名前" --artifact a.txt --artifact "$VC_OK" --value-contract "$VC_OK" --no-cmd --claim "[Read] x" --unverified なし
     assert_rc "append 作成 rc=0" 0
     T="$(cat tmp/report.md)"
     assert_has "append 作成 frontmatter に branch" "$T" "branch: feat/x"
@@ -168,7 +178,7 @@ run_all() {
     # ---------------------------------------------------- 改行の置換（C-2）
     new_repo || return
     vc_ok
-    er append --skill ask --artifact a.txt --value-contract "$VC_OK" --no-cmd --claim "$(printf '[Read] 1 行目\n## 偽の見出し')" --unverified なし
+    er append --skill ask --artifact a.txt --artifact "$VC_OK" --value-contract "$VC_OK" --no-cmd --claim "$(printf '[Read] 1 行目\n## 偽の見出し')" --unverified なし
     assert_rc "改行の置換 rc=0" 0
     if grep -q '^## 偽の見出し' tmp/report.md; then fail "改行の置換 セルの改行が節を割った"; else pass "改行の置換 セルの改行は空白になる"; fi
 
@@ -230,10 +240,41 @@ BADEOF
         assert_has "値の意味 ${vs} に --value-contract が無い 理由" "$ERR" "--value-contract が要る"
         assert_same_file "値の意味 ${vs} に --value-contract が無い ファイル不変" "$BASE/vc.before" tmp/report.md
     done
-    er append --skill ask --artifact a.txt --value-contract tmp/no-such.md --no-cmd --claim "[Read] x" --unverified なし
-    assert_rc "値の意味 --value-contract が実在しない rc=2" 2
-    printf '\xff\xfe\n' >tmp/broken.md
-    er append --skill ask --artifact a.txt --value-contract tmp/broken.md --no-cmd --claim "[Read] x" --unverified なし
+    # 主成果物が無い: 成果物の実在の検査が先に止める
+    er append --skill ask --artifact tmp/research.md --value-contract tmp/research.md --no-cmd --claim "[Read] x" --unverified なし
+    assert_rc "値の意味 主成果物が実在しない rc=2" 2
+    assert_has "値の意味 主成果物が実在しない 理由" "$ERR" "--artifact が実在しない"
+    # 検査する文書は工程の主成果物に限る。合格した別の文書を検査させて、欠けた成果物を完了扱いにさせない
+    cp "$VFX/research-past-failure.md" tmp/research.md
+    printf '## 値の意味の契約\n判定: 当たらない（読むだけ）\n' >tmp/ok.md
+    er append --skill ask --artifact tmp/research.md --artifact tmp/ok.md --value-contract tmp/ok.md --no-cmd --claim "[Read] x" --unverified なし
+    assert_rc "値の意味 ask で主成果物でない文書を検査させる rc=2" 2
+    assert_has "値の意味 ask で主成果物でない文書 理由" "$ERR" "--value-contract は tmp/research.md"
+    assert_same_file "値の意味 ask で主成果物でない文書 ファイル不変" "$BASE/vc.before" tmp/report.md
+    er check --require ask
+    assert_rc "値の意味 主成果物でない文書の試行の後 check --require ask rc=1" 1
+    cp "$VFX/research-past-failure.md" tmp/plan.md
+    er append --skill design --artifact tmp/plan.md --artifact tmp/ok.md --value-contract tmp/ok.md --no-cmd --claim "[Read] x" --unverified なし
+    assert_rc "値の意味 design で主成果物でない文書を検査させる rc=2" 2
+    assert_has "値の意味 design で主成果物でない文書 理由" "$ERR" "--value-contract は tmp/plan.md"
+    assert_same_file "値の意味 design で主成果物でない文書 ファイル不変" "$BASE/vc.before" tmp/report.md
+    # 主成果物を --value-contract に渡しても、--artifact に無ければ節に記録されないので止める
+    er append --skill ask --artifact tmp/ok.md --value-contract tmp/research.md --no-cmd --claim "[Read] x" --unverified なし
+    assert_rc "値の意味 主成果物が --artifact に無い rc=2" 2
+    assert_has "値の意味 主成果物が --artifact に無い 理由" "$ERR" "--artifact にも"
+    # 別表記は同じ文書として扱う（検査は欠けで止まる）
+    er append --skill ask --artifact ./tmp/research.md --value-contract tmp/research.md --no-cmd --claim "[Read] x" --unverified なし
+    assert_rc "値の意味 主成果物の別表記は一致として検査に進む rc=1" 1
+    er append --skill ask --artifact tmp/research.md --value-contract ./tmp/research.md --no-cmd --claim "[Read] x" --unverified なし
+    assert_rc "値の意味 --value-contract の別表記も一致として検査に進む rc=1" 1
+    # 通常ファイルでない主成果物は開かずに止める（名前付きパイプなら open がロックの中で待つ）
+    rm -f tmp/research.md; mkdir tmp/research.md
+    er append --skill ask --artifact tmp/research.md --value-contract tmp/research.md --no-cmd --claim "[Read] x" --unverified なし
+    assert_rc "値の意味 主成果物がディレクトリ rc=2" 2
+    assert_has "値の意味 主成果物がディレクトリ 理由" "$ERR" "通常ファイル"
+    rmdir tmp/research.md
+    printf '\xff\xfe\n' >tmp/research.md
+    er append --skill ask --artifact tmp/research.md --value-contract tmp/research.md --no-cmd --claim "[Read] x" --unverified なし
     assert_rc "値の意味 文字コードの壊れた文書は前提 rc=4" 4
     assert_same_file "値の意味 文字コードの壊れた文書 ファイル不変" "$BASE/vc.before" tmp/report.md
     er append --skill implement --artifact a.txt --value-contract "$VFX/research-applies.md" --no-cmd --claim "[Read] x" --unverified なし
@@ -261,7 +302,8 @@ BADEOF
     assert_rc "値の意味 ask は最後の追記ブロック rc=1" 1
     # design は全体を見る（節の後ろに水平線がある計画）。同じ文書は ask なら落ちる
     { cat "$VFX/research-applies.md"; printf '\n---\n\n## 実装ステップ\n'; } >tmp/plan.md
-    er append --skill ask --artifact tmp/plan.md --value-contract tmp/plan.md --cmd "$APPLIES_CMD" --rc 0 --claim "[Read] x" --unverified なし
+    cp tmp/plan.md tmp/research.md
+    er append --skill ask --artifact tmp/research.md --value-contract tmp/research.md --cmd "$APPLIES_CMD" --rc 0 --claim "[Read] x" --unverified なし
     assert_rc "値の意味 水平線の後に節が無い文書は ask で rc=1" 1
     er append --skill design --artifact tmp/plan.md --value-contract tmp/plan.md --cmd "$APPLIES_CMD" --rc 0 --claim "[Read] x" --unverified なし
     assert_rc "値の意味 design は全体を見る rc=0" 0
@@ -981,7 +1023,7 @@ PYEOF
     assert_has "yaml_value の引用は knowledge.py の NEEDS_QUOTE と同じ" "$O" "ok"
     new_repo || return
     vc_ok
-    er append --skill ask --title "進捗:" --artifact a.txt --value-contract "$VC_OK" --no-cmd --claim "[Read] x" --unverified なし
+    er append --skill ask --title "進捗:" --artifact a.txt --artifact "$VC_OK" --value-contract "$VC_OK" --no-cmd --claim "[Read] x" --unverified なし
     assert_has "title の末尾の : は引用する" "$(cat tmp/report.md)" "title: '進捗:'"
     # BOM 付きの報告ファイル
     { printf '\xef\xbb\xbf'; cat tmp/report.md; } >"$BASE/f6.bom" && cp "$BASE/f6.bom" tmp/report.md
