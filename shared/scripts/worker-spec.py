@@ -794,7 +794,8 @@ def later_marks(spec, since, started, branch, wt):
     今の指示書より厳密に前に起こした指示書も捨てる（退避の後に旧い報告を戻すと、旧い指示書の hash が再び合うため。
     started は秒の精度なので、同じ秒に起こしたものは残す）。
     捨てた後は、残った候補のうち報告と合う最小の since で閉じ、合う候補が無ければ今までの判定に倒れる（検査を弱めない）。
-    後の指示書を前の gate より先に作ると、前の工程が範囲の外になり欠けで落ちる（安全側）"""
+    started は時計から取るので、時計が戻らない前提（戻ると後の指示書を捨て、終わり無しの今までの判定になる）。
+    hash の合う後の指示書を前の gate より先に作ると、前の工程の節が範囲の外になり欠けで落ちることがある（安全側）"""
     me_started = datetime.datetime.fromisoformat(started)
     me = os.path.realpath(spec)
     d = os.path.dirname(me)

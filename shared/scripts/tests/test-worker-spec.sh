@@ -928,12 +928,13 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     printf 'q\n' >tmp/context.md
     spec_pre ask,grill,design
     local SP_G="$SPEC"
+    # 節は並びの順（ask → grill → design）に足す。gate は順序を見ず節の有無だけを見る
     ok_append ask
-    ok_append design
     ws gate --spec "$SP_G"
     assert_rc "gate grill を並びに書いて節が無い rc=1" 1
     assert_has "gate grill の節が無い 理由" "$OUT" "工程 grill の節が無い"
     ok_append grill
+    ok_append design
     ws gate --spec "$SP_G"
     assert_rc "gate grill の節がそろう rc=0" 0
     assert_has "gate grill の後の次の工程" "$OUT" "次の工程: plan-lgtm（続きの指示書は --steps plan-lgtm から始める）"
@@ -1511,6 +1512,8 @@ wiring() {
     assert_has "worker-launch の起動先の表が続きの工程では同じ worktree を使う" "$(printf '%s\n' "$T" | grep -F -e '| ask・grill・design |')" "続きなら、その worktree"
     assert_has "worker-launch が別のディレクトリの後の指示書の写し方を書く" "$T" "使っていない別名で写して"
     assert_has "worker-launch が先に作った後の指示書の退避を書く" "$T" "gate の見るディレクトリの外へ退避し"
+    assert_has "worker-launch が候補を捨てる時計の前提を書く" "$T" "時計が戻らない前提"
+    assert_has "worker-launch が写す後の指示書を落ちた原因の節より前のものに絞る" "$T" "落ちた原因の節より前に作ったもの"
     assert_has "report.md が check の --until を書く" "$(cat "$RP")" "[--until <k2>:<h2>]"
     # 試作の行が指す正典（D-5・D-6）と、完了条件の 4 問目（D-10 K-c）
     if [[ -f "$TPL/prototype.md" ]]; then pass "prototype.md がある"; else fail "prototype.md が無い"; fi
