@@ -71,7 +71,7 @@ UNSAFE_PATH = re.compile(r"""[\s'"`$\\]""")
 
 # 段 P の依頼文（verify-request.md を埋めたもの）の 1 文目。印の行を持たないので、この形で見分ける
 VERIFY_HEAD = re.compile(r"\A## 目標\nブランチ \S+ の SHA [0-9a-f]{40} で、報告ファイル /\S+/tmp/report\.md の implement と fix-lgtm-implement の節")
-HOW_SPEC = ("  正しい手順: 指示書は CLI で作る。worker-spec.py context（ask・design から始めるとき）→ worker-spec.py spec → "
+HOW_SPEC = ("  正しい手順: 指示書は CLI で作る。worker-spec.py context（ask・grill・design から始めるときで、tmp/context.md がまだ無いとき）→ worker-spec.py spec → "
             "stdout の起動コマンド（~/.claude/skills/brief/reference/worker-launch.md の 2・3）。段 P の依頼文は worker-spec.py verify-spec で作る")
 # PR の後の指示書（spec の rc=4・launch-check）でだけ出る。PR は作成済みなので /create-pr には戻さない
 HOW_STAGE_P = ("  正しい手順（PR は作成済み）: 今の HEAD で段 P を通す。worker-spec.py verify-spec → 検証役 → "
@@ -788,10 +788,14 @@ def parse_mark(marks):
     return steps, phase, since, since_hash, started, branch, wt
 
 
-def later_marks(spec, since, branch, wt):
+def later_marks(spec, since, started, branch, wt):
     """指示書と同じディレクトリの、同じ worktree・ブランチで since が大きい指示書の (since, since_hash)。
     報告ファイルと合うかは check が照合する（合わなければ捨てる）。読めない・印の壊れたファイルは捨てる。
-    捨てると範囲の終わりが無くなり、今までの判定に倒れる（検査を弱めない）"""
+    今の指示書より厳密に前に起こした指示書も捨てる（退避の後に旧い報告を戻すと、旧い指示書の hash が再び合うため。
+    started は秒の精度なので、同じ秒に起こしたものは残す）。
+    捨てた後は、残った候補のうち報告と合う最小の since で閉じ、合う候補が無ければ今までの判定に倒れる（検査を弱めない）。
+    後の指示書を前の gate より先に作ると、前の工程が範囲の外になり欠けで落ちる（安全側）"""
+    me_started = datetime.datetime.fromisoformat(started)
     me = os.path.realpath(spec)
     d = os.path.dirname(me)
     out = []
@@ -812,10 +816,10 @@ def later_marks(spec, since, branch, wt):
         if not marks:
             continue
         try:
-            _s, _p, k, h, _t, b, w = parse_mark(marks)
+            _s, _p, k, h, t, b, w = parse_mark(marks)
         except Stop:
             continue
-        if w == wt and b == branch and int(k) > int(since):
+        if w == wt and b == branch and int(k) > int(since) and datetime.datetime.fromisoformat(t) >= me_started:
             out.append((k, h))
     return out
 
@@ -839,7 +843,7 @@ def cmd_gate(a):
     kind = kind_of(steps)
     args = ["check", "--require", ",".join(steps), "--since", since, "--since-hash", since_hash, "--after", started,
             "--file", os.path.join(wt, "tmp", "report.md")]
-    for k, h in later_marks(a.spec, since, branch, wt):
+    for k, h in later_marks(a.spec, since, started, branch, wt):
         args += ["--until", "{}:{}".format(k, h)]
     # 節があるだけでは承認を意味しない（plan-lgtm は中断のときも節を書く）。判定と対象の計画も見る
     for st, plan in (("plan-lgtm", "plan.md"), ("fix-lgtm-implement", "fix-plan.md")):

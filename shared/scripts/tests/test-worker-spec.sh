@@ -1032,6 +1032,13 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     assert_rc "かけ直し 一覧できないディレクトリは今と同じ rc=1" 1
     assert_has "かけ直し 一覧できないディレクトリ 理由" "$OUT" "plan-lgtm の対象の計画が tmp/fix-plan.md"
     chmod 755 "$X"
+    # 同じ秒に起こした次の指示書は候補に残す（今の指示書より厳密に前に起こしたものだけを捨てる）
+    X="$BASE/specs-samesec$N"; mkdir -p "$X"
+    local st_a; st_a="$(grep -o 'started=[^ ]*' "$SP_A")"
+    cp "$SP_A" "$X/a.md"
+    sed -e "s/started=[^ ]*/$st_a/" "$SP_B" >"$X/b.md"
+    ws gate --spec "$X/a.md"
+    assert_rc "かけ直し 同じ秒の次の指示書は候補に残す rc=0" 0
     # PR の後の 2 巡目（AC-5）: 1 巡目の指示書のかけ直しは、2 巡目の別の計画の節で変わらない
     git push -q origin feat/x 2>/dev/null
     ws gate --spec "$SP_B"
@@ -1060,6 +1067,24 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     ws gate --spec "$SP_A"
     assert_rc "Decision 2 範囲の後ろの同じ計画の要修正は隠さない rc=1" 1
     assert_has "Decision 2 理由" "$OUT" "plan-lgtm の判定が LGTM でない（要修正）"
+    # 退避の後に旧い報告を戻すと、旧い指示書の since・hash が再び合う。今の指示書より前に起こした指示書は終わりにしない
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    D="$BASE/specs-restore$N"; mkdir -p "$D"
+    ok_append ask
+    sed -e 's/^## ask — [^ ]* — /## ask — 2020-01-01T00:00:00+09:00 — /' tmp/report.md >"$BASE/rs$N" && cp "$BASE/rs$N" tmp/report.md
+    ws spec --worktree "$R" --out "$D/p.md" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "復元 旧い指示書 rc=0" 0
+    sed -e 's/started=[^ ]*/started=2000-01-01T00:00:00+09:00/' "$D/p.md" >"$BASE/rp$N" && cp "$BASE/rp$N" "$D/p.md"
+    cp tmp/report.md "$BASE/rs-saved$N"
+    er rotate
+    ws spec --worktree "$R" --out "$D/q.md" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo
+    assert_rc "復元 退避の後の指示書 rc=0" 0
+    cp "$BASE/rs-saved$N" tmp/report.md
+    ok_append ask
+    ws gate --spec "$D/q.md"
+    assert_rc "regression 復元 旧い指示書を終わりにしない rc=0" 0
+    assert_not_has "regression 復元 今回の ask を数える" "$OUT" "工程 ask の節が無い"
 
     # ---------------------------------------------------- orca・gh を叩かない（C-20）
     if [[ ! -s "$CALLS" ]]; then pass "orca・gh を叩かない"; else fail "orca・gh を叩いた: $(cat "$CALLS")"; fi
@@ -1096,6 +1121,7 @@ run_launch() {
     assert_rc "launch 手書き rc=1" 1
     assert_has "launch 手書き 理由" "$OUT" "手書きの指示書"
     assert_has "launch 手書き 手順" "$OUT" "worker-spec.py context"
+    assert_has "launch 手書き 手順が grill から始めるときも context を案内する" "$OUT" "ask・grill・design から始めるとき"
     assert_has "launch 手書き 手順書" "$OUT" "worker-launch.md"
     # 印の解析は gate と共有（壊れた印の rc=2 をそのまま返す）
     { cat "$SP"; grep '^<!-- worker-spec:' "$SP"; } >"$BASE/two$N.md"
@@ -1482,6 +1508,9 @@ wiring() {
     assert_has "worker-launch が並びの順に grill を書く" "$T" "ask → grill → design"
     assert_has "worker-launch が次の指示書の印で範囲を閉じることを書く" "$T" "--until <since>:<since_hash>"
     assert_has "worker-launch が指示書の置き場所を書く" "$T" "指示書は 1 か所のディレクトリに置き"
+    assert_has "worker-launch の起動先の表が続きの工程では同じ worktree を使う" "$(printf '%s\n' "$T" | grep -F -e '| ask・grill・design |')" "続きなら、その worktree"
+    assert_has "worker-launch が別のディレクトリの後の指示書の写し方を書く" "$T" "使っていない別名で写して"
+    assert_has "worker-launch が先に作った後の指示書の退避を書く" "$T" "gate の見るディレクトリの外へ退避し"
     assert_has "report.md が check の --until を書く" "$(cat "$RP")" "[--until <k2>:<h2>]"
     # 試作の行が指す正典（D-5・D-6）と、完了条件の 4 問目（D-10 K-c）
     if [[ -f "$TPL/prototype.md" ]]; then pass "prototype.md がある"; else fail "prototype.md が無い"; fi
