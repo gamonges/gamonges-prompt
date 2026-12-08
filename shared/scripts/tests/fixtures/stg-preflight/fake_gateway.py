@@ -18,6 +18,10 @@ lock = threading.Lock()
 state = {"next_id": 100, "queries": {}, "active": 0, "max": 0}
 
 
+class DropConnection(Exception):
+    """応答を返さずに接続を閉じる（execute の送信後の切断を再現する）"""
+
+
 def log(entry):
     with lock:
         with open(log_file, "a", encoding="utf-8") as f:
@@ -46,6 +50,11 @@ def pick_rows(sql, params):
 
 def call(rid, name, args):
     if name == "create_redash_query":
+        ce = scenario.get("create_error")
+        if ce == "jobtimeout":
+            return text_result(rid, "job did not finish: timed out", True)
+        if ce == "badtext":
+            return text_result(rid, "not json")
         with lock:
             qid = state["next_id"]
             state["next_id"] += 1
@@ -54,7 +63,9 @@ def call(rid, name, args):
         return text_result(rid, {"id": qid, "name": args["name"]})
     if name == "list_redash_queries":
         if scenario.get("list_error"):
-            return text_result(rid, "boom", True)
+            return text_result(rid, scenario["list_error"] if isinstance(scenario["list_error"], str) else "boom", True)
+        if "list_raw" in scenario:
+            return text_result(rid, scenario["list_raw"])
         items = list(scenario.get("existing", []))
         return text_result(rid, items)
     if name == "execute_redash_query":
@@ -64,12 +75,26 @@ def call(rid, name, args):
             for it in scenario.get("existing", []):
                 if it["id"] == qid:
                     sql = it.get("query", "")
+        if sql is None:
+            return text_result(rid, "unknown query_id", True)
         params = args.get("parameters", {})
         rows, delay, error = pick_rows(sql or "", params)
         if delay:
             time.sleep(delay)
         if error == "iserror":
             return text_result(rid, "boom", True)
+        if error == "dberr":
+            return text_result(rid, "error: column x does not exist", True)
+        if error == "jobtimeout":
+            return text_result(rid, "job did not finish: timed out while polling", True)
+        if error == "rpctimeout":
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Timeout waiting for job"}}
+        if error == "drop":
+            raise DropConnection()
+        if error == "wrongid":
+            return {"jsonrpc": "2.0", "id": "other-%s" % rid, "result": {}}
+        if error == "nojob":
+            return text_result(rid, {"job": {"status": 1}})
         if error == "badtext":
             return text_result(rid, "not json")
         if error == "rpc":
@@ -106,7 +131,11 @@ class H(BaseHTTPRequestHandler):
                 if scenario.get("serverInfo", True):
                     res["result"]["serverInfo"] = {"name": "fake", "version": "0"}
             elif method == "tools/call":
-                res = call(req["id"], req["params"]["name"], req["params"].get("arguments", {}))
+                try:
+                    res = call(req["id"], req["params"]["name"], req["params"].get("arguments", {}))
+                except DropConnection:
+                    self.close_connection = True
+                    return
             else:
                 res = {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32601, "message": "unknown"}}
             body = ("event: message\ndata: " + json.dumps(res, ensure_ascii=False) + "\n\n").encode("utf-8")

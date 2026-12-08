@@ -16,19 +16,27 @@ Redash はローカルの gateway（MCP。鍵は gateway が持ち、このス�
     data source の番号。無い・空は拒否）・APPROVED_ORGS・DEPLOY_TARGETS（<owner/repo>:<workflow>:<branch>
     のカンマ区切り）・VERIFIER_EMAIL・COMMON_CHECKS（共通の checks.ini のパス）
   - 検証ごとの checks.ini（--checks）: [check:<名>] に label・point（任意）・sql・expect（==0・>=1 など）・
-    scope（org か global。既定 org）。sql は 1 行・列 n の集計で書く
+    scope（org か global。既定 org）。sql は列 n の集計で、複数行でよい（`--` のコメントは行の終わりまで。改行は保たれ、検査した本文がそのまま送られる）
 書式の見本は repo の shared/scripts/stg-preflight.example/（install 先には入らない）。
 
 読みだけの守りは 3 重: (1) SQL の字句の検査（読みでない文・副作用のある関数は投げる前に拒否）
 (2) data source の許可の一覧 (3) 最初に固定の確かめで接続が読み取り専用であることを確かめる。
 
+配備の行: 進行中の run はブランチ・直近の件数で絞らずに数える（手動の配備の対象環境は workflow の入力で決まり、
+ブランチでは識別できない。別の環境向けでも安全側の NG）。branch（第 3 項）は最新の成功 SHA の取得にだけ使う。
+
+ジョブの終了を確かめられない失敗（execute の送信後の切断・本文が壊れた・時間切れの語の error）の後は、先行のジョブが
+共有の Redash に残っているかもしれないので、後続を投げず `ERR（先行のクエリが残る）` で止める（時間切れそのもののセルは `ERR（期限）`）。DB のエラーで返った失敗は
+そのセルだけ ERR で続ける。coordinator が先行のクエリの終了を確かめるまで流し直さない。
+
 表のセルの語: OK / NG（値が期待に合わない・進行中の配備など）/ ERR（読めなかった）/ 要確認（承認外の組織・
-ブラウザの接続・成功 run なし。人が確かめる）。
+ブラウザの接続・成功 run なし・DEPLOY_TARGETS が無い。人が確かめる）。
 
 終了コード: 0 NG・ERR が無い（要確認の行は残りうる。rc に数えない）/ 1 NG・ERR あり /
-2 引数・設定・SQL の不正（要求は 1 本も投げない）/ 4 前提（gateway が応答しない・conf が無い・
-checks.ini を読めない・--out に書けない）/ 5 想定外。理由は stderr に 1 行で、先頭に固定の語
-（引数: / 前提: / 想定外:）を置く。
+2 引数・設定・SQL の不正（要求は 1 本も投げない。先頭の語で直す人が分かれる: 引数: は checks.ini・引数・SQL の誤りで
+worker が直す。設定: は conf と conf が指す共通の checks の誤りで coordinator が直す）/ 4 前提（gateway が応答しない・conf が無い・
+checks.ini を読めない・--out に書けない。NG・ERR があるときは rc=1 を優先し、書けなかったことは stderr に出す）/ 5 想定外。理由は stderr に 1 行で、先頭に固定の語
+（引数: / 設定: / 前提: / 想定外:）を置く。
 
 /usr/bin/python3（3.9）でも動かす。標準ライブラリだけを使う。
 """
@@ -54,7 +62,12 @@ CONF_KEYS = (
     "REDASH_DATA_SOURCE", "ALLOW_DATA_SOURCES", "APPROVED_ORGS",
     "DEPLOY_TARGETS", "VERIFIER_EMAIL", "COMMON_CHECKS",
 )
-BUSY = ("queued", "in_progress", "waiting", "requested", "pending")
+BUSY_ORDER = ("requested", "pending", "waiting", "queued", "in_progress")   # run が進む向きの順
+BUSY = BUSY_ORDER
+LIST_CAP = 100
+# gateway の error の本文がジョブの時間切れ・未完了を言うときの語。実物の文言は未確認で、合わない言い方は取りこぼす
+# （STG の実走で確かめて足す）。DB 側が取り消した statement timeout にも当たるが、止めすぎ（安全側）として許す
+UNFINISHED_RE = re.compile(r"time(d)?[ -]?out|did not (finish|complete)|still (running|pending)|タイムアウト|期限", re.I)
 ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 EXPECT_RE = re.compile(r"^(==|!=|>=|<=|>|<)\s*(-?\d+)$")
@@ -75,9 +88,15 @@ FORBIDDEN_WORDS = (
 )
 FORBIDDEN_WORD_RE = re.compile(r"\b(" + "|".join(FORBIDDEN_WORDS) + r")\b", re.I)
 FORBIDDEN_LOCK_RE = re.compile(r"\bFOR\s+(NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)\b", re.I)
+# 拒否リストは網羅ではない。関数の許可リストへ寄せるかは別の判断（checks.ini の書き手の自由度とのトレードオフ）
 FORBIDDEN_FUNC_RE = re.compile(
     r"\b(pg_terminate_backend|pg_cancel_backend|set_config|nextval|setval|pg_(try_)?advisory\w*|dblink\w*|lo_\w*"
-    r"|pg_sleep\w*|pg_notify|pg_read\w*|pg_ls_\w*|pg_stat_file|pg_stat_reset\w*|pg_logical\w*|txid_current\w*)\b", re.I)
+    r"|pg_sleep\w*|pg_notify|pg_read\w*|pg_ls_\w*|pg_stat_file|pg_stat_reset\w*|pg_logical\w*|txid_current\w*"
+    # 文字列を SQL として実行する関数（リテラルの中身は検査しないのですり抜ける）と、状態を変える運用系の関数
+    r"|(query|cursor|table|schema|database)_to_xml\w*|ts_stat"
+    r"|pg_(reload_conf|rotate_logfile|switch_\w+|promote|export_snapshot|stat_statements_reset)"
+    r"|pg_(create|drop|clear|restore)_\w*|pg_replication_(origin|slot_advance)\w*|pg_copy_\w*_replication_slot"
+    r"|pg_wal_replay_\w*|pg_(backup|start_backup|stop_backup)\w*|pg_file_\w*)\b", re.I)
 
 
 class Fail(Exception):
@@ -92,11 +111,15 @@ class QueryTimeout(Exception):
 
 
 class QueryError(Exception):
-    """表に出す理由（msg）と、stderr にだけ出す詳細（detail）。DB のエラー本文は値を含みうるので表に出さない"""
+    """表に出す理由（msg）と、stderr にだけ出す詳細（detail）。DB のエラー本文は値を含みうるので表に出さない。
 
-    def __init__(self, msg, detail=None):
+    unfinished は「ジョブの終了を確かめられなかった」印。立てた失敗の後は、先行のジョブが共有の Redash に
+    残っているかもしれないので、後続のクエリを投げない（QueryTimeout と同じ扱い）"""
+
+    def __init__(self, msg, detail=None, unfinished=False):
         super().__init__(msg)
         self.detail = detail
+        self.unfinished = unfinished
 
 
 # ---------------------------------------------------------------- 設定
@@ -171,6 +194,8 @@ def strip_literals(sql):
 
 def check_read_only(name, sql):
     """読みでない SQL を投げる前に拒否する。列名・別名との誤検知は安全側として許す"""
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", sql):
+        raise Fail(2, "引数: check %s の SQL に制御文字がある（行コメントの終わりの解釈が分かれるので使えない）" % name)
     try:
         bare = strip_literals(sql)
     except Fail as e:
@@ -199,43 +224,54 @@ def check_read_only(name, sql):
         raise Fail(2, "引数: check %s の SQL に { か } がある（置換子は {org}・{email} だけ）" % name)
 
 
-def load_checks(paths):
+def load_checks(files):
+    """files は (path, source) の並び。source は conf の COMMON_CHECKS が指す "common"（conf 側＝coordinator が直す）か
+    "args"（--checks＝worker が直す）。入力元で rc=2 の先頭語を分ける（設定: / 引数:）"""
     checks = []
     seen = set()
-    for path in paths:
+    for path, source in files:
+        lead = "設定:" if source == "common" else "引数:"
         cp = configparser.RawConfigParser()
         cp.optionxform = str
         try:
             with open(path, encoding="utf-8") as f:
                 cp.read_file(f)
         except (OSError, configparser.Error, UnicodeDecodeError) as e:
-            raise Fail(4 if isinstance(e, OSError) else 2, "%s: checks を読めない（%s）: %s" % (
-                "前提" if isinstance(e, OSError) else "引数", path, e))
+            raise Fail(4 if isinstance(e, OSError) else 2, "%s checks を読めない（%s）: %s" % (
+                "前提:" if isinstance(e, OSError) else lead, path, e))
+        found = 0
         for sec in cp.sections():
             if not sec.startswith("check:"):
-                continue
+                raise Fail(2, "%s %s に未知のセクション [%s] がある（[check:<名>] の綴りを確かめる）" % (lead, path, sec))
+        for sec in cp.sections():
+            found += 1
             name = sec[len("check:"):]
             if name in seen:
-                raise Fail(2, "引数: check %s が重複している" % name)
+                raise Fail(2, "%s check %s が重複している（%s）" % (lead, name, path))
             seen.add(name)
             g = lambda k, d=None: cp.get(sec, k, fallback=d)  # noqa: E731
-            sql = " ".join((g("sql") or "").split())
+            sql = (g("sql") or "").strip()
             expect = (g("expect") or "").strip()
             scope = (g("scope", "org") or "org").strip()
             if not sql or not expect:
-                raise Fail(2, "引数: check %s に sql・expect が要る" % name)
+                raise Fail(2, "%s check %s に sql・expect が要る（%s）" % (lead, name, path))
             if scope not in ("org", "global"):
-                raise Fail(2, "引数: check %s の scope は org か global" % name)
+                raise Fail(2, "%s check %s の scope は org か global（%s）" % (lead, name, path))
             m = EXPECT_RE.match(expect)
             if not m:
-                raise Fail(2, "引数: check %s の expect の形が違う（%s。==0・>=1 など）" % (name, expect))
-            check_read_only(name, sql)
+                raise Fail(2, "%s check %s の expect の形が違う（%s。==0・>=1 など。%s）" % (lead, name, expect, path))
+            try:
+                check_read_only(name, sql)
+            except Fail as e:
+                raise Fail(e.rc, e.msg.replace("引数:", lead, 1) + "（%s）" % path)
             if scope == "global" and "{org}" in sql:
-                raise Fail(2, "引数: check %s は scope = global なのに {org} を使っている" % name)
+                raise Fail(2, "%s check %s は scope = global なのに {org} を使っている（%s）" % (lead, name, path))
             checks.append({
                 "name": name, "label": (g("label") or name).strip(), "point": (g("point") or "—").strip(),
                 "sql": sql, "op": m.group(1), "num": int(m.group(2)), "scope": scope,
             })
+        if not found:
+            raise Fail(2, "%s %s に [check:<名>] が 1 つも無い（綴りを確かめる）" % (lead, path))
     return checks
 
 
@@ -300,16 +336,17 @@ class Gateway:
             raise QueryError("応答の形が違う")
         if "error" in res:
             err = res["error"]
-            raise QueryError("gateway の error", short(err.get("message", "") if isinstance(err, dict) else err, 200))
+            body = err.get("message", "") if isinstance(err, dict) else err
+            raise QueryError("gateway の error", short(body, 200), unfinished=bool(UNFINISHED_RE.search(str(body))))
         result = res.get("result") or {}
         content = result.get("content") or []
         text = content[0].get("text", "") if content and isinstance(content[0], dict) else ""
         if result.get("isError"):
-            raise QueryError("tool の error", short(text, 200))
+            raise QueryError("tool の error", short(text, 200), unfinished=bool(UNFINISHED_RE.search(text)))
         try:
             return json.loads(text)
         except ValueError:
-            raise QueryError("応答の本文が JSON でない")
+            raise QueryError("応答の本文が JSON でない", unfinished=True)
 
 
 def short(s, n=60):
@@ -352,10 +389,15 @@ class Saved:
                 data = self.gw.call("list_redash_queries", {})
             except QueryTimeout:
                 raise
-            except Exception:
+            except Exception as e:
+                print("詳細: list_redash_queries が失敗した（既存の保存済みクエリを使い回さず作り直す）: %s" % short(
+                    getattr(e, "detail", None) or e), file=sys.stderr)
                 data = []
-            items = data.get("results", []) if isinstance(data, dict) else data
-            for it in items if isinstance(items, list) else []:
+            items = data.get("results") if isinstance(data, dict) else data
+            if not isinstance(items, list):
+                print("詳細: list_redash_queries の応答の形が違う（既存の保存済みクエリを使い回さず作り直す）", file=sys.stderr)
+                items = []
+            for it in items:
                 if isinstance(it, dict) and "name" in it and "id" in it:
                     self.existing[it["name"]] = it
         return self.existing
@@ -367,12 +409,28 @@ class Saved:
         if name in self.ids:
             return self.ids[name]
         found = self._existing().get(name)
-        # 名前だけでは使い回さない。一覧に SQL が載っていて今の SQL と一致し、data source も合うものだけ
+        # 名前だけでは使い回さない。一覧に SQL と data source が載っていて、どちらも今のものと一致するものだけ。
+        # 一覧に data_source_id が無い・違うものは別の data source を指しうる（実行は保存済みクエリの ID だけを渡し、
+        # 許可の一覧は作るときにしか効かない）ので、使い回さず作り直す
         qid = None
-        if found and found.get("query") == param_sql and str(found.get("data_source_id", self.ds)) == str(self.ds):
-            qid = found["id"]
+        reason = None
+        if found:
+            if found.get("query") != param_sql:
+                reason = "SQL が一覧と違う"
+            elif found.get("data_source_id") is None:
+                reason = "data_source_id が一覧に無い"
+            elif str(found["data_source_id"]) != str(self.ds):
+                reason = "data_source_id が一覧と違う"
+            else:
+                qid = found["id"]
+        if reason:
+            print("詳細: %s: 同名の保存済みクエリを使い回さず作り直す（理由: %s）" % (label, reason), file=sys.stderr)
         if qid is None:
-            data = self.gw.call("create_redash_query", {"name": name, "query": param_sql, "data_source_id": self.ds})
+            try:
+                data = self.gw.call("create_redash_query", {"name": name, "query": param_sql, "data_source_id": self.ds})
+            except QueryError as e:
+                e.unfinished = False   # 保存済みクエリの作成はジョブを残さない
+                raise
             qid = data.get("id") if isinstance(data, dict) else None
             if qid is None:
                 raise QueryError("保存済みクエリの ID が返らない")
@@ -384,11 +442,20 @@ class Saved:
         args = {"query_id": qid}
         if params:
             args["parameters"] = params
-        data = self.gw.call("execute_redash_query", args)
+        try:
+            data = self.gw.call("execute_redash_query", args)
+        except (OSError, http.client.HTTPException) as e:
+            # 送信後の切断は、ジョブが終わったか分からない
+            raise QueryError("通信が切れた（%s）" % short(e), unfinished=True)
+        except QueryError as e:
+            if str(e) == "応答の形が違う":
+                e.unfinished = True   # 送信の後に返事の形が崩れたら、ジョブの終わりを確かめられない
+            raise
         try:
             rows = data["query_result"]["data"]["rows"]
         except (KeyError, TypeError):
-            raise QueryError("結果の形が違う")
+            # 結果ではなくジョブの状態が返ったときなど。ジョブの終わりを確かめられない
+            raise QueryError("結果の形が違う", unfinished=True)
         if not rows:
             raise QueryError("行なし")
         if len(rows) != 1:
@@ -398,27 +465,66 @@ class Saved:
 
 # ---------------------------------------------------------------- 配備
 
-def deploy_cell(target):
-    repo, workflow, branch = target
+class GhError(Exception):
+    """gh を読めなかった理由（表のセルに出す短い語）"""
+
+
+def gh_list(repo, workflow, extra, fields):
     try:
         p = subprocess.run(
-            ["gh", "run", "list", "--repo", repo, "--workflow", workflow, "--branch", branch,
-             "--limit", "20", "--json", "databaseId,status,conclusion,headSha"],
+            ["gh", "run", "list", "--repo", repo, "--workflow", workflow] + extra + ["--json", fields],
             capture_output=True, text=True, timeout=30)
     except FileNotFoundError:
-        return "ERR（gh が無い）"
+        raise GhError("gh が無い")
     except subprocess.TimeoutExpired:
-        return "ERR（gh 期限）"
+        raise GhError("gh 期限")
     if p.returncode != 0:
-        return "ERR（gh 失敗）"
+        raise GhError("gh 失敗")
     try:
         runs = json.loads(p.stdout)
-        busy = sum(1 for r in runs if r.get("status") in BUSY)
-        success = next((r for r in runs if r.get("conclusion") == "success"), None)
-    except (ValueError, AttributeError, TypeError):
-        return "ERR（gh の出力の形）"
-    if busy:
-        return "NG（進行中 %d・投入しない）" % busy
+        if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
+            raise TypeError("run の一覧でない")
+    except (ValueError, TypeError):
+        raise GhError("gh の出力の形")
+    return runs
+
+
+def deploy_cell(target):
+    """配備の経路の行。進行中の run を、ブランチでも直近の件数でも絞らずに数える。
+
+    手動の配備は対象の環境を workflow の入力で選ぶので、ブランチでは識別できない。同じ workflow の進行中の run は、
+    別の環境へのものでも安全側（NG）に倒す。進行中の状態は run が進む向き（BUSY_ORDER）に、状態ごとに照会する。
+    早い状態から先に読めば、照会の間に先の状態へ進んだ run も後の照会で見える。最後に状態を絞らない一覧でも
+    数える（二重の守り。履歴の長い workflow は 100 件を超えるので、この一覧の件数の上限は NG にしない）。
+    branch（第 3 項）は最新の成功 SHA の取得にだけ使う。
+    """
+    repo, workflow, branch = target
+    busy_ids = set()
+    capped = None
+    err = None
+    success = None
+    fields = "databaseId,status,conclusion,headSha"
+    try:
+        for st in BUSY_ORDER:
+            runs = gh_list(repo, workflow, ["--status", st, "--limit", str(LIST_CAP)], fields)
+            busy_ids.update(r.get("databaseId") for r in runs if r.get("status") in BUSY)
+            if len(runs) >= LIST_CAP and capped is None:
+                capped = st
+        for r in gh_list(repo, workflow, ["--limit", str(LIST_CAP)], fields):
+            if r.get("status") in BUSY:
+                busy_ids.add(r.get("databaseId"))
+        if not busy_ids and capped is None:
+            found = gh_list(repo, workflow, ["--branch", branch, "--status", "success", "--limit", "1"],
+                            "databaseId,headSha")
+            success = found[0] if found else None
+    except GhError as e:
+        err = str(e)
+    if capped is not None:
+        return "NG（進行中の照会が %d 件に達した（状態 %s）・数え切れない・投入しない）" % (LIST_CAP, capped)
+    if busy_ids:
+        return "NG（進行中 %d・投入しない）" % len(busy_ids)
+    if err:
+        return "ERR（%s）" % err
     if success is None:
         return "要確認（成功 run なし）"
     return "OK（最新の成功 run の SHA %s・進行中なし）" % str(success.get("headSha", ""))[:7]
@@ -458,8 +564,15 @@ def render(orgs, rows):
 
 # ---------------------------------------------------------------- 本体
 
+class _Parser(argparse.ArgumentParser):
+    """引数の誤りで usage を stderr の先頭に出さない（stderr の先頭の固定の語で、worker が枝を分けるため）"""
+
+    def error(self, message):
+        raise Fail(2, "引数: %s（--help を見る）" % message)
+
+
 def parse_args(argv):
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="stg-preflight.py",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="STG 検証の前に、組織・権限・所属・合成データ・配備を読みだけで 1 表に出す。\n"
@@ -473,12 +586,7 @@ def parse_args(argv):
     ap.add_argument("--timeout", type=float, default=30.0, help="1 本のクエリの期限（秒）")
     ap.add_argument("--dry-run", action="store_true", help="要求を投げず、置換後の SQL と検査の結果だけを出す")
     ap.add_argument("--gateway", default=DEFAULT_GATEWAY)
-    try:
-        return ap.parse_args(argv)
-    except SystemExit as e:
-        if e.code == 0:
-            raise
-        raise Fail(2, "引数: 引数が足りないか不正（--help を見る）")
+    return ap.parse_args(argv)
 
 
 def main(argv):
@@ -509,32 +617,32 @@ def main(argv):
     ds = conf.get("REDASH_DATA_SOURCE", "")
     allow = csv(conf.get("ALLOW_DATA_SOURCES"))
     if not allow:
-        raise Fail(2, "引数: conf の ALLOW_DATA_SOURCES が無い・空（許可の一覧が要る）")
+        raise Fail(2, "設定: conf の ALLOW_DATA_SOURCES が無い・空（許可の一覧が要る）")
     if not re.fullmatch(r"[0-9]+", ds) or ds not in allow:
-        raise Fail(2, "引数: REDASH_DATA_SOURCE が ALLOW_DATA_SOURCES に無い")
+        raise Fail(2, "設定: REDASH_DATA_SOURCE が ALLOW_DATA_SOURCES に無い")
     email = conf.get("VERIFIER_EMAIL", "")
     if email and not EMAIL_RE.fullmatch(email):
-        raise Fail(2, "引数: conf の VERIFIER_EMAIL の形が違う")
+        raise Fail(2, "設定: conf の VERIFIER_EMAIL の形が違う")
     approved = csv(conf.get("APPROVED_ORGS"))
     for o in approved:
         if not ID_RE.fullmatch(o):
-            raise Fail(2, "引数: conf の APPROVED_ORGS の組織 ID の形が違う")
+            raise Fail(2, "設定: conf の APPROVED_ORGS の組織 ID の形が違う")
     targets = []
     for t in csv(conf.get("DEPLOY_TARGETS")):
         parts = t.split(":")
         if len(parts) != 3 or not all(parts) or "/" not in parts[0]:
-            raise Fail(2, "引数: DEPLOY_TARGETS の形が違う（<owner/repo>:<workflow>:<branch>）")
+            raise Fail(2, "設定: DEPLOY_TARGETS の形が違う（<owner/repo>:<workflow>:<branch>）")
         targets.append(tuple(parts))
 
-    paths = []
+    files = []
     if conf.get("COMMON_CHECKS"):
-        paths.append(os.path.expanduser(conf["COMMON_CHECKS"]))
-    paths.append(a.checks)
-    checks = load_checks(paths)
+        files.append((os.path.expanduser(conf["COMMON_CHECKS"]), "common"))
+    files.append((a.checks, "args"))
+    checks = load_checks(files)
     if not checks:
         raise Fail(2, "引数: checks に [check:<名>] が 1 つも無い（綴りを確かめる）")
     if any("{email}" in c["sql"] for c in checks) and not email:
-        raise Fail(2, "引数: SQL が {email} を使うが conf に VERIFIER_EMAIL が無い")
+        raise Fail(2, "設定: SQL が {email} を使うが conf に VERIFIER_EMAIL が無い")
 
     def subst(sql, org):
         return sql.replace("{org}", org).replace("{email}", email)
@@ -545,7 +653,8 @@ def main(argv):
         for c in checks:
             org = a.org[0] if c["scope"] == "org" else "（global）"
             lines.append("[%s] %s（%s・字句の検査 OK）" % (c["name"], c["label"], c["scope"]))
-            lines.append("  " + subst(c["sql"], a.org[0]) if c["scope"] == "org" else "  " + subst(c["sql"], ""))
+            shown = subst(c["sql"], a.org[0] if c["scope"] == "org" else "")
+            lines.extend("  " + ln for ln in shown.split("\n"))
             if len(a.org) > 1 and c["scope"] == "org":
                 lines.append("  （ほか %d 組織は {org} だけが違う。先頭 %s）" % (len(a.org) - 1, org))
         for t in targets:
@@ -557,7 +666,7 @@ def main(argv):
     try:
         gw.initialize()
     except Exception:
-        raise Fail(4, "前提: Redash の gateway が応答しない。shared/mcp/redash-gateway/start.sh で起動する")
+        raise Fail(4, "前提: Redash の gateway が応答しない。起動は coordinator が行う（gamonges-prompt の shared/mcp/redash-gateway/start.sh。鍵の環境変数が要る。worker は起動しない）")
 
     saved = Saved(gw, a.product, int(ds))
     n = len(a.org)
@@ -577,6 +686,8 @@ def main(argv):
         cell, stopped = "ERR（期限）", "先行のクエリが残る"
     except (QueryError, urllib.error.URLError, OSError, http.client.HTTPException, AttributeError) as e:
         cell, stopped = "ERR（%s）" % short(e), "読み取り専用を確かめられないため未実施"
+        if getattr(e, "unfinished", False):
+            stopped = "先行のクエリが残る"
         note_detail("読み取り専用の接続", e)
     rows.append(("読み取り専用の接続", "—", [cell]))
 
@@ -609,6 +720,8 @@ def main(argv):
             except (QueryError, urllib.error.URLError, OSError, http.client.HTTPException, AttributeError) as e:
                 cells.append("ERR（%s）" % short(e))
                 note_detail(c["name"], e)
+                if getattr(e, "unfinished", False):
+                    stopped = "先行のクエリが残る"
         rows.append((c["label"], c["point"], cells))
 
     rows.append(("ブラウザの接続", "—", ["要確認"]))
@@ -619,13 +732,18 @@ def main(argv):
 
     table = render(a.org, rows)
     sys.stdout.write(table)
+    out_error = None
     if a.out:
         try:
             with open(a.out, "w", encoding="utf-8") as f:
                 f.write(table)
         except OSError as e:
-            raise Fail(4, "前提: --out に書けない（%s）" % e)
+            out_error = "前提: --out に書けない（%s）" % e
     bad = any(cell_state(c) in ("NG", "ERR") for _l, _p, cells in rows for c in cells)
+    if out_error:
+        if not bad:
+            raise Fail(4, out_error)
+        print(out_error, file=sys.stderr)   # NG・ERR の rc=1 を隠さない（表は stdout に出ている）
     return 1 if bad else 0
 
 
