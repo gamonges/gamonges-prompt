@@ -31,6 +31,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 | `../brief/reference/modes.md` | コンテキストファイルの frontmatter に `mode:` がある時 |
 | `../brief/reference/modes/<mode>.md` の `## design の観点` | 上記で既知のモードに解決した時 |
 | `../brief/reference/entry.md` | 引数が実在するファイルを指していない時（引数なしを含む）。入力を文章・会話の依頼・既定のファイルのどれから得るかを決める |
+| `../principles/SKILL.md` | 推す案を出す・聞く・前提を確定事項に入れる時（当てる原則を索引から選び、全文を読んでから当てる） |
 
 「念のため全部読む」は禁止。条件付きの表はトリガー条件に該当する場合のみ読み込む。
 

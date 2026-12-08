@@ -23,6 +23,7 @@ description: 計画・設計を共有理解に達するまで詰める壁打ち�
 | `../brief/reference/modes.md` | 入力にモードの宣言（コンテキストファイルの `mode:` / 実装計画の `モード:` 行）がある時 |
 | `../brief/reference/modes/<mode>.md` の `## grill の観点` | 上記で既知のモードに解決した時 |
 | `../brief/reference/derive-or-store.md` | 状態を足す・書き換える分岐・確定事項がある時 |
+| `../principles/SKILL.md` | 推す案を出す・聞く・前提を確定事項に入れる時（当てる原則を索引から選び、全文を読んでから当てる） |
 
 ## 入力
 

@@ -101,6 +101,34 @@ assert_proto_line() {  # $1=名前 $2=指示書の本文
     fi
     if [[ -n "$jl" && "$pl" -lt "$jl" ]]; then pass "$1 試作の行が判断の行より前"; else fail "$1 試作の行（${pl}）が判断の行（${jl:-無し}）より前でない"; fi
 }
+# 名乗りの書式（指示書の原則の行・principles/SKILL.md・worker-launch.md の 6 節で同じ）。期待値は固定の語で書き、
+# 3 か所のどれかから作らない（片方だけ言い換えたときに落とすため）
+P_FMT='原則 N 件: <鍵> → <変えた選択>'
+P_SEP='`; ` で区切'
+P_UNREAD='読んでいない原則は書かない'
+# assert_principle_line: 工程の節に原則の行が 1 行あり、試作の行より後・判断の行より前にある。名乗りの書式と、
+# Claude・Codex の両方の skills の置き場を同じ行に書く（別の行の語で通さない）
+assert_principle_line() {  # $1=名前 $2=指示書の本文
+    local n ln pl prl jl
+    n="$(printf '%s\n' "$2" | grep -c -F -e 'principles/SKILL.md')"
+    if [[ "$n" == 1 ]]; then pass "$1 原則の行が 1 行"; else fail "$1 原則の行が ${n} 行（期待 1）"; return; fi
+    ln="$(printf '%s\n' "$2" | grep -F -e 'principles/SKILL.md')"
+    local w
+    # 契機は「判断の前」に絞らず、工程の始めに索引を読み、索引の「いつ当てる」に当たる作業の前に全文を読む
+    # （implement だけの worker もテストを書く・完了と言う場面で原則に当たるため）
+    for w in '~/.claude/skills/' '~/.agents/skills/' 'reference/<鍵>.md' "$P_FMT" "$P_SEP" '原則 0 件' "$P_UNREAD" \
+        '工程の始めに' '「いつ当てる」に当たる作業'; do
+        assert_has "$1 原則の行が「${w}」を書く" "$ln" "$w"
+    done
+    pl="$(printf '%s\n' "$2" | grep -n -F -e 'principles/SKILL.md' | head -1 | cut -d: -f1)"
+    prl="$(printf '%s\n' "$2" | grep -n -F -e '試作の中の選択' | head -1 | cut -d: -f1)"
+    jl="$(printf '%s\n' "$2" | grep -n -F -e '自分で仮決定しない' | head -1 | cut -d: -f1)"
+    if [[ -n "$prl" && -n "$jl" && "$prl" -lt "$pl" && "$pl" -lt "$jl" ]]; then
+        pass "$1 原則の行が試作の行の後・判断の行の前"
+    else
+        fail "$1 原則の行（${pl}）が試作の行（${prl:-無し}）の後・判断の行（${jl:-無し}）の前でない"
+    fi
+}
 
 N=0
 # new_repo: feat/x のブランチとコミット 1 つを持つ repo を作り、R にパスを置いて cd する。
@@ -262,6 +290,7 @@ run_all() {
     assert_has "spec 工程 既知" "$T" "既知と質問は tmp/context.md にある"
     assert_has "spec 工程 判断は聞く" "$T" "自分で仮決定しない"
     assert_proto_line "spec impl" "$T"
+    assert_principle_line "spec impl" "$T"
     assert_has "spec 工程 implement の後に止める" "$T" "implement が終わったら止めて完了を報告する。PR は作らない"
     assert_has "spec 禁止 push しない" "$T" "- push しない（PR の前の工程）"
     assert_has "spec 禁止 force push" "$T" "- force push をしない"
@@ -298,6 +327,7 @@ run_all() {
     assert_not_has "spec 前で終わる implement の行が無い" "$T" "implement が終わったら"
     assert_has "spec 前で終わる ask の引数" "$T" "1. \`/ask ./tmp/context.md\`"
     assert_proto_line "spec partial" "$T"
+    assert_principle_line "spec partial" "$T"
 
     # 渡した値に置換子と同じ語があっても、置き換えの対象にしない
     spec_pre ask --goal "{禁止事項} という語を含む目標"
@@ -334,6 +364,7 @@ run_all() {
     assert_has "spec PR の後 push の完了条件" "$T" "- PR のブランチ \`feat/x\` に push した"
     assert_has "spec PR の後 印" "$T" "phase=post-pr"
     assert_proto_line "spec post" "$T"
+    assert_principle_line "spec post" "$T"
     assert_has "spec PR の後 判断は聞く" "$T" "自分で仮決定しない"
     # PR の後の引数の欠け（1 つずつ）
     local miss
@@ -383,6 +414,7 @@ run_all() {
     lgtm LGTM
     spec_pre implement
     assert_rc "前提 implement から LGTM rc=0" 0
+    assert_principle_line "spec implement だけ" "$(cat "$SPEC")"
     H="$(git rev-parse HEAD)"
     next_spec
     ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --rules-dir "$RULES" --repo demo --pr 61 --pr-branch feat/other --pr-head "$H"
@@ -631,6 +663,9 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
         assert_not_has "verify-spec 置換子 $ph が残らない" "$T" "$ph"
     done
     assert_has "verify-spec 雛形の文を保つ" "$T" "## 制約"
+    # 段 P の検証役には原則を読ませない（判定役に名乗りを求めると判定が歪む）。verify-spec は別の雛形なので変更前から通る。
+    # 検出力は、雛形のコピーに原則のパスを入れると落ちることで確かめた
+    assert_not_has "verify-spec に原則の行が無い" "$T" "principles/SKILL.md"
     assert_has "verify-spec stdout の repo はメインチェックアウト" "$OUT" "--repo path:$M "
     assert_has "verify-spec stdout の base-branch は 40 桁" "$OUT" "--base-branch $H "
     assert_has "verify-spec stdout の HEAD の照合" "$OUT" "$H と一致することを確かめる"
@@ -1557,7 +1592,7 @@ print(tuple(load(sys.argv[1],'ws').LABELS)==tuple(load(sys.argv[2],'er').LABELS)
     if [[ -n "$S6" ]]; then pass "worker-launch に 6 節がある"; else fail "worker-launch に 6 節の見出しが無い"; fi
     local KEYS=(v dispatch_id task_id item started_at done_at outcome agent model stage repo pr diff_lines
         gate_rc1 gate_rc1_reasons skipped_stages forbidden_ops verify_fail verify_fail_real prototypes
-        recommended_adopted recommended_overridden ask4_in_plan stage1_overturned unjudged critical_proven critical_unproven missing closed_at)
+        recommended_adopted recommended_overridden ask4_in_plan stage1_overturned unjudged critical_proven critical_unproven missing closed_at principles)
     local got k c
     got="$(printf '%s\n' "$S6" | grep -E '^\| `[a-z_0-9]+` \|' | sed -E 's/^\| `([a-z_0-9]+)` \|.*/\1/')"
     for k in "${KEYS[@]}"; do
@@ -1592,6 +1627,99 @@ print(tuple(load(sys.argv[1],'ws').LABELS)==tuple(load(sys.argv[2],'er').LABELS)
     assert_not_has "6 節に「gate の 3 欄」（list の欄まで 0 と読める言い方）が無い" "$S6" "gate の 3 欄"
     assert_has "6 節が Codex の分母の外しは仮の線に効かないと書く" "$S6" "仮の線には効かない"
     assert_has "prototype.md が仮の線の置き場（worker-launch.md の 6）を指す" "$(cat "$TPL/prototype.md")" '`./worker-launch.md` の 6）'
+    # 名乗りの欄（principles）の規則。名乗りは記録だけで判定に使わないので、missing（仮の線に効く）に足さない。
+    # Kaka の worker-effect.py は既存の行で渡された欄だけを書き換え v を変えないので、導入前の行への書き足しを文書で止める
+    # 表の行と規則の行は、それぞれ 1 行に絞ってから語を当てる（別の行の同じ語で通さない）
+    local PT PR c6
+    PT="$(printf '%s\n' "$S6" | grep -E '^\| `principles` \|')"
+    c6="$(printf '%s\n' "$PT" | grep -c -e .)"
+    if [[ "$c6" == 1 ]]; then pass "6 節の principles の表の行が 1 行"; else fail "6 節の principles の表の行が ${c6} 行（期待 1）"; fi
+    PR="$(printf '%s\n' "$S6" | grep -F -e '**原則の行が無い完了報告**')"
+    c6="$(printf '%s\n' "$PR" | grep -c -e .)"
+    if [[ "$c6" == 1 ]]; then pass "6 節の原則の行が無い完了報告の規則が 1 行"; else fail "6 節の原則の行が無い完了報告の規則が ${c6} 行（期待 1）"; fi
+    assert_has "6 節の v が今は 2" "$(printf '%s\n' "$S6" | grep -E '^\| `v` \|')" '今は `2`'
+    assert_has "6 節の表が v1 の行に principles を書き足さない" "$PT" '`v` が 1 の行には `principles` を書き足さない'
+    assert_has "6 節の表が原則の行のある指示書の dispatch だけに書く" "$PT" "原則の行がある dispatch"
+    assert_has "6 節の表が判定・missing に使わない" "$PT" '判定・`missing` には使わない'
+    # 原則の行の有無は、その dispatch の起動に使った指示書で見る（指示書は起動ごとに作られ前のものも残るため）。
+    # 足した括弧書き（「有無は」から「かで見る」まで）に限って語を当てる
+    local PW; PW="$(printf '%s\n' "$PT" | grep -o -E '有無は.*かで見る')"
+    assert_has "6 節の表が原則の行の有無を起動に使った指示書で見る" "$PW" '--spec-file` に渡したもの'
+    assert_has "6 節の表が原則の行の有無を principles/SKILL.md の行で見る" "$PW" '`principles/SKILL.md` の行があるかで見る'
+    assert_has "6 節の規則が原則の行の無い報告を null にする" "$PR" '`principles` は `null`'
+    assert_has "6 節の規則が principles を missing に足さない" "$PR" '`missing` に足さない'
+    assert_has "6 節の規則が名乗りを判定に使わない" "$PR" "名乗りは判定に使わない"
+    assert_has "6 節が名乗りの書式を書く" "$S6" "$P_FMT"
+    assert_has "6 節が名乗りの区切りを書く" "$S6" "$P_SEP"
+    assert_has "6 節の取得元に完了報告の決まった行がある" "$(grep -F -e '**数えるための呼び出しを足さない**' "$L")" "worker の完了報告の決まった行"
+    # 3 節（指示書の書き方）と 4 節（報告を受けたら）。Kaka も中継・質問の前に原則を読む
+    local S3 S4
+    S3="$(awk '/^## 3\. /{f=1; print; next} f && /^## /{exit} f' "$L")"
+    S4="$(awk '/^## 4\. /{f=1; print; next} f && /^## /{exit} f' "$L")"
+    assert_has "worker-launch の 3 節が原則の行を書く" "$S3" "原則の行"
+    assert_has "worker-launch の 3 節が原則の正典を指す" "$S3" "../../principles/SKILL.md"
+    assert_has "worker-launch の 4 節が中継の前に原則を読ませる" "$S4" "../../principles/SKILL.md"
+}
+
+# cond_table: SKILL.md の「条件付きで読む」の表（見出しの後の最初の表）だけを出す
+cond_table() {  # $1=SKILL.md
+    awk '/^\*\*条件付きで読む\*\*/{f=1; next} f && /^\|/{t=1; print; next} f && t{exit}' "$1"
+}
+
+# principles_wiring: 原則の skill の構造と、読ませる経路（ask・grill・design の表）と名乗りの書式
+principles_wiring() {
+    local D="$SK/principles" S="$SK/principles/SKILL.md"
+    if [[ -f "$S" ]]; then pass "principles/SKILL.md がある"; else fail "principles/SKILL.md が無い"; return; fi
+    local FM; FM="$(awk 'NR==1 && /^---$/{f=1; next} f && /^---$/{exit} f' "$S")"
+    assert_has "principles は自動起動しない（Claude）" "$FM" "disable-model-invocation: true"
+    assert_has "principles は自動起動しない（Codex）" "$(cat "$D/agents/openai.yaml" 2>/dev/null)" "allow_implicit_invocation: false"
+    local T; T="$(cat "$S")"
+    assert_has "principles/SKILL.md が名乗りの書式を書く" "$T" "$P_FMT"
+    assert_has "principles/SKILL.md が名乗りの区切りを書く" "$T" "$P_SEP"
+    assert_has "principles/SKILL.md が読んでいない原則を書かせない" "$T" "$P_UNREAD"
+    # 読んだが判断が変わらなかった原則は数えず、1 件も残らなければ 0 件と書く（書き方が割れないように、同じ項目の行で）
+    assert_has "principles/SKILL.md が変わらなかったときの 0 件を書く" "$(grep -F -e '変えた選択の無い原則は書かない' "$S")" '1 件も残らなければ `原則 0 件` と書く'
+    # 索引の鍵（表の 1 列目）と全文のファイルが 1 対 1・ちょうど 8 個
+    local keys files
+    keys="$(grep -E '^\| `[a-z0-9-]+` \|' "$S" | sed -E 's/^\| `([a-z0-9-]+)` \|.*/\1/' | LC_ALL=C sort)"
+    files="$(cd "$D/reference" 2>/dev/null && ls -1 *.md 2>/dev/null | sed 's/\.md$//' | LC_ALL=C sort)"
+    if [[ -n "$keys" && "$keys" == "$files" ]]; then pass "索引の鍵と全文のファイルが 1 対 1"; else fail "索引の鍵と全文のファイルが違う: 鍵=[$(printf '%s ' $keys)] 全文=[$(printf '%s ' $files)]"; fi
+    local c; c="$(printf '%s\n' "$keys" | grep -c -e .)"
+    if [[ "$c" == 8 ]]; then pass "原則がちょうど 8 個"; else fail "原則が ${c} 個（期待 8）"; fi
+    local f k item v p np
+    for f in "$D"/reference/*.md; do
+        [[ -f "$f" ]] || continue
+        k="$(basename "$f" .md)"
+        for item in 名前 鍵 由来 いつ当てる 何をする いつ当てない 既存の正典; do
+            if grep -q -E "^- \*\*${item}\*\*:( |$)" "$f"; then pass "${k} が項目 ${item} を持つ"; else fail "${k} に項目 ${item} が無い"; fi
+        done
+        v="$(grep -E '^- \*\*鍵\*\*: ' "$f" | head -1)"
+        assert_has "${k} の鍵の値がファイル名と同じ" "$v" "\`${k}\`"
+        # 索引の名前（2 列目）・いつ当てる（3 列目）は全文と同じ文にする（選ぶのは索引の段階なので、全文にしか無い場面は読まれない）
+        local row iname iwhen fname fwhen
+        row="$(grep -F -e "| \`${k}\` |" "$S" | head -1)"
+        iname="$(printf '%s\n' "$row" | awk -F' [|] ' '{print $2}')"
+        iwhen="$(printf '%s\n' "$row" | awk -F' [|] ' '{print $3}' | sed -E 's/ [|]$//')"
+        fname="$(grep -E '^- \*\*名前\*\*: ' "$f" | head -1 | sed -E 's/^- \*\*名前\*\*: //')"
+        fwhen="$(grep -E '^- \*\*いつ当てる\*\*: ' "$f" | head -1 | sed -E 's/^- \*\*いつ当てる\*\*: //')"
+        if [[ -n "$fname" && "$iname" == "$fname" ]]; then pass "${k} の索引の名前が全文と同じ"; else fail "${k} の索引の名前（${iname}）が全文（${fname}）と違う"; fi
+        if [[ -n "$fwhen" && "$iwhen" == "$fwhen" ]]; then pass "${k} の索引のいつ当てるが全文と同じ"; else fail "${k} の索引のいつ当てる（${iwhen}）が全文（${fwhen}）と違う"; fi
+        # 既存の正典は「なし（…）」か、全文のファイルから解決できる相対パス（install 後も同じ相対の位置で読めるため）
+        v="$(grep -E '^- \*\*既存の正典\*\*: ' "$f" | head -1 | sed -E 's/^- \*\*既存の正典\*\*: //')"
+        if [[ "$v" == なし* ]]; then pass "${k} の既存の正典は「なし」"; continue; fi
+        np=0
+        while IFS= read -r p; do
+            [[ -n "$p" ]] || continue
+            np=$((np + 1))
+            if [[ -e "$D/reference/$p" ]]; then pass "${k} の既存の正典 ${p} が解決できる"; else fail "${k} の既存の正典 ${p} が全文のファイルから解決できない"; fi
+        done < <(printf '%s\n' "$v" | grep -o -E '`[^`]+\.md`' | tr -d '`')
+        if [[ "$np" -ge 1 ]]; then pass "${k} の既存の正典にパスがある"; else fail "${k} の既存の正典が「なし」でもパスでもない: ${v}"; fi
+    done
+    # ask・grill・design の「条件付きで読む」の表から原則を読ませる（表の外の言及では通さない）
+    local sk
+    for sk in ask grill design; do
+        assert_has "${sk} の条件付きの表が原則を指す" "$(cond_table "$SK/$sk/SKILL.md")" "../principles/SKILL.md"
+    done
 }
 
 # ============================================================ 実行
@@ -1609,6 +1737,7 @@ for PY in "${PYS[@]}"; do
 done
 LABEL=""
 wiring
+principles_wiring
 
 echo
 echo "PASS: $pass_count  FAIL: $fail_count"

@@ -94,6 +94,8 @@ scheduled task から repo skill を回している場合は `/schedule` の一�
 
 **progressive disclosure を目的とする skill には付けない。** description が listing にあるからこそ Claude が必要時にロードできる仕組みであり、隠すと目的を果たせない。
 
+例外: `principles` は付ける。読む場面を worker の指示書・ask/grill/design の条件付きの表・`brief/reference/worker-launch.md` のパスが決めるので、listing が担う「必要時に読む」役をパスが担う（listing の常時の費用は 0 で、読んだ場面を追える）。
+
 ## ファイル追加規約
 
 ### Skills の追加
