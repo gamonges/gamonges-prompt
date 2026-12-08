@@ -686,6 +686,7 @@ shared/skills/review/SKILL.md|tmp/review/_ci-failures.md
 shared/skills/review/SKILL.md|tmp/review/_overview.md
 shared/skills/review/SKILL.md|tmp/review/_static-scan.md
 shared/skills/review/SKILL.md|tmp/review/{agent-name}-review.md
+shared/skills/review/reference/critical-repro.md|tmp/review/_repro.md
 shared/skills/review/reference/edge-case-reverification.md|tmp/review/_edge-{category}-review.md
 shared/skills/review/reference/unified-report-template.md|tmp/review/unified.md
 shared/skills/rollout-check/SKILL.md|tmp/rollout-check.md

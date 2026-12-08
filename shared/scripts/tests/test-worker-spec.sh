@@ -1348,7 +1348,7 @@ print(tuple(load(sys.argv[1],'ws').LABELS)==tuple(load(sys.argv[2],'er').LABELS)
     if [[ -n "$S6" ]]; then pass "worker-launch に 6 節がある"; else fail "worker-launch に 6 節の見出しが無い"; fi
     local KEYS=(v dispatch_id task_id item started_at done_at outcome agent model stage repo pr diff_lines
         gate_rc1 gate_rc1_reasons skipped_stages forbidden_ops verify_fail verify_fail_real prototypes
-        recommended_adopted recommended_overridden ask4_in_plan stage1_overturned unjudged missing closed_at)
+        recommended_adopted recommended_overridden ask4_in_plan stage1_overturned unjudged critical_proven critical_unproven missing closed_at)
     local got k c
     got="$(printf '%s\n' "$S6" | grep -E '^\| `[a-z_0-9]+` \|' | sed -E 's/^\| `([a-z_0-9]+)` \|.*/\1/')"
     for k in "${KEYS[@]}"; do

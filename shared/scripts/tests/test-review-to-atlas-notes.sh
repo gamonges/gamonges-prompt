@@ -690,6 +690,41 @@ EOF
     (export XDG_DATA_HOME="$X"; unset NVIM_APPNAME; run_script "$R" --pr 38)
     assert_eq "T-R10 NVIM_APPNAME が無ければ nvim の下を使う" "$X/nvim/lazy/atlas.nvim/bin/atlas-notes" \
         "$("$PY" -c 'import json,sys; print([json.loads(l)["self"] for l in open(sys.argv[1])][-1])' "$WORK/notes.calls" 2>/dev/null)"
+
+    # T-R17: /review の Phase 5.5 が足す **再現**: 行は Note の本文に入れない。Phase 5.5 は番号を保って並びだけ変える
+    # （証明を上に）ので、番号が出現順と食い違っても見出しの番号で ID と本文を作る
+    R="$(make_repo r17)"; set_pr "$(head_of "$R")"; set_list; reset_calls
+    write_report "$R" <<'EOF'
+**Critical の再現**: 証明 1 / 未証明 1 / 判定できず 0
+
+## ❌ Critical Issues（修正必須）
+
+### C-2. 一覧の上限が無い
+**エージェント**: backend-developer | **確信度**: High | **カテゴリ**: performance
+**ファイル**: `src/foo.ts:L15`
+**再現**: 証明 — 既存のテストを絞って回し rc=1（詳細: _repro.md の C-2）
+
+件数に比例して全件を読む。
+
+### C-1. null を返す経路がある
+**エージェント**: backend-developer | **確信度**: High | **カテゴリ**: bug
+**ファイル**: `src/foo.ts:L42-50`
+**再現**: 未証明（回せず） — 依存が足りない（詳細: _repro.md の C-1）
+
+user が見つからないと null を返し、呼び出し側で落ちる。
+EOF
+    run_script "$R" --pr 38 --atlas-notes "$WORK/atlas-notes"
+    assert_eq "T-R17 exit 0" "0" "$(rc)"
+    assert_eq "T-R17 add が 2 回" "2" "$(add_count)"
+    out_s="$(add_opt 1 body)"
+    assert_contains "T-R17 1 件目は見出しの番号 C-2 で作る" "$out_s" "[C-2] 一覧の上限が無い"
+    assert_contains "T-R17 C-2 の body は詳細の段落" "$out_s" "件数に比例して全件を読む"
+    assert_not_contains "T-R17 C-2 の body に再現の行を入れない" "$out_s" "再現"
+    out_s="$(add_opt 2 body)"
+    assert_contains "T-R17 2 件目は見出しの番号 C-1 で作る" "$out_s" "[C-1] null を返す経路がある"
+    assert_contains "T-R17 C-1 の body は詳細の段落" "$out_s" "user が見つからないと null を返し"
+    assert_not_contains "T-R17 C-1 の body に再現の行を入れない" "$out_s" "回せず"
+    assert_eq "T-R17 C-2 の位置はファイルの行" "15" "$(add_opt 1 start-line)"
 }
 
 # python3 と /usr/bin/python3 が別物なら両方で全件を回す（3.9 で動くことの検証）
