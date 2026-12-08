@@ -18,6 +18,8 @@ orca・gh は叩かない（起動・後始末は Kaka が行う）。stdout に
   0 成功 / 1 欠け / 2 引数不正 / 3 書き出し先が既にある / 4 前提が成り立たない / 5 想定外
 理由は stderr に 1 行。gate・launch-check の欠けは 1 件ごとの行を stdout に出し、件数を stderr に出す。
 gate だけは、中で回す evidence-report.py check の rc が 0・1 以外なら、その rc（3=別のブランチ・4=前提）をそのまま返す。
+gate は、指示書と同じディレクトリにある、同じ worktree・ブランチで後に起こした指示書の印を範囲の終わりの候補にする
+（後の工程が足した節で、かけ直しの結論が変わらないため）。
 
 python3（mise）と /usr/bin/python3（3.9）の両方で動かす前提で書く。
 """
@@ -41,11 +43,15 @@ ER = os.path.join(HERE, "evidence-report.py")
 DEFAULT_TEMPLATES = "~/.claude/skills/brief/reference"
 
 # 工程の正しい順（Kaka の memory/dev-cycle.md の表）。review-plan は plan-lgtm の中で呼ばれ、指示書には書かない
-ORDER = ("ask", "design", "plan-lgtm", "implement", "review", "fix-lgtm-implement")
+ORDER = ("ask", "grill", "design", "plan-lgtm", "implement", "review", "fix-lgtm-implement")
+# 飛ばしてよい工程。並びに書けば節を求め、書かなくても途中の抜けにしない（今の ask,design を通すため）
+OPTIONAL = ("grill",)
 # PR が要る工程。PR の作成にオーナーの /create-pr が挟まるので、PR の前の工程と 1 枚の指示書でまたげない
 POST_PR = ("review", "fix-lgtm-implement")
 STEP_ARG = {
     "ask": "./tmp/context.md",
+    # grill は引数を省くと tmp/plan.md を先に読む（前の作業の計画を題材と取り違えないよう明示する）
+    "grill": "./tmp/context.md",
     "design": "./tmp/context.md",
     "plan-lgtm": "./tmp/plan.md",
     "implement": "./tmp/plan.md",
@@ -117,8 +123,9 @@ def check_steps(text):
             die(2, "引数: 工程が重なっている（{}）".format(ORDER[a]))
         if b < a:
             die(2, "引数: 工程の順が逆（{} の後に {}）".format(ORDER[a], ORDER[b]))
-        if b != a + 1:
-            die(2, "引数: 工程の途中の抜け（{} と {} の間の {}）".format(ORDER[a], ORDER[b], ", ".join(ORDER[a + 1:b])))
+        missing = [s for s in ORDER[a + 1:b] if s not in OPTIONAL]
+        if missing:
+            die(2, "引数: 工程の途中の抜け（{} と {} の間の {}）".format(ORDER[a], ORDER[b], ", ".join(missing)))
     post = [s in POST_PR for s in steps]
     if any(post) and not all(post):
         die(2, "引数: PR の前と後の工程をまたいでいる（{}）。PR の作成にオーナーの /create-pr が挟まるので、指示書を分ける".format(",".join(steps)))
@@ -591,7 +598,7 @@ def check_start(wt, steps, a, branch):
     """起動先の前提: 並びの先頭の工程が要る成果物（と PR の後ならブランチ・HEAD）が worktree にあるか"""
     first = steps[0]
     report = os.path.join(wt, "tmp", "report.md")
-    if first in ("ask", "design"):
+    if first in ("ask", "grill", "design"):
         if not os.path.isfile(os.path.join(wt, "tmp", "context.md")):
             die(4, "前提: {} から始めるのに tmp/context.md が無い（先に worker-spec.py context を回す）".format(first))
     elif first in ("plan-lgtm", "implement"):
@@ -651,7 +658,7 @@ def build_spec(steps, a, goals, dones, rules, mark):
     arg = lambda s: STEP_ARG.get(s, a.pr)
     proc = ["{}. `/{} {}`".format(i, s, arg(s)) for i, s in enumerate(steps, 1)]
     proc.append("- 上の工程を、書いた順にすべて通す。省かない・別のやり方で代えない・順を入れ替えない")
-    if steps[0] in ("ask", "design"):
+    if steps[0] in ("ask", "grill", "design"):
         proc.append("- 既知と質問は tmp/context.md にある")
     elif kind != "post":
         proc.append("- 計画は tmp/plan.md にある（前の工程の成果物）")
@@ -781,6 +788,38 @@ def parse_mark(marks):
     return steps, phase, since, since_hash, started, branch, wt
 
 
+def later_marks(spec, since, branch, wt):
+    """指示書と同じディレクトリの、同じ worktree・ブランチで since が大きい指示書の (since, since_hash)。
+    報告ファイルと合うかは check が照合する（合わなければ捨てる）。読めない・印の壊れたファイルは捨てる。
+    捨てると範囲の終わりが無くなり、今までの判定に倒れる（検査を弱めない）"""
+    me = os.path.realpath(spec)
+    d = os.path.dirname(me)
+    out = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(d, name)
+        if os.path.realpath(path) == me or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        marks = MARK.findall(text)
+        if not marks:
+            continue
+        try:
+            _s, _p, k, h, _t, b, w = parse_mark(marks)
+        except Stop:
+            continue
+        if w == wt and b == branch and int(k) > int(since):
+            out.append((k, h))
+    return out
+
+
 def cmd_gate(a):
     if not a.spec or not os.path.isfile(a.spec):
         die(4, "前提: 指示書が無い（{}）".format(a.spec))
@@ -800,6 +839,8 @@ def cmd_gate(a):
     kind = kind_of(steps)
     args = ["check", "--require", ",".join(steps), "--since", since, "--since-hash", since_hash, "--after", started,
             "--file", os.path.join(wt, "tmp", "report.md")]
+    for k, h in later_marks(a.spec, since, branch, wt):
+        args += ["--until", "{}:{}".format(k, h)]
     # 節があるだけでは承認を意味しない（plan-lgtm は中断のときも節を書く）。判定と対象の計画も見る
     for st, plan in (("plan-lgtm", "plan.md"), ("fix-lgtm-implement", "fix-plan.md")):
         if st in steps:
@@ -832,9 +873,13 @@ def cmd_gate(a):
         print(NEXT_IMPL)
         print("  python3 ~/.claude/scripts/worker-spec.py verify-spec --worktree {} --out <依頼文のパス>".format(shlex.quote(wt)))
     elif kind == "partial":
-        nxt = ORDER[ORDER.index(steps[-1]) + 1]
+        rest = ORDER[ORDER.index(steps[-1]) + 1:]
+        nxt = [s for s in rest if s not in OPTIONAL][0]
         print(NEXT_PARTIAL)
         print("  次の工程: {}（続きの指示書は --steps {} から始める）".format(nxt, nxt))
+        skipped = [s for s in rest[:rest.index(nxt)] if s in OPTIONAL]
+        for s in skipped:
+            print("  {} を挟むなら --steps {} から始める（{} は飛ばしてよい工程）".format(s, s, s))
     else:
         print(NEXT_POST)
     return 0

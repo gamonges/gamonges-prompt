@@ -202,11 +202,12 @@ run_all() {
     printf 'plan\n' >tmp/plan.md
     lgtm LGTM
     local s
-    for s in ask,design,plan-lgtm,implement design,plan-lgtm,implement plan-lgtm,implement implement ask ask,design design,plan-lgtm; do
+    for s in ask,design,plan-lgtm,implement design,plan-lgtm,implement plan-lgtm,implement implement ask ask,design design,plan-lgtm \
+        ask,grill,design ask,grill,design,plan-lgtm,implement grill grill,design ask,grill; do
         spec_pre "$s"
         assert_rc "並び $s を受ける rc=0" 0
     done
-    for s in foo review-plan design,ask ask,implement design,implement design,design "" implement,review " , "; do
+    for s in foo review-plan design,ask ask,implement design,implement design,design "" implement,review " , " grill,ask ask,grill,grill design,grill ask,plan-lgtm; do
         spec_pre "$s"
         assert_rc "並び「${s}」を拒む rc=2" 2
         assert_has "並び「${s}」を拒む 理由の語" "$ERR" "引数:"
@@ -214,12 +215,28 @@ run_all() {
     done
     # 拒む理由を腕ごとに区別する（後ろの腕が同じ rc=2 で拒んでも通ってしまわないように）
     local pair
-    for pair in "foo|知らない工程" "review-plan|知らない工程" "design,ask|順が逆" "design,design|重なっている" "|空の要素" " , |空の要素" "ask,implement|途中の抜け"; do
+    for pair in "foo|知らない工程" "review-plan|知らない工程" "design,ask|順が逆" "design,design|重なっている" "|空の要素" " , |空の要素" "ask,implement|途中の抜け" \
+        "grill,ask|順が逆" "ask,grill,grill|重なっている" "design,grill|順が逆" "ask,plan-lgtm|途中の抜け（ask と plan-lgtm の間の design）"; do
         spec_pre "${pair%%|*}"
         assert_has "並び「${pair%%|*}」を拒む理由" "$ERR" "${pair#*|}"
     done
     spec_pre implement,review
     assert_has "PR の前後をまたぐ理由" "$ERR" "PR の前と後"
+    # grill は飛ばしてよい工程なので、抜けの一覧に並べない
+    spec_pre ask,plan-lgtm
+    assert_not_has "途中の抜けに任意の grill を並べない" "$ERR" "grill"
+    # grill の指示書（C-8）: 工程に /grill ./tmp/context.md、印に grill
+    spec_pre ask,grill,design
+    T="$(cat "$SPEC")"
+    assert_has "spec grill 工程 2" "$T" "2. \`/grill ./tmp/context.md\`"
+    assert_has "spec grill 工程 3" "$T" "3. \`/design ./tmp/context.md\`"
+    assert_has "spec grill 印" "$T" "<!-- worker-spec: steps=ask,grill,design phase=pre-pr "
+    spec_pre grill
+    assert_has "spec grill から 既知" "$(cat "$SPEC")" "既知と質問は tmp/context.md にある"
+    rm tmp/context.md
+    spec_pre grill,design
+    assert_rc "spec grill から context.md が無い rc=4" 4
+    assert_has "spec grill から context.md が無い 理由" "$ERR" "grill から始めるのに tmp/context.md が無い"
 
     # ---------------------------------------------------- spec の出力（PR の前・implement で終わる）（C-8・C-11）
     new_repo || return; rules
@@ -817,6 +834,7 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     # F-10: 途中で終わる並びの次の一手の 2 行目
     ws gate --spec "$SP_OLD"
     assert_has "gate 前で終わる 次の工程の行" "$OUT" "次の工程: design（続きの指示書は --steps design から始める）"
+    assert_has "gate ask で終わる grill の案内" "$OUT" "grill を挟むなら --steps grill から始める"
     assert_not_has "gate 前で終わる 省略記号を出さない" "$OUT" "…"
     # F-6: spec は detached では書かない
     git checkout -q --detach
@@ -904,6 +922,144 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     assert_rc "gate 検査の間にブランチが変わった rc=4" 4
     assert_has "gate 検査の間にブランチが変わった 理由" "$OUT" "検査の間に"
     git checkout -q feat/x
+
+    # ---------------------------------------------------- gate と grill（C-9・C-10）
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    spec_pre ask,grill,design
+    local SP_G="$SPEC"
+    ok_append ask
+    ok_append design
+    ws gate --spec "$SP_G"
+    assert_rc "gate grill を並びに書いて節が無い rc=1" 1
+    assert_has "gate grill の節が無い 理由" "$OUT" "工程 grill の節が無い"
+    ok_append grill
+    ws gate --spec "$SP_G"
+    assert_rc "gate grill の節がそろう rc=0" 0
+    assert_has "gate grill の後の次の工程" "$OUT" "次の工程: plan-lgtm（続きの指示書は --steps plan-lgtm から始める）"
+    spec_pre grill
+    local SP_G1="$SPEC"
+    ok_append grill
+    ws gate --spec "$SP_G1"
+    assert_rc "gate grill で終わる rc=0" 0
+    assert_has "gate grill で終わる 次の工程" "$OUT" "次の工程: design（続きの指示書は --steps design から始める）"
+    assert_not_has "gate grill で終わる grill の案内を出さない" "$OUT" "grill を挟むなら"
+    # grill を書かない並びは、grill の節の有無で結論が変わらない
+    spec_pre ask,design
+    local SP_NG="$SPEC"
+    ok_append ask
+    ok_append design
+    ws gate --spec "$SP_NG"
+    assert_rc "gate grill を書かない並び grill の節なし rc=0" 0
+    ok_append grill
+    ws gate --spec "$SP_NG"
+    assert_rc "gate grill を書かない並び grill の節あり rc=0" 0
+
+    # ---------------------------------------------------- かけ直し（次の指示書の印で範囲を閉じる。C-6・C-7）
+    # 再現（review-critical-repro）: PR の前の指示書が通った後、PR の後の fix が tmp/fix-plan.md の plan-lgtm の節を足す
+    new_repo || return; rules
+    git init -q --bare "$BASE/origin$N.git"
+    git remote add origin "$BASE/origin$N.git"
+    git push -q origin feat/x 2>/dev/null
+    printf 'q\n' >tmp/context.md
+    local D="$BASE/specs-regate$N"
+    mkdir -p "$D"
+    SPEC="$D/a.md"
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps design,plan-lgtm,implement --rules-dir "$RULES" --repo demo
+    local SP_A="$SPEC"
+    ok_append design
+    printf 'plan\n' >tmp/plan.md
+    lgtm LGTM
+    ok_append implement
+    ws gate --spec "$SP_A"
+    assert_rc "かけ直し 起動の後の gate rc=0" 0
+    H="$(git rev-parse HEAD)"
+    local line; line="$("$PY" "$ER" range)"
+    er append --skill verify --head "$H" --range "${line%% *}" --range-hash "${line##* }" \
+        --verdict PASS --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+    SPEC="$D/b.md"
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review,fix-lgtm-implement --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
+    assert_rc "かけ直し PR の後の指示書 rc=0" 0
+    local SP_B="$SPEC"
+    er append --skill review --artifact a.txt --head "$H" --cmd "echo ok" --rc 0 --claim "[Read] x" --unverified なし
+    printf 'fix\n' >tmp/fix-plan.md
+    fli tmp/fix-plan.md
+    ws gate --spec "$SP_A"
+    assert_rc "regression かけ直し 後の fix の plan-lgtm を数えない rc=0" 0
+    assert_not_has "regression かけ直し 対象の計画の欠けが無い" "$OUT" "対象の計画"
+    assert_has "regression かけ直し 次の一手" "$OUT" "$NEXT_IMPL"
+    # 弱めない: 次の指示書の無いディレクトリでは今と同じ判定
+    local L="$BASE/specs-lone$N"
+    mkdir -p "$L"; cp "$SP_A" "$L/a.md"
+    ws gate --spec "$L/a.md"
+    assert_rc "かけ直し 次の指示書が無ければ今と同じ rc=1" 1
+    assert_has "かけ直し 次の指示書が無い 理由" "$OUT" "plan-lgtm の対象の計画が tmp/fix-plan.md（tmp/plan.md のはず）"
+    # 候補にしない次の指示書（1 つずつ崩す。どれも今と同じ rc=1 で、gate は rc=2 にならない）
+    local pair2 X
+    local BADH; BADH="$(printf '%064d' 0)"
+    for pair2 in "別の worktree|s# worktree=[^ ]*# worktree=$BASE/other#" "別のブランチ|s# branch=[^ ]*# branch=feat/other#" \
+        "hash が合わない|s#since_hash=[0-9a-f]*#since_hash=$BADH#" "since_hash が壊れた|s#since_hash=[0-9a-f]*#since_hash=xyz#" \
+        "phase が壊れた|s#phase=post-pr#phase=pre-pr#" "since が整数でない|s#since=[0-9]* #since=x #" \
+        "started が壊れた|s#started=[^ ]*#started=きのう#"; do
+        X="$BASE/specs-x$N-${#pair2}"
+        rm -rf "$X"; mkdir -p "$X"
+        cp "$SP_A" "$X/a.md"
+        sed -e "${pair2#*|}" "$SP_B" >"$X/b.md"
+        if cmp -s "$SP_B" "$X/b.md"; then fail "かけ直し ${pair2%%|*} の写しが崩れていない"; fi
+        ws gate --spec "$X/a.md"
+        assert_rc "かけ直し ${pair2%%|*} は候補にしない rc=1" 1
+        assert_has "かけ直し ${pair2%%|*} 理由" "$OUT" "plan-lgtm の対象の計画が tmp/fix-plan.md"
+    done
+    # since が同じ指示書（回し直しで節が増えていない）は候補にしない
+    X="$BASE/specs-same$N"; mkdir -p "$X"
+    cp "$SP_A" "$X/a.md"; cp "$SP_A" "$X/a2.md"
+    ws gate --spec "$X/a.md"
+    assert_rc "かけ直し since が同じ指示書は候補にしない rc=1" 1
+    # 印の無いファイル・読めないファイル・ディレクトリが同じ場所にあっても落ちない。拡張子は問わない（.txt）
+    X="$BASE/specs-mixed$N"; mkdir -p "$X/sub"
+    cp "$SP_A" "$X/a.md"; cp "$SP_B" "$X/b.txt"
+    printf '## 目標\n印の無い依頼文\n' >"$X/verify.md"
+    printf 'x\n' >"$X/locked.md"; chmod 000 "$X/locked.md"
+    printf '\377\376\n' >"$X/binary.md"
+    ws gate --spec "$X/a.md"
+    assert_rc "かけ直し 印の無い・読めないファイルと .txt の次の指示書 rc=0" 0
+    chmod 600 "$X/locked.md"
+    # 一覧できないディレクトリ（実行権だけ）では候補を探せず、今と同じ判定
+    X="$BASE/specs-nolist$N"; mkdir -p "$X"
+    cp "$SP_A" "$X/a.md"; cp "$SP_B" "$X/b.md"
+    chmod 311 "$X"
+    ws gate --spec "$X/a.md"
+    assert_rc "かけ直し 一覧できないディレクトリは今と同じ rc=1" 1
+    assert_has "かけ直し 一覧できないディレクトリ 理由" "$OUT" "plan-lgtm の対象の計画が tmp/fix-plan.md"
+    chmod 755 "$X"
+    # PR の後の 2 巡目（AC-5）: 1 巡目の指示書のかけ直しは、2 巡目の別の計画の節で変わらない
+    git push -q origin feat/x 2>/dev/null
+    ws gate --spec "$SP_B"
+    assert_rc "2 巡目 1 巡目の指示書 rc=0" 0
+    SPEC="$D/c.md"
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review,fix-lgtm-implement --pr 61 --pr-branch feat/x --pr-head "$H" --rules-dir "$RULES" --repo demo
+    assert_rc "2 巡目 段 P を回し直さずに指示書を作れる rc=0" 0
+    printf 'other\n' >tmp/other-plan.md
+    fli tmp/other-plan.md
+    ws gate --spec "$SP_B"
+    assert_rc "regression 2 巡目の別の計画の節で 1 巡目のかけ直しが変わらない rc=0" 0
+    # Decision 2: 範囲の後ろの同じ計画の要修正は隠さない（次の指示書を先に作っても）
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    D="$BASE/specs-d2$N"; mkdir -p "$D"
+    SPEC="$D/a.md"
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps design,plan-lgtm --rules-dir "$RULES" --repo demo
+    SP_A="$SPEC"
+    ok_append design
+    printf 'plan\n' >tmp/plan.md
+    lgtm LGTM
+    SPEC="$D/b.md"
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps implement --rules-dir "$RULES" --repo demo
+    assert_rc "Decision 2 次の指示書を先に作る rc=0" 0
+    lgtm 要修正
+    ws gate --spec "$SP_A"
+    assert_rc "Decision 2 範囲の後ろの同じ計画の要修正は隠さない rc=1" 1
+    assert_has "Decision 2 理由" "$OUT" "plan-lgtm の判定が LGTM でない（要修正）"
 
     # ---------------------------------------------------- orca・gh を叩かない（C-20）
     if [[ ! -s "$CALLS" ]]; then pass "orca・gh を叩かない"; else fail "orca・gh を叩いた: $(cat "$CALLS")"; fi
@@ -1323,6 +1479,10 @@ wiring() {
     assert_has "worker-launch の禁止事項に push を書かない" "$T" "push の行を書かない"
     assert_has "worker-launch が起動の検査（launch-check）を書く" "$T" "worker-spec.py launch-check --spec-file"
     assert_has "worker-launch が PR の後の段 P の前提（--verify-pr）を書く" "$T" "check --verify-pr"
+    assert_has "worker-launch が並びの順に grill を書く" "$T" "ask → grill → design"
+    assert_has "worker-launch が次の指示書の印で範囲を閉じることを書く" "$T" "--until <since>:<since_hash>"
+    assert_has "worker-launch が指示書の置き場所を書く" "$T" "指示書は 1 か所のディレクトリに置き"
+    assert_has "report.md が check の --until を書く" "$(cat "$RP")" "[--until <k2>:<h2>]"
     # 試作の行が指す正典（D-5・D-6）と、完了条件の 4 問目（D-10 K-c）
     if [[ -f "$TPL/prototype.md" ]]; then pass "prototype.md がある"; else fail "prototype.md が無い"; fi
     # 語は他の行にも出るので、行で縛る（1 か所を消したら落ちるように）

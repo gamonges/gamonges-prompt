@@ -36,14 +36,14 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 
 | 並びの先頭 | 起こす worktree | spec が確かめること |
 |---|---|---|
-| ask・design | 新しく作る（`orca worktree create --repo … --name … [--base-branch …] --json`。`--agent` は付けない） | `tmp/context.md` がある（下の 2 で書く） |
+| ask・grill・design | 新しく作る（`orca worktree create --repo … --name … [--base-branch …] --json`。`--agent` は付けない） | `tmp/context.md` がある（下の 2 で書く） |
 | plan-lgtm | 前の工程を回した worktree | `tmp/plan.md` がある |
 | implement | 前の工程を回した worktree | `tmp/plan.md` があり、今の計画に plan-lgtm の LGTM がある。implement を回し直すなら plan-lgtm から（`--steps plan-lgtm,implement`。implement が計画のチェックボックスを書き換えるので、LGTM の hash と合わなくなる） |
 | review・fix-lgtm-implement（PR の後） | PR のブランチの worktree | ブランチが `--pr-branch`、HEAD が `--pr-head` と同じ（`gh pr view <番号> --json headRefOid --jq .headRefOid` で取って渡す）。報告ファイルの段 P の PASS が今の HEAD に届いている（`evidence-report.py check --verify-pr`。段 P の後の最初の節が無ければ HEAD が同じ、review ならその節の HEAD が段 P の HEAD と同じで、段 P の HEAD が今の HEAD の祖先。段 P を飛ばした PR の後の指示書は作らない） |
 
-工程の並びは、正しい順（ask → design → plan-lgtm → implement → review → fix-lgtm-implement）の中で途中を抜かない並びだけを書ける。先頭から始めなくても、途中で切ってもよい。PR の前（implement まで）と後（review から）はまたげない（PR の作成にオーナーの /create-pr が挟まるため）。
+工程の並びは、正しい順（ask → grill → design → plan-lgtm → implement → review → fix-lgtm-implement）の中で途中を抜かない並びだけを書ける。grill だけは飛ばしてよい工程で、`ask,design` も `ask,grill,design` も書ける（書いたときだけ gate が grill の節を求める）。先頭から始めなくても、途中で切ってもよい。PR の前（implement まで）と後（review から）はまたげない（PR の作成にオーナーの /create-pr が挟まるため）。
 
-## 2. context.md を書く（ask・design から始めるとき）
+## 2. context.md を書く（ask・grill・design から始めるとき）
 
 ```
 python3 ~/.claude/scripts/worker-spec.py context --worktree <worktree> --mode <concept|implement|refactor|bug> \
@@ -94,6 +94,7 @@ python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指�
 ```
 
 - 指示書の置き場は Kaka の持ち物（例: `~/.orca/bots/new-bot/worker-specs/<名前>.md`）。worker の worktree の中には書けない（rc=2。worker が書き換えないため）。`tmp/` の下にも置かない（frontmatter が無く、knowledge.py の lint が欠けと数える）
+- 指示書は 1 か所のディレクトリに置き、次の指示書は前の指示書の gate が rc=0 になってから作る（4 の gate が、同じディレクトリの次の指示書の印で範囲を閉じるため）
 - 指示書は目標・完了条件・工程・禁止事項の 4 節だけを持つ（雛形は `./worker-request.md`）。工程の行は引数つき（`/design ./tmp/context.md` など）、完了条件と push の禁止は並びから CLI が足す
 - 工程の節には、試作の行が常に入る（正典は `./prototype.md`。実験で決められる選択は使い捨ての worktree の subagent で試作して推してよく、試作の中の選択は聞かずに進めてよい）。worker の前置きは subagent を task が求めたときだけ許すので、この行が許可になる。判断の行（聞いて返事を待つ）はその後にそのまま残る
 - 完了条件の 4 問目: 結果の正しさを示すもの（エージェントでも人でもない判定。テスト・実測・外部の判定など。`/sharpen` の 4 問の 4 問目）を思いついたときだけ `--done` に書く。4 問を Kaka が毎回通すことはしない（worker の ask が毎回当てる）
@@ -116,7 +117,7 @@ python3 ~/.claude/scripts/worker-spec.py gate --spec <指示書>
 ```
 
 - 指示書の印の行を読み、`evidence-report.py check --require <工程> --since <since> --since-hash <since_hash> --after <started>` を回す。印が無い・壊れた指示書は rc=2（空の工程の一覧で素通りしない）
-- 工程は、起動の後の節（節 since+1 以降で、見出しの時刻が started 以降）だけで数える。節 1〜since が起動時と違えば（報告ファイルが差し替えられた）rc=4。報告ファイルの無い起動で昔の報告ファイルを戻されても、その節は数えない
+- 工程は、起動の後の節（節 since+1 以降で、見出しの時刻が started 以降）だけで数える。同じディレクトリに、同じ worktree・ブランチで後に起こした指示書（since が大きい）があれば、その since を `--until <since>:<since_hash>` で渡し、check は節 1〜since が今の報告ファイルと合う候補の最小で範囲を閉じる（PR の後の fix などが足した節で、かけ直しの結論が変わらないため。合わない候補・印の壊れた指示書は捨て、終わり無しの今までの判定に倒れる）。承認の判定（`--require-lgtm`）だけは、範囲の後ろの同じ工程・同じ対象の計画の節も数える（隠すのは別の計画の節だけ）。節 1〜since が起動時と違えば（報告ファイルが差し替えられた）rc=4。報告ファイルの無い起動で昔の報告ファイルを戻されても、その節は数えない
 - 工程に plan-lgtm・fix-lgtm-implement があれば `--require-lgtm` も付け、最後のその工程の節の判定が LGTM で、対象の計画が `tmp/plan.md`・`tmp/fix-plan.md` であることを求める（plan-lgtm は中断のときも要修正・要再設計で節を書くので、節があるだけでは承認を意味しない）
 - worktree のブランチが印の branch と違えば rc=4（起動の後に切り替えた）。検査の間にブランチか HEAD が変わっても rc=4
 - implement で終わる並びと PR の後の並びでは、未コミットの変更と未追跡のファイルも見る。PR の後は `--remote` で push したかも見る
@@ -126,7 +127,7 @@ python3 ~/.claude/scripts/worker-spec.py gate --spec <指示書>
 | 最後の工程 | 次の一手（gate の stdout） |
 |---|---|
 | implement（PR の前） | 次の一手: 段 P。worker-spec.py verify-spec で依頼文を作り、出たコマンドで検証役を起こす |
-| implement より前（PR の前） | 次の一手: 同じ worktree で、続きの工程の指示書を作る（2 行目に「次の工程: <名前>」が出る。続きの指示書の `--steps` はその工程から始める） |
+| implement より前（PR の前） | 次の一手: 同じ worktree で、続きの工程の指示書を作る（2 行目に「次の工程: <名前>」が出る。続きの指示書の `--steps` はその工程から始める。ask で終わると 3 行目に「grill を挟むなら --steps grill から始める」が出る） |
 | review・fix-lgtm-implement（PR の後） | 次の一手: 段 P は無い。PR への反映（push 済み）をオーナーに伝える |
 
 ## 5. 段 P

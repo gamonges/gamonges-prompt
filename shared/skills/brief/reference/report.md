@@ -34,7 +34,7 @@ python3 ~/.claude/scripts/evidence-report.py hash --plan <計画>         # 計�
 python3 ~/.claude/scripts/evidence-report.py range                     # 今の節の数 k と節 1〜k の hash（段 P の検証役が最初に取る）
 python3 ~/.claude/scripts/evidence-report.py verdict --skill review-plan --plan <計画> --run <実行 ID> [--plan-hash <控えた hash>]
 python3 ~/.claude/scripts/evidence-report.py verdict --skill plan-lgtm --plan <計画> [--plan-hash <控えた hash>] [--after <ISO 8601（時差つき。末尾の Z も可）>]
-python3 ~/.claude/scripts/evidence-report.py check [--require a,b] [--since <k> [--since-hash <h>]] [--after <ISO 8601>] [--require-lgtm <工程>=<計画>]… [--verify] [--verify-pr] [--remote]
+python3 ~/.claude/scripts/evidence-report.py check [--require a,b] [--since <k> [--since-hash <h>] [--until <k2>:<h2>]…] [--after <ISO 8601>] [--require-lgtm <工程>=<計画>]… [--verify] [--verify-pr] [--remote]
 python3 ~/.claude/scripts/evidence-report.py rotate                     # 退避して新しいパスを 1 行
 ```
 
@@ -130,7 +130,7 @@ branch: <ブランチ>
 
 `check` は節の形（見出し・欄・成果物の実在・終了コードの有無・照合度ラベル）を見る。中身が正しいかは見ない。
 
-- Kaka の worker の報告を受けたとき: `worker-spec.py gate --spec <指示書>`（指示書に書いた工程の節が、起動の後の節にすべてあるか。中で `check --require <工程> --since <起動時の節の数> --since-hash <その範囲の hash> --after <起動の時刻>` を回し、工程に plan-lgtm・fix-lgtm-implement があれば `--require-lgtm` を、PR の後の並びなら `--remote` も付ける。`--since <k>` は工程を節 k+1 以降だけで数え、形の検査は全節に当てる。`--since-hash <h>` は節 1〜k の hash が控えと違えば rc=4（差し替え）。`--after <時刻>` は見出しの時刻がそれより前の節を工程に数えない（同じ秒は数える）。`--require-lgtm <工程>=<計画>` は、範囲の最後のその工程（plan-lgtm・fix-lgtm-implement）の節の判定が LGTM で、対象の計画が渡したパスであることを求める。手順は `./worker-launch.md`）
+- Kaka の worker の報告を受けたとき: `worker-spec.py gate --spec <指示書>`（指示書に書いた工程の節が、起動の後の節にすべてあるか。中で `check --require <工程> --since <起動時の節の数> --since-hash <その範囲の hash> --after <起動の時刻>` を回し、工程に plan-lgtm・fix-lgtm-implement があれば `--require-lgtm` を、PR の後の並びなら `--remote` も付ける。`--since <k>` は工程を節 k+1 以降だけで数え、形の検査は全節に当てる。`--since-hash <h>` は節 1〜k の hash が控えと違えば rc=4（差し替え）。`--after <時刻>` は見出しの時刻がそれより前の節を工程に数えない（同じ秒は数える）。`--until <k2>:<h2>` は範囲の終わりの候補（gate が、同じディレクトリで後に起こした指示書の印から渡す）で、節 1〜k2 の hash が合い k2 が since より大きい候補の最小で範囲を閉じる（合わない候補は捨てる。形が壊れていれば rc=2）。`--require-lgtm <工程>=<計画>` は、範囲の最後のその工程（plan-lgtm・fix-lgtm-implement）の節の判定が LGTM で、対象の計画が渡したパスであることを求める（範囲を閉じたときは、範囲の後ろの同じ工程・同じ計画の節も数える）。手順は `./worker-launch.md`）
 - `/create-pr`: `check`（要約なし。必須の工程は指定しない）と、PR を作る前の `check --remote`（ローカルの HEAD とリモートのブランチの head の一致）
 
 ## 段 P（別の検証役が中身を確かめる）

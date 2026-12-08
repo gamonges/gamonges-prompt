@@ -746,6 +746,87 @@ for _ in range(100):
     assert_rc "remote ls-remote の失敗 rc=4" 4
 }
 
+# ============================================================ --until（次の指示書の印で範囲を閉じる）
+
+# 節 1〜K に tmp/plan.md の plan-lgtm（LGTM）、その後ろに PR の後の fix の中の tmp/fix-plan.md の plan-lgtm（LGTM）。
+# gate のかけ直しが後ろの節を拾って「対象の計画が tmp/fix-plan.md」で落ちた形（review-critical-repro の報告ファイル）
+run_until() {
+    new_repo || return
+    printf 'plan\n' >tmp/plan.md
+    ok_append design
+    rng tmp/report.md
+    local K1="$RK" H1="$RH"
+    pl_section LGTM
+    ok_append implement
+    rng tmp/report.md
+    local K="$RK" H="$RH"
+    printf 'fix\n' >tmp/fix-plan.md
+    # 範囲の後ろの節だけが持つ成果物（b.txt）。形の検査が範囲の後ろにも当たるかを、これだけを消して確かめる
+    echo b >b.txt; git add b.txt; git commit -q -m b
+    er append --skill review --artifact b.txt --cmd "echo ok" --rc 0 --claim "[Read] b.txt がある（b.txt:L1）" --unverified なし
+    pl_section LGTM tmp/fix-plan.md
+    er check --require design,plan-lgtm,implement --since 0 --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "until なしは後ろの別の計画の節を拾う rc=1" 1
+    assert_has "until なし 理由" "$OUT" "plan-lgtm の対象の計画が tmp/fix-plan.md（tmp/plan.md のはず）"
+    er check --require design,plan-lgtm,implement --since 0 --until "$K:$H" --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "regression until で閉じると後ろの別の計画の節を数えない rc=0" 0
+    # 工程の有無も閉じた範囲で数える（review は範囲の後ろにだけある）
+    er check --require review --since 0 --until "$K:$H"
+    assert_rc "until 範囲の後ろにだけある工程は数えない rc=1" 1
+    assert_has "until 範囲の後ろにだけある工程 理由" "$OUT" "工程 review の節が無い"
+    # 合わない候補は捨てる（終わり無し＝今と同じ判定）
+    local BADH; BADH="$(printf '%064d' 0)"
+    er check --require design,plan-lgtm,implement --since 0 --until "$K:$BADH" --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "until hash の合わない候補は捨てる rc=1" 1
+    assert_has "until hash の合わない候補 理由" "$OUT" "tmp/fix-plan.md（tmp/plan.md のはず）"
+    er check --require design,plan-lgtm,implement --since 0 --until "99:$H" --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "until 節の数より大きい候補は捨てる rc=1" 1
+    er check --require design --since "$K" --since-hash "$H" --until "$K:$H"
+    assert_rc "until since 以下の候補は捨てる（範囲を空にしない）rc=1" 1
+    assert_has "until since 以下の候補 理由" "$OUT" "工程 design の節が無い"
+    er check --require review --since "$K" --since-hash "$H" --until "$K:$H"
+    assert_rc "until since と同じ候補は捨てて後ろを数える rc=0" 0
+    # 候補が複数: 合わない小さい候補と合う大きい候補は、合う方で閉じる
+    rng tmp/report.md
+    local K2="$RK" H2="$RH"
+    er check --require design,plan-lgtm,implement --since 0 --until "1:$BADH" --until "$K:$H" --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "until 合わない小さい候補と合う大きい候補 rc=0" 0
+    # 合う候補 2 つは小さい方で閉じる（review は小さい方と大きい方の間にだけある）
+    er check --require review --since 0 --until "$K2:$H2" --until "$K:$H"
+    assert_rc "until 合う候補 2 つは小さい方で閉じる rc=1" 1
+    assert_has "until 合う候補 2 つ 理由" "$OUT" "工程 review の節が無い"
+    er check --require review --since 0 --until "$K2:$H2"
+    assert_rc "until 大きい候補だけなら間の工程を数える rc=0" 0
+    # Decision 2: 範囲の後ろの同じ計画の要修正は、閉じても承認の判定に数える
+    pl_section 要修正
+    er check --require plan-lgtm --since 0 --until "$K:$H" --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "until 範囲の後ろの同じ計画の要修正は数える rc=1" 1
+    assert_has "until 範囲の後ろの同じ計画の要修正 理由" "$OUT" "plan-lgtm の判定が LGTM でない（要修正）"
+    pl_section LGTM
+    er check --require plan-lgtm --since 0 --until "$K:$H" --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "until 範囲の後ろの同じ計画の LGTM が最後なら rc=0" 0
+    # 後ろの同じ計画の節は承認の判定にだけ数え、工程の有無には数えない
+    er check --require plan-lgtm --since 0 --until "$K1:$H1" --require-lgtm plan-lgtm=tmp/plan.md
+    assert_rc "until 範囲の中に節が無い工程は後ろの同じ計画の節で埋めない rc=1" 1
+    assert_has "until 範囲の中に節が無い工程 理由" "$OUT" "工程 plan-lgtm の節が無い"
+    # 形の検査は閉じても全節に当てる（範囲の後ろの節だけが持つ成果物が消えた）
+    git rm -q b.txt
+    er check --since 0 --until "$K:$H"
+    assert_rc "until 閉じても形の検査は範囲の後ろの節にも当てる rc=1" 1
+    assert_has "until 形の検査 理由" "$OUT" "成果物 b.txt が無い"
+    git checkout -q HEAD -- b.txt
+    # 形の不正は rc=2
+    local v
+    for v in "$K" "x:$H" "$K:abc" ":$H" "$K:"; do
+        er check --since 0 --until "$v"
+        assert_rc "until 形の不正（${v}）rc=2" 2
+        assert_has "until 形の不正（${v}）理由" "$ERR" "--until"
+    done
+    er check --until "$K:$H"
+    assert_rc "until は --since と一緒に渡す rc=2" 2
+    assert_has "until --since なし 理由" "$ERR" "--until は --since と一緒に渡す"
+}
+
 # ============================================================ 修正（PR #60 のレビュー）
 
 # vp_pass: implement の節（echo ok）を書き、今の HEAD で段 P の PASS を足す（cwd の repo）
@@ -1286,6 +1367,7 @@ for PY in "${PYS[@]}"; do
     run_all
     run_fix
     run_verify_pr
+    run_until
     cd "$REPO_ROOT" || exit 1
 done
 LABEL=""
