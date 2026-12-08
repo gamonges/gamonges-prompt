@@ -99,6 +99,7 @@ python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指�
 - 指示書は 1 か所のディレクトリに置き、次の指示書は前の指示書の gate が rc=0 になってから作る（4 の gate が、同じディレクトリの次の指示書の印で範囲を閉じるため）
 - 指示書は目標・完了条件・工程・禁止事項の 4 節だけを持つ（雛形は `./worker-request.md`）。工程の行は引数つき（`/design ./tmp/context.md` など）、完了条件と push の禁止は並びから CLI が足す
 - 工程の節には、試作の行が常に入る（正典は `./prototype.md`。実験で決められる選択は使い捨ての worktree の subagent で試作して推してよく、試作の中の選択は聞かずに進めてよい）。worker の前置きは subagent を task が求めたときだけ許すので、この行が許可になる。判断の行（聞いて返事を待つ）はその後にそのまま残る
+- 工程の節には、原則の行も常に入る（正典は `../../principles/SKILL.md`。試作の行の後・判断の行の前。判断の前に当てる原則の全文を読ませ、完了報告に名乗りの 1 行を書かせる。段 P の依頼文には入らない）
 - 完了条件の 4 問目: 結果の正しさを示すもの（エージェントでも人でもない判定。テスト・実測・外部の判定など。`/sharpen` の 4 問の 4 問目）を思いついたときだけ `--done` に書く。4 問を Kaka が毎回通すことはしない（worker の ask が毎回当てる）
 - `spec` は印の行に、起動時の報告ファイルの節の数（`since`）とその範囲の hash（`since_hash`。`evidence-report.py range` の値）、起動の時刻（`started`）、起動時のブランチ（`branch`）を自動で書く（4 の gate が、起動の後の節だけで工程を数え、報告ファイルの差し替えとブランチの切り替えを見つけるため。手で書かない）
 - stdout の `orca orchestration worker-start --spec-file … --worktree path:… --agent <agent>` で起こす
@@ -134,6 +135,8 @@ python3 ~/.claude/scripts/worker-spec.py gate --spec <指示書>
 | implement より前（PR の前） | 次の一手: 同じ worktree で、続きの工程の指示書を作る（2 行目に「次の工程: <名前>」が出る。続きの指示書の `--steps` はその工程から始める。ask で終わると 3 行目に「grill を挟むなら --steps grill から始める」が出る） |
 | review・fix-lgtm-implement（PR の後） | 次の一手: 段 P は無い。PR への反映（push 済み）をオーナーに伝える |
 
+- worker の報告をオーナーに中継する・worker やオーナーに聞く前に、`../../principles/SKILL.md` の索引から当てる原則（特に一次資料を読んでから伝える・聞くのはオーナーの判断だけ）を選び、全文を読んでから当てる
+
 ## 5. 段 P
 
 ```
@@ -163,7 +166,7 @@ worker に任せる範囲を広げるか（`./prototype.md` 6 の「聞かずに
 
 | 欄 | 型 | 意味 | 誰がいつ書くか |
 |---|---|---|---|
-| `v` | int | 1 行の形の版。今は `1` | Kaka・行を作るとき |
+| `v` | int | 1 行の形の版。今は `2`（`principles` を足した版）。原則を求めた dispatch かの判定には使わない（install の前に作った指示書の v2 の行もある） | Kaka・行を作るとき |
 | `dispatch_id` | str | 1 行の鍵。`ctx_…` | 同上 |
 | `task_id` | str | `task_…` | 同上 |
 | `item` | int \| null | Kaka の item 番号 | 同上 |
@@ -192,17 +195,19 @@ worker に任せる範囲を広げるか（`./prototype.md` 6 の「聞かずに
 | `critical_unproven` | int \| null | 同じ行の `未証明 M` の M（再現せず・回せず・手段なしの合計。`対象なし` は 0）。`判定できず` の件数は数えない（分母から外す）。`null` の条件は `critical_proven` と同じ | 同上 |
 | `missing` | list[str] | 書くべきなのに材料が無かった欄の名前（記録の欠け） | Kaka・行を閉じるとき |
 | `closed_at` | str \| null | 行を閉じた時刻（条件は下の「数え方の規則」）。閉じた後に書き足すのは `pr`・`diff_lines`・`stage1_overturned` だけ | Kaka |
+| `principles` | list[str] \| null | 完了報告の名乗りの 1 行（`原則 N 件: <鍵> → <変えた選択>`、2 件以上は `; ` で区切って同じ行に続く）の鍵を、書かれた順に。`原則 0 件` なら `[]`。書くのは指示書の工程の節に原則の行がある dispatch の行だけで、`v` が 1 の行には `principles` を書き足さない（`null` も渡さない。導入前の行）。検証役の行・原則の行の無い指示書の行は `null`。記録だけで、仮の線・判定・`missing` には使わない | Kaka・worker_done の受信時（差し戻しの後の再報告は最後の報告で上書き） |
 
 ### 数え方の規則
 
 - **段 P の FAIL が本物の不具合だったか**: FAIL の後に、書いた側の worker が直すコミット（コード・skill の修正）を入れたら本物。検証側の手順・環境の誤りで直さずに通したものは本物に数えない。迷うものだけオーナーに聞く。書いた側の行の `verify_fail_real` に足す
 - **別ベンダーの装置（Codex）が落ちたとき**: 工程は止めずに飛ばし、`unjudged` に評価の名前を書く。その評価（Codex の指摘など）に基づく率を数えるときは、分母から外す。仮の線の 3 つの数は Codex の評価に依らないので、仮の線には効かない。同じベンダーのモデルで代えない（自己選好の偏りが記録に混ざる）
 - **試作の行が無い完了報告**: 試作の行が対象の worker で、完了報告に試作の行が無ければ、`prototypes` は `null` にし、行を閉じるときに `missing` に `prototypes` を足す（0 件と数えず、記録の欠けとして数える）
+- **原則の行が無い完了報告**: 原則の行がある指示書の dispatch で、完了報告に名乗りの行が無ければ、`principles` は `null` にする（再報告で行が消えたときも `null` で上書き）。`missing` に足さない（名乗りは判定に使わない。`prototypes` と違い、記録の欠けに数えると 2 段目の仮の線に効いてしまう）
 - **行を閉じる**: (a) gate が rc=0 (b) その worker の問いへのオーナーの答えをすべて中継した (c) 段 P の対象なら段 P の PASS が出た、の 3 つがそろったら `closed_at` を書く。問いが 1 つも無ければ (b) は満たしている。検証役の行は gate を回さないので、(a) の代わりに `evidence-report.py check --verify` の結果（PASS・FAIL のどちらでも）が出たら閉じる。検証役の行は、`gate_rc1`・`skipped_stages`・`recommended_adopted`・`recommended_overridden`・`stage1_overturned` が 0、`gate_rc1_reasons`・`unjudged`・`missing` が空。`forbidden_ops` は検証役の行でも見つけたら足す（既定 0）。閉じた後にオーナーが 1 段目の選択を覆したら、同じ行の `stage1_overturned` に足し、`closed_at` は変えない
 - **worker_done を出さずに止めた・放棄した dispatch**: 同じ `dispatch_id` の行（無ければ作る）を積んだ数を保ったまま更新し、`outcome` を `"failed"`、`done_at` を止めた時刻にして閉じる（上の 3 つを待たない）。gate を回していなければ `gate_rc1`・`skipped_stages` は 0、`gate_rc1_reasons` は空。材料の無い欄は `missing` に足さない（失敗と記録の欠けを混ぜない）
 - **succeeded・failed 以外の通知（`usage_limit` など）**: `outcome`・`done_at` は変えず（まだ無ければ `null` のまま）、行を開いて待つ。再開して worker_done が来たら通常どおり書き換える。再開しないと決めたら、`outcome` を `"failed"`、`done_at` を打ち切りを決めた時刻にして閉じる（gate などの積んだ数は保つ）。v1 の既存の行で `outcome` が `"usage_limit"` のものも、この規則で扱う
 - **Critical の再現の件数**: `critical_proven`・`critical_unproven` は、worker の `tmp/review/unified.md` のヘッダの `**Critical の再現**:` 行（形は `../../review/reference/critical-repro.md` の「件数」）から写す。数えるのは unified.md の更新時刻がその dispatch の起動より後のときだけ（/review は PR の確認で止まると前回の unified.md を消さないので、前回の件数を今回の dispatch に付けないため。series-run の review 工程の完了判定と同じ）。満たさない・行が無い（Phase 5.5 より前の /review）なら `null`。全件が判定できず（`判定できず K` が 1 以上で `N＝M＝0`）のときも両方 `null`（実行役が落ちた回を Critical 0 件と取り違えないため）。証明の率は `critical_proven ÷（critical_proven + critical_unproven）`で、`判定できず` は分母に入らない
-- **数えるための呼び出しを足さない**: 欄はすべて、起動時に分かる値・gate の出力・`gh`・オーナーの選択・worker の `tmp/review/unified.md` のヘッダの決まった行から取る。モデルに判定させない
+- **数えるための呼び出しを足さない**: 欄はすべて、起動時に分かる値・gate の出力・`gh`・オーナーの選択・worker の `tmp/review/unified.md` のヘッダの決まった行・worker の完了報告の決まった行（試作 N 件・原則 N 件）から取る。モデルに判定させない
 
 ### 2 段目へ進む仮の線と見直し
 

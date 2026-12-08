@@ -24,6 +24,7 @@ description: コードベース・技術仕様を調査して回答する。実�
 | 補助ドキュメント | 読むタイミング |
 |------------------|----------------|
 | `../brief/reference/prototype.md` | 実験で決められる選択がある時（試作・計測して推す） |
+| `../principles/SKILL.md` | 推す案を出す・聞く・前提を確定事項に入れる時（当てる原則を索引から選び、全文を読んでから当てる） |
 | `../brief/reference/modes.md` | 質問ファイルの frontmatter に `mode:` がある時 |
 | `../brief/reference/modes/<mode>.md` の `## ask の観点` | 上記で既知のモードに解決した時 |
 | `./reference/design-material.md` | フェーズ 1 の型判定で設計材料型と判定した問いがある時 |
