@@ -409,7 +409,7 @@ recheck の後などに残った CI の失敗・bot の P0/P1 だけを、③を
    - 入口は 2 つ: 「recheck の工程」の 4（code-review の新規 0 件で checks の指摘あり）、下の 6（`前: fix-light` の checks で指摘あり）。checks の 5 の取り込みだけは入口にしない（「fix が新しいコミットを作らなかったとき」の③）
 3. **起動の前**: 「起動の前の確認」を当てる（PR が open でなければ起動せず③）
 4. **起動**: coordinator が checks の指摘を `<wt>/tmp/fixes.md` に書く（既にあれば `tmp/fixes.archived-<日時>.md` に移してから。triage と同じ暫定）。thread の指摘は、`series_record.py thread` で `## 工程の記録` の `### thread の判断` にラベル `fix-light（L<回>）` で `直す` と書く（回の 1 回目の試行の起動の時だけ。`./state-format.md`）。rc=0 になるまで fix-light を起動しない（SKILL.md の「③の記録」の thread の止め方。起動の後にやり直すと、判断の時点の HEAD が fix-light の修正の後になり、checks の「直した後も残る thread」の範囲から修正のコミットが外れる）。spec（`./worker-spec.md`）の Change には、起動する skill と push の手順に加えて次を書く
-   - `tmp/fix-plan.md` の上書きを問われたら、確認せず上書きを選ぶ（fix が旧版を snapshot で残す: `../../fix/SKILL.md:L71`。SKILL.md の 4「質問」の 2 段目の例と同じ規則）
+   - `tmp/fix-plan.md` の上書きを問われたら、確認せず上書きを選ぶ（fix が旧版を snapshot で残す: `../../fix/SKILL.md:L73`。SKILL.md の 4「質問」の 2 段目の例と同じ規則）
    - fix-plan は `tmp/fixes.md` の項目だけで作る。`tmp/review/unified.md` の指摘は対象にしない（triage で仕分け済み。`/fix` は unified.md があれば併せて読む: `../../fix/SKILL.md:L41`）
    - 既に直さないと決めた指摘（spec の「これまでに直さないと決めた指摘」）の挙動を変える必要があれば、変えずに質問で coordinator に聞く
    - 差分は最小にする。`tmp/fixes.md` に無い改善・新しい仕組みは足さず、気づいたら完了報告の「残り」に書く（worker-spec の作業の制約と同じ）

@@ -1008,8 +1008,62 @@ pr_description_wiring() {
     assert_has "stage-type のカードの書き直しが (b) も反映する" "$(grep -F -e '意味のカードを書き直す' "$SK/series-run/reference/stage-type.md")" "(b)"
 }
 
+# /review の Critical の再現（critical-repro.md）を書く側と読む側（fix・implement・fix-lgtm 系）の語の一致。
+# 文書だけの契約で、片側だけ言い換えても何も失敗しないので、ファイルごとに期待する語を並べて見る
+critical_repro_wiring() {
+    local rel w t
+    words_in() {  # $1=skill からの相対パス 残り=含むべき語
+        rel="$1"; shift
+        if [[ ! -r "$SK/$rel" ]]; then fail "${rel} が読めない"; return; fi
+        t="$(cat "$SK/$rel")"
+        for w in "$@"; do assert_has "${rel} が「${w}」を書く" "$t" "$w"; done
+    }
+    words_in fix/SKILL.md "直すステップ 0 件"
+    words_in fix/reference/fix-plan-template.md "直すステップ 0 件" "要確認" "証明 — "
+    words_in fix-lgtm-implement/SKILL.md "直すステップ 0 件"
+    words_in fix/reference/category-examples.md "要確認" "証明 — " \
+        "未証明（再現せず）" "未証明（回せず）" "未証明（手段なし）" "判定できず"
+    words_in implement/SKILL.md "再現: 要確認"
+    words_in implement/reference/tdd-policy.md "再現: 要確認"
+    words_in review/reference/critical-repro.md \
+        "未証明（再現せず）" "未証明（回せず）" "未証明（手段なし）" "判定できず"
+    # 「証明」は「未証明（…）」の部分文字列なので、判定表の行で見る
+    assert_has "critical-repro の判定表に証明の行がある" "$(grep -F -e '| `証明` |' "$SK/review/reference/critical-repro.md")" "| \`証明\` |"
+    # テンプレートは理由を「未証明（再現せず｜回せず｜手段なし）」とまとめて書く
+    words_in review/reference/unified-report-template.md "判定できず" "未証明（" "再現せず" "回せず" "手段なし"
+    # 要確認のステップの分岐: 明示の指示の印（書く側 2・読む側 1）と、結果の語（implement の 2 か所と、写す fix-lgtm-implement）
+    words_in fix/reference/fix-plan-template.md "**明示の指示**:"
+    words_in fix/reference/category-examples.md "明示の指示: あり"
+    words_in implement/reference/tdd-policy.md "明示の指示: あり" \
+        "Red を確かめて直した" "明示の指示で直した" "Red を確かめられず直した" "Red が出ず直さなかった"
+    words_in implement/SKILL.md "明示の指示で直した" "Red を確かめられず直した" "Red が出ず直さなかった"
+    words_in fix-lgtm-implement/SKILL.md "明示の指示で直した" "Red を確かめられず直した" "Red が出ず直さなかった"
+    # 0 件の停止: fix が先頭行で返し（書く側）、fix-lgtm・fix-lgtm-implement が先頭行で分ける（読む側）
+    words_in fix-lgtm/SKILL.md "直すステップ 0 件" "修正計画を生成しました:"
+    words_in fix-lgtm-implement/SKILL.md "修正計画を生成しました:"
+    words_in fix/SKILL.md "修正計画を生成しました:"
+    words_in fix/reference/fix-plan-template.md "修正計画を生成しました:"
+    # fix の前の hash の控えは外した（無いとき rc=2・同じ内容の再生成を残骸と取り違える）。フェーズ 3 の hash は要るので、フェーズ 1 の節だけで見る
+    assert_not_has "fix-lgtm-implement のフェーズ 1 が fix の前に hash を控えない" \
+        "$(section_of "$SK/fix-lgtm-implement/SKILL.md" "### フェーズ 1")" "evidence-report.py hash"
+    # 再現の手順（critical-repro.md）。語は他の節にも出るので、その行に絞る
+    local cr="$SK/review/reference/critical-repro.md"
+    assert_has "critical-repro の判定表の再現せずが借りた生成物の対応を条件にする" \
+        "$(grep -F -e '| `未証明（再現せず）` |' "$cr")" "借りた生成物"
+    assert_has "critical-repro の手順 2 が借りた生成物と HEAD の対応を確かめる" \
+        "$(grep -E -e '^2\. 依存は' "$cr")" "借りた生成物と HEAD の対応を確かめられない"
+    # 元の worktree の前後の比較（手順 3・7）は ignore 対象の中の増減まで見る。撤去（git -C <wt>）の行は対象外
+    assert_has "critical-repro の手順 3 が ignore 対象まで控える" "$(grep -E -e '^3\. 回す前に' "$cr")" "元の worktree> status --porcelain --ignored --untracked-files=all"
+    assert_has "critical-repro の手順 7 が ignore 対象まで比べる" "$(grep -E -e '^7\. 回した後に' "$cr")" "元の worktree> status --porcelain --ignored --untracked-files=all"
+    assert_not_has "critical-repro に ignore 対象を見ない前後の比較が残っていない" \
+        "$(grep -F -e '元の worktree> status --porcelain' "$cr" | grep -v -F -e 'status --porcelain --ignored --untracked-files=all')" "status --porcelain"
+    assert_not_has "critical-repro の手順 7 が旧い比較の書き方で書かない" "$(cat "$cr")" '元の worktree の `git status --porcelain`'
+    assert_has "critical-repro の時間の上限が 1 つの単位" "$(grep -E -e '^6\. 同じ手段を' "$cr")" "2 回の合計で 10 分"
+}
+
 wiring() {
     LABEL="配線 "
+    critical_repro_wiring
     local f
     for f in ask design review-plan implement review plan-lgtm fix-lgtm-implement grill; do
         local t; t="$(cat "$SK/$f/SKILL.md")"

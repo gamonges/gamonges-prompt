@@ -44,19 +44,21 @@ Critical（unified.md から写す。並びは unified.md のまま）:
 ## 3. 手順（実行役）
 
 1. `mktemp -d` で作ったディレクトリの下に `git -C <元の worktree> worktree add --detach <dir>/wt <HEAD>` で使い捨ての worktree を作る。HEAD の commit が無ければ、全件 `未証明（回せず）`（理由「HEAD が無い」）
-2. 依存は元の worktree の `node_modules`・gitignore された生成物（codegen の出力など）へ symlink を張る。install・codegen・build はしない（それが要る手段は使わず、`未証明（回せず）`）
-3. 回す前に `git -C <元の worktree> status --porcelain` を控える
+2. 依存は元の worktree の `node_modules`・gitignore された生成物（codegen の出力など）へ symlink を張る。install・codegen・build はしない（それが要る手段は使わず、`未証明（回せず）`）。張る前に、借りる生成物・依存が対象 HEAD の生成入力・依存宣言（codegen の入力・ロックファイル）に対応するかを、その repo のツールで確かめた手段で確かめる。確かめられなければ、その生成物・依存を読む手段の結果は、通っても落ちても `未証明（回せず）`（理由「借りた生成物と HEAD の対応を確かめられない」）
+3. 回す前に `git -C <元の worktree> status --porcelain --ignored --untracked-files=all` の出力をファイルに控える（`--untracked-files=all` が無いと、既にある ignore 対象のディレクトリの中の増減がディレクトリ単位の 1 行に隠れる）
 4. Critical ごとに、指摘が主張する「誤った挙動」を 1 文で言い直し、**意図を表す期待**と根拠（計画・仕様・base の挙動・CI の定義・リポジトリの規則のどれか）を書く
 5. 再現の手段を 1 つ作る。優先順:
    1. 既存のテスト・検査を、その Critical に関わるものへ絞って回す
    2. 小さな再現スクリプト
    3. 失敗するテストを使い捨ての worktree に足す
    4. 文書の食い違い（PR 本文・計画・手順書）は、食い違う 2 か所を同時に出す `grep`・`gh` の読み取りと、何が出れば食い違いかの判定文
-6. 同じ手段を **2 回**回す。重い処理（vitest・jest・型検査・build・テストの全件）は `bash ~/.claude/scripts/heavy-lock.sh <command>` で包む。1 件 10 分まで、全体で 30 分まで（超えた残りは `未証明（回せず）`、理由「時間切れ」）
-7. 回した後に元の worktree の `git status --porcelain` を手順 3 と比べ、変わっていれば判定の理由に「元の worktree を変えた: <差分>」と書く
+6. 同じ手段を **2 回**回す。重い処理（vitest・jest・型検査・build・テストの全件）は `bash ~/.claude/scripts/heavy-lock.sh <command>` で包む。時間は 1 件につき 2 回の合計で 10 分まで、全体で 30 分まで（heavy-lock の枠待ちも経過時間に数える）。超えたら打ち切って `未証明（回せず）`（理由「時間切れ」）にし、手順 8 の撤去は行う
+7. 回した後に `git -C <元の worktree> status --porcelain --ignored --untracked-files=all` を取り、手順 3 で控えた出力と diff で比べる。変わっていれば判定の理由に「元の worktree を変えた: <差分>」と書く。既にあるファイルの中身の書き換え（ignore 対象のキャッシュの更新など）はこの比較に出ない
 8. 撤去: 足したファイル（`git -C <wt> status --porcelain --untracked-files=all` で未追跡も拾う）の中身と差分を返りに写してから、足したファイルと symlink を消し、`git -C <元の worktree> worktree remove <dir>/wt`（`--force` を使わない）。消えなければパスを返す
 
 ### symlink 越しの書き込みを防ぐ
+
+**脅威の前提**: 対象は自分たち（オーナー・worker）が書いた PR で、実行は implement のテスト実行と同じ権限で走る。使い捨ての worktree はチェックアウト先を分けるだけで、子プロセスを隔離しない（通信・worktree の外への書き込みは止まらない）。OS レベルの隔離は足さない。信頼できない第三者の PR には Phase 5.5 を回さない。
 
 symlink の先は元の worktree の実体なので、ツールが依存の中へキャッシュ・生成物を書くと元の worktree が変わる。
 
@@ -68,7 +70,7 @@ symlink の先は元の worktree の実体なので、ツールが依存の中�
 | 判定 | 条件 |
 |------|------|
 | `証明` | 意図を表す期待で**落ちる**実行（rc≠0。文書の食い違いなら、2 か所が同時に出て判定文に当たる）が、2 回とも同じ結果になった。誤った挙動を「通る」テストで示しただけのもの（特性テスト）は証明にしない |
-| `未証明（再現せず）` | 意図を表す実行を 2 回回し、2 回とも期待どおりだった（誤検知の疑い） |
+| `未証明（再現せず）` | 意図を表す実行を 2 回回し、2 回とも期待どおりだった（誤検知の疑い）。手段が借りた生成物・依存（symlink の先）を読むときは、それが対象 HEAD に対応すると手順 2 で確かめられたときだけ |
 | `未証明（回せず）` | 環境・依存・時間・HEAD が無い・2 回で結果が割れた（理由「不安定」）・Git の外の資料（PR 本文・tmp の計画）のレビュー時点の版を確定できない・証拠の欠け、などで決められなかった |
 | `未証明（手段なし）` | 実行で確かめる手段を作れない（設計判断・将来の変更でしか効かない指摘）。脆弱性の悪用を伴う指摘は実行せず、静的な確認に留めてここに入れる |
 | `判定できず` | 実行役が起動しない・返りが途中で切れた・書式違い（全件に付く）。件数の分母から外す |
@@ -148,3 +150,4 @@ status: stable
 | `/fix` | 各 Critical の `**再現**:` 行と unified.md の `**HEAD**:`（`../../fix/reference/category-examples.md` の「再現の状態で分ける」） |
 | Kaka（worker-effect.jsonl） | ヘッダの `**Critical の再現**:` の N・M（`../../brief/reference/worker-launch.md` の 6 節） |
 | `review-to-atlas-notes.py` | `**再現**:` 行をメタデータとして Note の本文に入れない |
+| series-run の triage | 対象外。triage での再現の状態による仕分けはしない（triage は変えない。別の改善で扱う）。coordinator は unified.md の `**再現**:` 行を見て仕分けてよい。series-run の fix 工程では、fixes.md に選ばれた項目は fix の規則 1（明示の指示）で再現の状態によらず直し、unified.md だけにある Critical は表で分ける。fix-light は unified.md を対象にしない（`../../series-run/reference/stage-type.md` の「軽い fix」） |
