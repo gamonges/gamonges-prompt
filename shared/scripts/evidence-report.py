@@ -739,6 +739,15 @@ def cmd_check(a):
         if not re.fullmatch(r"[0-9a-f]{64}", a.since_hash):
             die(2, "引数: --since-hash は 64 桁の 16 進（{}）".format(a.since_hash))
     after = parse_iso(a.after, "--after") if a.after else None
+    # --until <k>:<節 1〜k の hash>: 範囲の終わりの候補（gate が、同じ worktree で後に起こした指示書の印から渡す）
+    untils = []
+    for v in a.until or []:
+        k, sep, h = v.partition(":")
+        if not sep or not re.fullmatch(r"[0-9]+", k) or not re.fullmatch(r"[0-9a-f]{64}", h):
+            die(2, "引数: --until は <節の数>:<64 桁の 16 進の hash>（{}）".format(v))
+        untils.append((int(k), h))
+    if untils and a.since is None:
+        die(2, "引数: --until は --since と一緒に渡す")
     lgtm = []
     for v in a.require_lgtm or []:
         step, sep, plan = v.partition("=")
@@ -762,10 +771,17 @@ def cmd_check(a):
             die(4, "前提: --since {} が今の節の数 {} より大きい（報告ファイルが退避・差し替えされた）".format(since, len(sections)))
         if a.since_hash is not None and range_hash(sections, since) != a.since_hash:
             die(4, "前提: 節 1〜{} が起動時と違う（報告ファイルが差し替えられた）".format(since))
-        # 工程は節 since+1 以降で、見出しの時刻が --after 以降のものだけで数える（回し直しや、
+        # 範囲の終わり: 節 1〜k が今の報告ファイルと合う候補の最小。合わない候補（退避の前の指示書・節の足りない報告
+        # ファイル）と、範囲を空にする候補は捨てる。捨てると終わり無し＝今までの判定に倒れる（検査を弱めない）
+        ends = [k for k, h in untils if since < k <= len(sections) and range_hash(sections, k) == h]
+        end = min(ends) if ends else len(sections)
+
+        def counted(s):
+            return after is None or (s["time"] and parse_iso(s["time"], "見出しの日時") >= after)
+        # 工程は節 since+1〜end で、見出しの時刻が --after 以降のものだけで数える（回し直しや、
         # 戻された昔の報告ファイルの節を数えない。同じ秒は数える）。形の検査は全節に当てる
-        scope = [s for s in sections[since:]
-                 if after is None or (s["time"] and parse_iso(s["time"], "見出しの日時") >= after)]
+        scope = [s for s in sections[since:end] if counted(s)]
+        tail = [s for s in sections[end:] if counted(s)]
         required = [x.strip() for x in (a.require or "").split(",") if x.strip()]
         for r in required + [st for st, _ in lgtm if st not in required]:
             if not any(s["skill"] == r for s in scope):
@@ -773,13 +789,15 @@ def cmd_check(a):
         # plan-lgtm は中断のときも要修正・要再設計で節を書くので、節があるだけでは承認を意味しない。
         # 最後の節の判定と対象の計画で見る
         for st, plan in lgtm:
-            last = [s for s in scope if s["skill"] == st][-1:]
+            want = rel_to_root(root, plan, "--require-lgtm の計画")
+            # 範囲の後ろでも、同じ工程・同じ計画の節は数える（終わりを先に作った指示書が、同じ計画の後の要修正を隠さない）。
+            # 隠すのは、後の工程が別の計画（PR の後の fix-plan.md など）を対象にした節だけ
+            last = ([s for s in scope if s["skill"] == st] + [s for s in tail if s["skill"] == st and plan_field(s)[0] == want])[-1:]
             if not last:
                 continue
             verdict = last[0]["fields"].get("判定", {}).get("value") or "判定なし"
             if verdict != "LGTM":
                 problems.append("{} の判定が LGTM でない（{}）".format(st, verdict))
-            want = rel_to_root(root, plan, "--require-lgtm の計画")
             got = plan_field(last[0])[0]
             if got != want:
                 problems.append("{} の対象の計画が {}（{} のはず）".format(st, got or "なし", want))
@@ -920,6 +938,7 @@ def main(argv):
     cp.add_argument("--since-hash")
     cp.add_argument("--after")
     cp.add_argument("--require-lgtm", action="append")
+    cp.add_argument("--until", action="append")
     cp.add_argument("--verify", action="store_true")
     cp.add_argument("--verify-pr", action="store_true")
     cp.add_argument("--remote", action="store_true")
