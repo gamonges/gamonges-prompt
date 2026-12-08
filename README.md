@@ -104,6 +104,7 @@ bash shared/scripts/tests/test-setup-codex.sh    # setup.sh・verify・agents �
 bash shared/scripts/tests/test-series-sync.sh    # series-sync の同期スクリプトの挙動（偽の gh。python3 と /usr/bin/python3）。series_sync.py を編集したら
 bash shared/scripts/tests/test-codex-run.sh      # codex-run.sh の挙動（偽の companion）。codex-run.sh を編集したら
 bash shared/scripts/tests/test-evidence-report.sh  # 工程の証拠の報告ファイルの CLI（偽の repo・worktree・bare の origin。python3 と /usr/bin/python3）と skill の配線。evidence-report.py か、呼ぶ skill の手順を編集したら
+bash shared/scripts/tests/test-value-contract.sh  # 値の意味の契約の検査（value-contract.py。ask・design が書く形の fixture。python3 と /usr/bin/python3）。value-contract.py か正典（brief/reference/value-contract.md）を編集したら。append への組み込みは test-evidence-report.sh
 bash shared/scripts/tests/test-worker-spec.sh    # Kaka の worker 指示書の CLI（worker-spec.py。偽の repo・linked worktree・bare の origin・偽の orca と gh。python3 と /usr/bin/python3）と手順書の配線。worker-spec.py か、worker-launch.md・worker-request.md を編集したら
 bash shared/scripts/tests/test-knowledge.sh      # knowledge.py の規則・目録・snapshot と、skill の雛形の frontmatter（python3 と /usr/bin/python3）。knowledge.py か tmp/ に md を書く skill の雛形を編集したら
 bash shared/scripts/tests/test-series-inbox.sh   # series-run の横断の受信箱の挙動（SERIES_RUN_STATE_DIR。python3 と /usr/bin/python3）。series_inbox.py を編集したら

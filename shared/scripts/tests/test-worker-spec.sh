@@ -122,8 +122,14 @@ new_repo() {
 }
 
 # ok_append: 形のそろった節を 1 つ足す（cwd の repo）
+# ask・design の append は値の意味の契約の文書（--value-contract）が要る。判定: 当たらない の最小の文書を cwd の tmp/ に置いて渡す
 ok_append() {  # $1=skill
-    er append --skill "$1" --artifact a.txt --cmd "echo ok" --rc 0 --claim "[Read] a.txt がある（a.txt:L1）" --unverified なし
+    local -a vc=()
+    if [[ "$1" == ask || "$1" == design ]]; then
+        [[ -f tmp/vc-ok.md ]] || { mkdir -p tmp; printf '## 値の意味の契約\n判定: 当たらない（読むだけ）\n' >tmp/vc-ok.md; }
+        vc=(--value-contract tmp/vc-ok.md)
+    fi
+    er append --skill "$1" --artifact a.txt ${vc[@]+"${vc[@]}"} --cmd "echo ok" --rc 0 --claim "[Read] a.txt がある（a.txt:L1）" --unverified なし
 }
 
 # lgtm: tmp/plan.md に plan-lgtm の判定の節を足す（$1=判定）
