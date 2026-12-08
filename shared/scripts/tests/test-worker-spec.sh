@@ -105,6 +105,7 @@ assert_proto_line() {  # $1=名前 $2=指示書の本文
 # 3 か所のどれかから作らない（片方だけ言い換えたときに落とすため）
 P_FMT='原則 N 件: <鍵> → <変えた選択>'
 P_SEP='`; ` で区切'
+P_UNREAD='読んでいない原則は書かない'
 # assert_principle_line: 工程の節に原則の行が 1 行あり、試作の行より後・判断の行より前にある。名乗りの書式と、
 # Claude・Codex の両方の skills の置き場を同じ行に書く（別の行の語で通さない）
 assert_principle_line() {  # $1=名前 $2=指示書の本文
@@ -113,7 +114,10 @@ assert_principle_line() {  # $1=名前 $2=指示書の本文
     if [[ "$n" == 1 ]]; then pass "$1 原則の行が 1 行"; else fail "$1 原則の行が ${n} 行（期待 1）"; return; fi
     ln="$(printf '%s\n' "$2" | grep -F -e 'principles/SKILL.md')"
     local w
-    for w in '~/.claude/skills/' '~/.agents/skills/' 'reference/<鍵>.md' "$P_FMT" "$P_SEP" '原則 0 件' '読んでいない原則は書かない'; do
+    # 契機は「判断の前」に絞らず、工程の始めに索引を読み、索引の「いつ当てる」に当たる作業の前に全文を読む
+    # （implement だけの worker もテストを書く・完了と言う場面で原則に当たるため）
+    for w in '~/.claude/skills/' '~/.agents/skills/' 'reference/<鍵>.md' "$P_FMT" "$P_SEP" '原則 0 件' "$P_UNREAD" \
+        '工程の始めに' '「いつ当てる」に当たる作業'; do
         assert_has "$1 原則の行が「${w}」を書く" "$ln" "$w"
     done
     pl="$(printf '%s\n' "$2" | grep -n -F -e 'principles/SKILL.md' | head -1 | cut -d: -f1)"
@@ -410,6 +414,7 @@ run_all() {
     lgtm LGTM
     spec_pre implement
     assert_rc "前提 implement から LGTM rc=0" 0
+    assert_principle_line "spec implement だけ" "$(cat "$SPEC")"
     H="$(git rev-parse HEAD)"
     next_spec
     ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps review --rules-dir "$RULES" --repo demo --pr 61 --pr-branch feat/other --pr-head "$H"
@@ -1624,13 +1629,26 @@ print(tuple(load(sys.argv[1],'ws').LABELS)==tuple(load(sys.argv[2],'er').LABELS)
     assert_has "prototype.md が仮の線の置き場（worker-launch.md の 6）を指す" "$(cat "$TPL/prototype.md")" '`./worker-launch.md` の 6）'
     # 名乗りの欄（principles）の規則。名乗りは記録だけで判定に使わないので、missing（仮の線に効く）に足さない。
     # Kaka の worker-effect.py は既存の行で渡された欄だけを書き換え v を変えないので、導入前の行への書き足しを文書で止める
-    local PR6; PR6="$(printf '%s\n' "$S6" | grep -F -e '`principles`')"
+    # 表の行と規則の行は、それぞれ 1 行に絞ってから語を当てる（別の行の同じ語で通さない）
+    local PT PR c6
+    PT="$(printf '%s\n' "$S6" | grep -E '^\| `principles` \|')"
+    c6="$(printf '%s\n' "$PT" | grep -c -e .)"
+    if [[ "$c6" == 1 ]]; then pass "6 節の principles の表の行が 1 行"; else fail "6 節の principles の表の行が ${c6} 行（期待 1）"; fi
+    PR="$(printf '%s\n' "$S6" | grep -F -e '**原則の行が無い完了報告**')"
+    c6="$(printf '%s\n' "$PR" | grep -c -e .)"
+    if [[ "$c6" == 1 ]]; then pass "6 節の原則の行が無い完了報告の規則が 1 行"; else fail "6 節の原則の行が無い完了報告の規則が ${c6} 行（期待 1）"; fi
     assert_has "6 節の v が今は 2" "$(printf '%s\n' "$S6" | grep -E '^\| `v` \|')" '今は `2`'
-    assert_has "6 節が v1 の行に principles を書き足さない" "$PR6" '`v` が 1 の行には `principles` を書き足さない'
-    assert_has "6 節が原則の行のある指示書の dispatch だけに書く" "$PR6" "原則の行がある dispatch"
-    assert_has "6 節が原則の行の無い報告を null にする" "$PR6" '`principles` は `null`'
-    assert_has "6 節が principles を missing に足さない" "$PR6" '`missing` に足さない'
-    assert_has "6 節が名乗りを判定に使わない" "$PR6" "名乗りは判定に使わない"
+    assert_has "6 節の表が v1 の行に principles を書き足さない" "$PT" '`v` が 1 の行には `principles` を書き足さない'
+    assert_has "6 節の表が原則の行のある指示書の dispatch だけに書く" "$PT" "原則の行がある dispatch"
+    assert_has "6 節の表が判定・missing に使わない" "$PT" '判定・`missing` には使わない'
+    # 原則の行の有無は、その dispatch の起動に使った指示書で見る（指示書は起動ごとに作られ前のものも残るため）。
+    # 足した括弧書き（「有無は」から「かで見る」まで）に限って語を当てる
+    local PW; PW="$(printf '%s\n' "$PT" | grep -o -E '有無は.*かで見る')"
+    assert_has "6 節の表が原則の行の有無を起動に使った指示書で見る" "$PW" '--spec-file` に渡したもの'
+    assert_has "6 節の表が原則の行の有無を principles/SKILL.md の行で見る" "$PW" '`principles/SKILL.md` の行があるかで見る'
+    assert_has "6 節の規則が原則の行の無い報告を null にする" "$PR" '`principles` は `null`'
+    assert_has "6 節の規則が principles を missing に足さない" "$PR" '`missing` に足さない'
+    assert_has "6 節の規則が名乗りを判定に使わない" "$PR" "名乗りは判定に使わない"
     assert_has "6 節が名乗りの書式を書く" "$S6" "$P_FMT"
     assert_has "6 節が名乗りの区切りを書く" "$S6" "$P_SEP"
     assert_has "6 節の取得元に完了報告の決まった行がある" "$(grep -F -e '**数えるための呼び出しを足さない**' "$L")" "worker の完了報告の決まった行"
@@ -1658,7 +1676,9 @@ principles_wiring() {
     local T; T="$(cat "$S")"
     assert_has "principles/SKILL.md が名乗りの書式を書く" "$T" "$P_FMT"
     assert_has "principles/SKILL.md が名乗りの区切りを書く" "$T" "$P_SEP"
-    assert_has "principles/SKILL.md が読んでいない原則を名乗らせない" "$T" "読んでいない原則は名乗らない"
+    assert_has "principles/SKILL.md が読んでいない原則を書かせない" "$T" "$P_UNREAD"
+    # 読んだが判断が変わらなかった原則は数えず、1 件も残らなければ 0 件と書く（書き方が割れないように、同じ項目の行で）
+    assert_has "principles/SKILL.md が変わらなかったときの 0 件を書く" "$(grep -F -e '変えた選択の無い原則は書かない' "$S")" '1 件も残らなければ `原則 0 件` と書く'
     # 索引の鍵（表の 1 列目）と全文のファイルが 1 対 1・ちょうど 8 個
     local keys files
     keys="$(grep -E '^\| `[a-z0-9-]+` \|' "$S" | sed -E 's/^\| `([a-z0-9-]+)` \|.*/\1/' | LC_ALL=C sort)"
@@ -1675,6 +1695,15 @@ principles_wiring() {
         done
         v="$(grep -E '^- \*\*鍵\*\*: ' "$f" | head -1)"
         assert_has "${k} の鍵の値がファイル名と同じ" "$v" "\`${k}\`"
+        # 索引の名前（2 列目）・いつ当てる（3 列目）は全文と同じ文にする（選ぶのは索引の段階なので、全文にしか無い場面は読まれない）
+        local row iname iwhen fname fwhen
+        row="$(grep -F -e "| \`${k}\` |" "$S" | head -1)"
+        iname="$(printf '%s\n' "$row" | awk -F' [|] ' '{print $2}')"
+        iwhen="$(printf '%s\n' "$row" | awk -F' [|] ' '{print $3}' | sed -E 's/ [|]$//')"
+        fname="$(grep -E '^- \*\*名前\*\*: ' "$f" | head -1 | sed -E 's/^- \*\*名前\*\*: //')"
+        fwhen="$(grep -E '^- \*\*いつ当てる\*\*: ' "$f" | head -1 | sed -E 's/^- \*\*いつ当てる\*\*: //')"
+        if [[ -n "$fname" && "$iname" == "$fname" ]]; then pass "${k} の索引の名前が全文と同じ"; else fail "${k} の索引の名前（${iname}）が全文（${fname}）と違う"; fi
+        if [[ -n "$fwhen" && "$iwhen" == "$fwhen" ]]; then pass "${k} の索引のいつ当てるが全文と同じ"; else fail "${k} の索引のいつ当てる（${iwhen}）が全文（${fwhen}）と違う"; fi
         # 既存の正典は「なし（…）」か、全文のファイルから解決できる相対パス（install 後も同じ相対の位置で読めるため）
         v="$(grep -E '^- \*\*既存の正典\*\*: ' "$f" | head -1 | sed -E 's/^- \*\*既存の正典\*\*: //')"
         if [[ "$v" == なし* ]]; then pass "${k} の既存の正典は「なし」"; continue; fi

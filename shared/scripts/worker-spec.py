@@ -671,8 +671,9 @@ def build_spec(steps, a, goals, dones, rules, mark):
                 "完了報告に『試作 N 件・推した案』を書く（試作しなかったときも『試作 0 件』と書く）")
     # 原則の行は kind によらず入れる。段 P の依頼文（verify-request.md）には入れない（判定役に名乗りを求めると判定が歪む）。
     # 名乗りは Kaka が記録するだけで判定に使わない（worker-launch.md の 6）。試作の行・判断の行の判定の語を含めない
-    proc.append("- 原則: 判断（推す案を出す・聞く・報告を中継する）の前に、skills の principles/SKILL.md の索引"
-                "（Claude は ~/.claude/skills/、Codex は ~/.agents/skills/ の下）から当てはまる原則を選び、"
+    proc.append("- 原則: 工程の始めに skills の principles/SKILL.md の索引"
+                "（Claude は ~/.claude/skills/、Codex は ~/.agents/skills/ の下）を読み、"
+                "索引の「いつ当てる」に当たる作業（推す案を出す・聞く・報告を中継する・テストを書く・完了と言う など）の前に、"
                 "reference/<鍵>.md の全文を読んでから当てる。完了報告に『原則 N 件: <鍵> → <変えた選択>』を 1 行で書く"
                 "（2 件以上は `; ` で区切って同じ行に続ける。読んでいない原則は書かない。当てなかったときも『原則 0 件』と書く）")
     proc.append("- 判断が要るときは、注入された指示にある質問の手段で聞いて返事を待つ。自分で仮決定しない")
