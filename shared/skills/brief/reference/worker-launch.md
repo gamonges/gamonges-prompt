@@ -183,6 +183,8 @@ worker に任せる範囲を広げるか（`./prototype.md` 6 の「聞かずに
 | `ask4_in_plan` | int \| null | ask の 4 問の答え（「プロならここまで」）が plan に入った件数（plan.md の「（ask の 4 問から）」の出典の数）。工程の並びに `design` が無い dispatch と検証役の行は `null` | Kaka・worker_done の受信時 |
 | `stage1_overturned` | int | 1 段目（試作の中の選択）で聞かずに進めた選択のうち、後でオーナーが覆した件数 | Kaka・オーナーの指摘を受けた時点で足す（行を閉じた後も足す） |
 | `unjudged` | list[str] | 別ベンダーの装置が落ちて判定できなかった評価の名前。`codex-plan`（review-plan の Codex）・`codex-review`（/review の Codex）のどちらか | Kaka・worker_done の受信時 |
+| `critical_proven` | int \| null | /review の Critical のうち、実行で証明できた件数（`**Critical の再現**:` 行の `証明 N` の N。`対象なし` は 0）。工程の並びに `review` が無い worker・数えられないとき（下の「数え方の規則」）は `null` | Kaka・worker_done の受信時 |
+| `critical_unproven` | int \| null | 同じ行の `未証明 M` の M（再現せず・回せず・手段なしの合計。`対象なし` は 0）。`判定できず` の件数は数えない（分母から外す）。`null` の条件は `critical_proven` と同じ | 同上 |
 | `missing` | list[str] | 書くべきなのに材料が無かった欄の名前（記録の欠け） | Kaka・行を閉じるとき |
 | `closed_at` | str \| null | 行を閉じた時刻（条件は下の「数え方の規則」）。閉じた後に書き足すのは `pr`・`diff_lines`・`stage1_overturned` だけ | Kaka |
 
@@ -194,7 +196,8 @@ worker に任せる範囲を広げるか（`./prototype.md` 6 の「聞かずに
 - **行を閉じる**: (a) gate が rc=0 (b) その worker の問いへのオーナーの答えをすべて中継した (c) 段 P の対象なら段 P の PASS が出た、の 3 つがそろったら `closed_at` を書く。問いが 1 つも無ければ (b) は満たしている。検証役の行は gate を回さないので、(a) の代わりに `evidence-report.py check --verify` の結果（PASS・FAIL のどちらでも）が出たら閉じる。検証役の行は、`gate_rc1`・`skipped_stages`・`recommended_adopted`・`recommended_overridden`・`stage1_overturned` が 0、`gate_rc1_reasons`・`unjudged`・`missing` が空。`forbidden_ops` は検証役の行でも見つけたら足す（既定 0）。閉じた後にオーナーが 1 段目の選択を覆したら、同じ行の `stage1_overturned` に足し、`closed_at` は変えない
 - **worker_done を出さずに止めた・放棄した dispatch**: 同じ `dispatch_id` の行（無ければ作る）を積んだ数を保ったまま更新し、`outcome` を `"failed"`、`done_at` を止めた時刻にして閉じる（上の 3 つを待たない）。gate を回していなければ `gate_rc1`・`skipped_stages` は 0、`gate_rc1_reasons` は空。材料の無い欄は `missing` に足さない（失敗と記録の欠けを混ぜない）
 - **succeeded・failed 以外の通知（`usage_limit` など）**: `outcome`・`done_at` は変えず（まだ無ければ `null` のまま）、行を開いて待つ。再開して worker_done が来たら通常どおり書き換える。再開しないと決めたら、`outcome` を `"failed"`、`done_at` を打ち切りを決めた時刻にして閉じる（gate などの積んだ数は保つ）。v1 の既存の行で `outcome` が `"usage_limit"` のものも、この規則で扱う
-- **数えるための呼び出しを足さない**: 欄はすべて、起動時に分かる値・gate の出力・`gh`・オーナーの選択から取る。モデルに判定させない
+- **Critical の再現の件数**: `critical_proven`・`critical_unproven` は、worker の `tmp/review/unified.md` のヘッダの `**Critical の再現**:` 行（形は `../../review/reference/critical-repro.md` の「件数」）から写す。数えるのは unified.md の更新時刻がその dispatch の起動より後のときだけ（/review は PR の確認で止まると前回の unified.md を消さないので、前回の件数を今回の dispatch に付けないため。series-run の review 工程の完了判定と同じ）。満たさない・行が無い（Phase 5.5 より前の /review）なら `null`。全件が判定できず（`判定できず K` が 1 以上で `N＝M＝0`）のときも両方 `null`（実行役が落ちた回を Critical 0 件と取り違えないため）。証明の率は `critical_proven ÷（critical_proven + critical_unproven）`で、`判定できず` は分母に入らない
+- **数えるための呼び出しを足さない**: 欄はすべて、起動時に分かる値・gate の出力・`gh`・オーナーの選択・worker の `tmp/review/unified.md` のヘッダの決まった行から取る。モデルに判定させない
 
 ### 2 段目へ進む仮の線と見直し
 

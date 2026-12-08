@@ -5,7 +5,7 @@ description: PR / 変更差分を専門サブエージェント並列でレビ�
 
 Perform comprehensive code review using specialized AI agents working in parallel.
 
-**IMPORTANT**: Never modify source files — only output review files.
+**IMPORTANT**: Never modify source files — only output review files. Phase 5.5 の再現の実行役も、書くのは使い捨ての worktree の中だけ。
 
 ## 補助ドキュメントへの参照
 
@@ -21,6 +21,7 @@ Perform comprehensive code review using specialized AI agents working in paralle
 | 補助ドキュメント | 読むタイミング |
 |------------------|----------------|
 | `./reference/edge-case-reverification.md` | Critical Issue が出た時 / 境界値・並行処理・テナント分離・トランザクション境界を含む変更の時 / 既存テストカバレッジが低い領域を変更した時 |
+| `./reference/critical-repro.md` | Phase 5.5 に入る時（Phase 4 で unified.md を書いた時） |
 
 「念のため全部読む」は禁止。条件付きの表はトリガー条件に該当する場合のみ読み込む。
 
@@ -465,6 +466,8 @@ Codex は再起動の対象にしない（失敗は `--out` の `status` で返�
 
 #### 3. Console output
 
+Phase 5.5 の後に出す（再現の件数の行と、並べ替えた後の Critical の順を出すため）。unified.md を書かずに終えたときは上の 1〜4 を返す。
+
 Provide the following to the user:
 
 1. **変更サマリ** — 修正の目的（1-2文）、アプローチ要点（2-3項目）、設計判断（該当時のみ）
@@ -472,7 +475,8 @@ Provide the following to the user:
 3. **指摘サマリ** — Critical / Minor / Info 件数、優先対応項目
    - `**Codex レビュー**:` の状態行（`./reference/codex-reviewer.md` の「記録の文言」。unified.md のヘッダと同じ文言）
    - `**観点の状態**:` の行（unified.md のヘッダと同じ文言）
-4. **出力ファイル** — `./tmp/review/unified.md` and `./tmp/review/*-review.md`
+   - `**Critical の再現**:` の行（unified.md のヘッダと同じ文言。元の worktree を変えた・撤去できなかった worktree があれば、その旨も）
+4. **出力ファイル** — `./tmp/review/unified.md`・`./tmp/review/_repro.md`（Critical があったとき）and `./tmp/review/*-review.md`
 
 > 成果物の HTML 化の提案とそのタイミングは AGENTS.md の Skills 共通規約に従う（本 skill では `unified.md` の生成完了が「完了報告」にあたる）。
 
@@ -495,6 +499,15 @@ Phase 4 の集約結果が以下のいずれかに該当する場合、追加の
 
 該当しない場合（純粋な UI スタイル変更 / ドキュメントのみ / リネームのみ）は本 Phase をスキップしてよい。
 
+### Phase 5.5: Critical の再現
+
+Phase 4 で unified.md を書いたときだけ行う（Phase 5 を行ったら、その統合の後）。Critical を 1 件ずつ実行で確かめ、証明できたか・できなかったかを unified.md に書く。手順・判定・行の形・件数の数え方は `./reference/critical-repro.md` に従う。
+
+- Critical が 0 件なら実行役を起こさず、ヘッダに `**Critical の再現**: 対象なし（Critical 0 件）` を書く
+- Critical があれば、再現の実行役を **1 本だけ** 起こして全件（Claude の観点・Codex・edge の区別なし）を渡す。失敗しても再起動せず、全件を `判定できず` にする（毎回の工程に足す呼び出しを 1 本に保つため）
+- 結果は `tmp/review/_repro.md` に書き、unified.md の各 Critical に `**再現**:` 行、ヘッダに `**Critical の再現**: 証明 N / 未証明 M / 判定できず K` を足して、証明を上に並べる。番号は変えない
+- ここで Phase 4 の「3. Console output」を出し、その後に Phase 6 へ進む（Critical 0 件・実行役の失敗の分岐でも同じ）
+
 ### Phase 6: 証拠の節
 
-Phase 5 を行った場合はその結果を unified.md に統合した後、行わなかった場合は Phase 4 の後に、1 回だけ書く。`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill review --artifact tmp/review/unified.md --head <Phase 1 の $head_sha の値> --cmd <静的検査などで回したコマンド> --rc <終了コード> … --claim … --unverified …` で `tmp/report.md` に節を足す（回したコマンドが無ければ `--no-cmd`）。`--head` はレビューした版で、PR の後の工程の前提（`check --verify-pr`）が段 P の HEAD と照合する（今の HEAD と違えば rc=4。レビューの間にコミットしたら、レビューをやり直す）。主張は Critical の要旨と件数、未確認は Codex のレビューが未実施だったことなど。終了コードの扱いは正典の表に従う
+unified.md を書いた回は Phase 5.5 の結果を unified.md に書いた後（Critical 0 件・実行役の失敗の分岐を含む。Phase 5 を行ったら、その統合も済んだ後）、unified.md を書かなかった回は Phase 4 の後に、1 回だけ書く。`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill review --artifact tmp/review/unified.md --head <Phase 1 の $head_sha の値> --cmd <静的検査などで回したコマンド> --rc <終了コード> … --claim … --unverified …` で `tmp/report.md` に節を足す（回したコマンドが無ければ `--no-cmd`）。`--head` はレビューした版で、PR の後の工程の前提（`check --verify-pr`）が段 P の HEAD と照合する（今の HEAD と違えば rc=4。レビューの間にコミットしたら、レビューをやり直す）。主張は Critical の要旨と件数と再現の件数（`証明 N / 未証明 M / 判定できず K`。証明できた Critical はその旨）、未確認は Codex のレビューが未実施だったこと・未証明の Critical など。終了コードの扱いは正典の表に従う

@@ -1349,6 +1349,8 @@ print(m.EXTERNAL_HEADING)" "$WS" 2>/dev/null)"
     assert_not_has "worker-launch が引数の入口を案内しない" "$T" '--external "'
     assert_has "worker-launch が外部の文をコマンドに埋めない" "$T" "コマンドの文字列に埋めない"
     assert_has "worker-launch が上限の既定を書く" "$T" "最大 5 件"
+    # 再現の実行役が落ちた回（全件が判定できず）を Critical 0 件と取り違えない。規則の行だけで見る
+    assert_has "worker-launch が全件判定できずを null にする" "$(grep -F -e '**Critical の再現の件数**' "$L")" "全件が判定できず"
     assert_has "worker-launch が --fill の URL の規則を全見出しで書く" "$T" "どの見出しにも"
     assert_has "worker-launch が --fill の URL の形を書く" "$T" "http(s)://"
     local same; same="$(python3 -c "
@@ -1363,7 +1365,7 @@ print(tuple(load(sys.argv[1],'ws').LABELS)==tuple(load(sys.argv[2],'er').LABELS)
     if [[ -n "$S6" ]]; then pass "worker-launch に 6 節がある"; else fail "worker-launch に 6 節の見出しが無い"; fi
     local KEYS=(v dispatch_id task_id item started_at done_at outcome agent model stage repo pr diff_lines
         gate_rc1 gate_rc1_reasons skipped_stages forbidden_ops verify_fail verify_fail_real prototypes
-        recommended_adopted recommended_overridden ask4_in_plan stage1_overturned unjudged missing closed_at)
+        recommended_adopted recommended_overridden ask4_in_plan stage1_overturned unjudged critical_proven critical_unproven missing closed_at)
     local got k c
     got="$(printf '%s\n' "$S6" | grep -E '^\| `[a-z_0-9]+` \|' | sed -E 's/^\| `([a-z_0-9]+)` \|.*/\1/')"
     for k in "${KEYS[@]}"; do

@@ -66,6 +66,8 @@ description: 実装後の修正項目から修正計画 fix-plan.md を生成す
 
 ### フェーズ 1.5: 既存 fix-plan.md の確認
 
+先に 0 件を判定する: 入力が unified.md だけ（fixes.md・PR コメントの指示が無い）で、unified.md の `**HEAD**:` が今の `git rev-parse HEAD` と一致し、Critical がすべて `未証明（再現せず）` で、Minor 以下に直す項目も無いと分かるときは、下の確認をせず、fix-plan.md にも書かずに、完了報告の先頭行を `直すステップ 0 件` にして終える（呼び出し元が先頭行で止まる前に質問で止めないため）。
+
 `./tmp/fix-plan.md` が既に存在する場合、**分析を開始する前に**ユーザーに以下を確認する:
 
 - **上書き（提示順序上の既定案。ユーザーが明示的に選択した場合のみ実行）**: 実行前に `python3 ~/.claude/scripts/knowledge.py snapshot ./tmp/fix-plan.md --reason "<なぜ新計画に置き換えるかの要約>"` で旧版を `fix-plan.archived-{YYYYMMDD-HHmm}-{理由}.md` に保存してから、新計画で完全置換する（理由は写しの `archived_reason` に残る）
@@ -95,6 +97,7 @@ description: 実装後の修正項目から修正計画 fix-plan.md を生成す
 - [ ] 修正の具体的な手順を決定
 - [ ] 修正による影響範囲を評価
 - [ ] TDD 方針を決定（バグ修正・実装漏れには必ずテストを先に追加）
+- [ ] **再現の状態で分ける**: unified.md の Critical は、`./reference/category-examples.md` の「再現の状態で分ける」で行き先と `再現` 欄を決める。直すステップが 0 件になったら（全件が再現しなかった Critical）、フェーズ 1.5 で選んだ方針によらず fix-plan.md を書かず、完了報告の先頭行を `直すステップ 0 件` にして終える（呼び出し元の `/fix-lgtm`・`/fix-lgtm-implement` がこの文言で止まる）
 - [ ] 修正の依存関係と実行順序を決定
 - [ ] 優先度（P1-P4）を決定（詳細は `./reference/category-examples.md`）
 - [ ] **要件カバレッジを検証**: すべての修正項目が修正ステップでカバーされているか確認
@@ -116,10 +119,11 @@ Cursor 環境の場合は `.cursor/plan.md` または指定された plan ファ
 
 ### フェーズ 6: 完了報告
 
-`./reference/fix-plan-template.md` の完了報告フォーマットに従って、以下を報告する:
+`./reference/fix-plan-template.md` の完了報告フォーマットに従って、以下を報告する。先頭行は、書いたときは `修正計画を生成しました: <書き出した実パス>`、直すステップが 0 件のときは `直すステップ 0 件` に固定する（呼び出し元の `/fix-lgtm`・`/fix-lgtm-implement` が先頭行で分岐する）:
 
 - 修正項目の総数と優先度別の件数
 - 入力ソース（fixes.md / review.md / PR コメント / ギャップ分析）の取込み結果
 - 最優先で対応すべきステップ（P1 Critical の一覧）
+- 再現しなかった Critical（unified.md の `**再現**:` が `未証明（再現せず）` で、直すステップを作らなかったもの）の一覧。ID・要旨・`**再現**:` 行。無ければ「なし」
 - 直さないと決めた指摘の件数（直さない Critical があれば、その一覧）
 - 次のステップ案内（`/implement ./tmp/fix-plan.md` または `/revise`）

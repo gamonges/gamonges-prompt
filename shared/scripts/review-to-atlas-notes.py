@@ -29,7 +29,8 @@ FILE_LINE = re.compile(r"^\*\*ファイル\*\*: (.+?)\s*$")
 REFS = re.compile(r"`([^`]+)`")
 # HEADING・H_ITEM に合わないのに項目らしい行。読み飛ばすと件数にも一覧にも出ずに消えるので、skip に積んで見せる
 LOOKS_LIKE_ITEM = re.compile(r"^(### [CMIH]|- \*\*H)\s*[-‐－―–]?\s*\d")
-META = re.compile(r"^\*\*(エージェント|ファイル|確信度)\*\*")
+# 再現は /review の Phase 5.5 が Critical の **ファイル** の次に足す行（review/reference/critical-repro.md）
+META = re.compile(r"^\*\*(エージェント|ファイル|確信度|再現)\*\*")
 PR_HEADER = re.compile(r"^\*\*PR #(\d+)\*\*", re.ASCII)
 HEAD_HEADER = re.compile(r"^\*\*HEAD\*\*: `([0-9a-f]{40})`\s*$", re.ASCII)
 LINE_REF = re.compile(r"^(.+?):L(\d+)(?:-L?(\d+))?$", re.ASCII)

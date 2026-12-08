@@ -20,6 +20,7 @@ status: stable
 **プロジェクトタイプ**: {frontend/backend/unknown}
 **Codex レビュー**: {実施（gpt-6.2-sol、52 秒、指摘 3 件） / 未実施（理由） / 省略（実行者が Codex）}
 **観点の状態**: {完了 <観点名>, … ／ 未実施 <観点名>（<理由>）, …。未実施が無ければ `／` 以降を省く。選んだ観点が 0 本なら `選択なし`}
+**Critical の再現**: {証明 N / 未証明 M / 判定できず K ／ 対象なし（Critical 0 件）}
 
 ---
 
@@ -109,6 +110,7 @@ status: stable
 ### C-1. {問題タイトル}
 **エージェント**: {指摘元} | **確信度**: High | **カテゴリ**: {tag}
 **ファイル**: `src/full/path/to/file.tsx:L42-50`
+**再現**: {証明 — 手段の 1 行 ／ 未証明（再現せず｜回せず｜手段なし） — 理由 ／ 判定できず}（詳細: _repro.md の C-1）
 
 {詳細説明}
 
@@ -161,6 +163,8 @@ status: stable
 
 ### 優先対応（Critical がある場合のみ表示）
 
+<!-- Phase 5.5 の後は、Critical の節と同じく証明を先に並べる。番号は変えない -->
+
 1. **C-1** `src/path/file.tsx:L42` — {概要}
 
 ---
@@ -170,3 +174,4 @@ status: stable
 
 - 参加エージェント名一覧には、Codex の指摘を 1 件以上写したときに `codex(<model>)` を含める
 - `**Codex レビュー**:` 行の文言は `./codex-reviewer.md` の「記録の文言」に従う
+- `**Critical の再現**:` 行と各 Critical の `**再現**:` 行は Phase 5.5 が書く（書き方・判定・並べ方は `./critical-repro.md`）。Phase 4 の時点では書かない
