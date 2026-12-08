@@ -27,6 +27,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 |------------------|----------------|
 | `./reference/acceptance-criteria.md` | 受入条件を Given/When/Then 形式で書く時 |
 | `../brief/reference/derive-or-store.md` | 設計の候補に、状態を足す・書き換える案が出てくる時（判定は `./reference/phase-details.md` の任意セクションの該当判定） |
+| `../brief/reference/value-contract.md` | research.md に `## 値の意味の契約` がある時・設計の候補が値を書く・変える・移行する時は全体。そうでなくても `## いつ当てるか` の節だけは毎回読む（計画に判定の 1 行を毎回書くため） |
 | `../brief/reference/modes.md` | コンテキストファイルの frontmatter に `mode:` がある時 |
 | `../brief/reference/modes/<mode>.md` の `## design の観点` | 上記で既知のモードに解決した時 |
 | `../brief/reference/entry.md` | 引数が実在するファイルを指していない時（引数なしを含む）。入力を文章・会話の依頼・既定のファイルのどれから得るかを決める |
@@ -108,6 +109,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 - [ ] **コメント方針**: 実装ステップで残すべきコメントを計画する場合は `code-comments` スキルの方針に従う（経緯は書かず、判断・制約を残す）
 - [ ] **任意セクションの該当判定**（詳細は `./reference/phase-details.md`）
 - [ ] **状態の持ち方の比較**: 該当すれば `## 状態の持ち方の比較` を書く（該当判定は `./reference/phase-details.md`、基準と表の形は `../brief/reference/derive-or-store.md`）
+- [ ] **値の意味の契約**: 毎回 `## 値の意味の契約` を書く。調査の判定を写さず、設計の候補で正典 `../brief/reference/value-contract.md` の「いつ当てるか」を当て直す（写す・作り直す・当たらないの分け方は `./reference/phase-details.md` の任意セクションの該当判定）
 - [ ] **構造的欠陥防止チェック（8 カテゴリ）**:
   - [ ] **統合点トレース**: skip / 削除 / 短絡提案の副作用を 1 件ずつ列挙
   - [ ] **Decision 間整合性**: Decision を 3 個以上立てたら相互整合性マトリクスを必須化
@@ -135,7 +137,9 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 
 ### フェーズ 5.5: 証拠の節
 
-`tmp/plan.md` を書いたら、`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill design --artifact tmp/plan.md …` で `tmp/report.md` に節を足す。コマンドは調査で回したもの（無ければ `--no-cmd`）、主張は計画の前提・断言の根拠の主なもの、未確認は確信度が medium・low の項目から書く。終了コードの扱いは正典の表に従う
+`tmp/plan.md` を書いたら、`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill design --artifact tmp/plan.md --value-contract tmp/plan.md …` で `tmp/report.md` に節を足す。コマンドは調査で回したもの（無ければ `--no-cmd`）、主張は計画の前提・断言の根拠の主なもの、未確認は確信度が medium・low の項目から書く。値の意味の契約が当たるときは、計画の反例の `実行:` のコマンドを、書いたとおりの文字列で `--cmd`・`--rc` に必ず含める（research.md の反例を写したときも、design で流し直して入れる）。
+
+append は節を書く前に、計画の全体の値の意味の契約を検査する（`../brief/reference/value-contract.md` の「検査の契約」）。rc=1 なら stdout の `欠け:` の行に従って計画を直し、append を流し直す（rc=0 になるまで完了としない）。`反例のコマンドが --cmd に無い` は、反例の `実行:` のコマンドを実行し、書いたとおりの文字列を `--cmd` と終了コードの `--rc` の組で渡して流し直す（`--no-cmd` なら外す。文書のコマンドを、実行せずに書き換えない）。rc=2・4・5 は止めて報告する。それ以外の終了コードの扱いは正典の表に従う
 
 ### フェーズ 6: 完了報告
 

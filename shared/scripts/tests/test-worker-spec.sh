@@ -122,8 +122,22 @@ new_repo() {
 }
 
 # ok_append: 形のそろった節を 1 つ足す（cwd の repo）
+# ask・design の append は工程の主成果物（ask は tmp/research.md、design は tmp/plan.md）を値の意味の契約の文書として
+# --artifact と --value-contract に渡す。既にある主成果物は上書きせず、節が無いときだけ末尾に足す（tmp/plan.md は計画の hash の照合にも使う）
 ok_append() {  # $1=skill
-    er append --skill "$1" --artifact a.txt --cmd "echo ok" --rc 0 --claim "[Read] a.txt がある（a.txt:L1）" --unverified なし
+    local -a vc=()
+    if [[ "$1" == ask || "$1" == design ]]; then
+        local doc=tmp/research.md
+        [[ "$1" == design ]] && doc=tmp/plan.md
+        mkdir -p tmp
+        if [[ ! -f "$doc" ]]; then
+            printf '## 値の意味の契約\n判定: 当たらない（読むだけ）\n' >"$doc"
+        elif ! grep -q '^## 値の意味の契約$' "$doc"; then
+            printf '\n## 値の意味の契約\n判定: 当たらない（読むだけ）\n' >>"$doc"
+        fi
+        vc=(--artifact "$doc" --value-contract "$doc")
+    fi
+    er append --skill "$1" --artifact a.txt ${vc[@]+"${vc[@]}"} --cmd "echo ok" --rc 0 --claim "[Read] a.txt がある（a.txt:L1）" --unverified なし
 }
 
 # lgtm: tmp/plan.md に plan-lgtm の判定の節を足す（$1=判定）
@@ -1301,6 +1315,7 @@ wiring() {
     local T; T="$(cat "$L")"
     assert_has "worker-launch が worker-spec.py の存在を確かめる" "$T" "test -f ~/.claude/scripts/worker-spec.py"
     assert_has "worker-launch が evidence-report.py の存在を確かめる" "$T" "test -f ~/.claude/scripts/evidence-report.py"
+    assert_has "worker-launch が value-contract.py の存在を確かめる" "$T" "test -f ~/.claude/scripts/value-contract.py"
     local n
     for n in "$NEXT_IMPL" "$NEXT_PARTIAL" "$NEXT_POST"; do
         assert_has "worker-launch の次の一手の表が gate の文と同じ: ${n:0:20}" "$T" "$n"

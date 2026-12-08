@@ -26,6 +26,7 @@ python3 ~/.claude/scripts/evidence-report.py append --skill <名前> \
   (--cmd "<回したコマンド>" --rc <終了コード>)… | --no-cmd \
   [--claim "<照合度ラベル> <主な主張>"]… [--unverified "<未確認のこと>"]… \
   [--title "<題名>"] [--plan <対象の計画> [--plan-hash <控えた hash>]] [--run <実行 ID>] [--verdict <判定>]
+python3 ~/.claude/scripts/evidence-report.py append --skill ask|design --value-contract <tmp/research.md か tmp/plan.md> …  # ask・design は必須
 python3 ~/.claude/scripts/evidence-report.py append --skill verify --head <SHA> --range <k> --range-hash <h> --verdict PASS|FAIL …  # 段 P
 python3 ~/.claude/scripts/evidence-report.py append --skill review --head <レビューした HEAD> …  # review（今の HEAD と違えば rc=4）
 python3 ~/.claude/scripts/evidence-report.py run-id                    # 実行 ID（32 桁）
@@ -39,6 +40,8 @@ python3 ~/.claude/scripts/evidence-report.py rotate                     # 退避
 
 全サブコマンドに `--file <path>`（既定 `tmp/report.md`）。別の worktree・別の cwd から引くときは `--file <wt>/tmp/report.md` と絶対パスの `--plan` を渡す。節に書くパスは報告ファイルの repo の root からの相対に正規化されるので、どの cwd から引いても一致する。パス（成果物・計画）にバッククォート・改行・タブがあると rc=2（節の形が壊れるため）。`--cmd`・`--unverified` の空と、照合度ラベルだけの `--claim` も rc=2。
 
+**ask・design は `--value-contract <主成果物>` が必須**（ask は `tmp/research.md`、design は `tmp/plan.md`。同じパスを `--artifact` にも渡す。無い・主成果物でない・`--artifact` に無い・通常ファイルでないと rc=2。主成果物が無いときは `--artifact` の実在の検査が先に rc=2 を返す（value-contract.py を直接呼んだときの「文書が無い」は rc=4）。ask・design 以外の skill が渡しても rc=2）。CLI は節を書く前に、値の意味の契約（`./value-contract.md`）の検査を同じ文書に流す（ask は今回の追記ブロック、design は全体。反例の `実行:` のコマンドは、同じ呼び出しの `--cmd` のどれかと一致しなければならない。`--no-cmd` なら照合する相手が空なので、当たる文書は欠けになる）。欠けがあれば stdout に `欠け:` の行を出して rc=1 で、報告ファイルには何も書かない（検査に落ちた試行で、工程が完了扱いにならないため）。呼び出し元は `欠け:` の行に従って文書を直し、append を流し直す。同じディレクトリに `value-contract.py` が無ければ rc=4。
+
 **主張・未確認には秘密を書かない**（`/create-pr` が主張を言い換えて公開の PR 本文の「テストで確かめたこと」の材料にする。CLI は値を伏せない）。`--remote` の `git ls-remote` は 30 秒で打ち切る（`EVIDENCE_REPORT_REMOTE_TIMEOUT` で変えられる。時間切れは rc=4）。
 
 ### 終了コードと呼び出し元の扱い
@@ -46,10 +49,10 @@ python3 ~/.claude/scripts/evidence-report.py rotate                     # 退避
 | rc | 意味 | 理由の先頭の語 | 呼び出し元の扱い |
 |---|---|---|---|
 | 0 | 成功 | — | 続ける |
-| 1 | 検査の欠け（check）・該当なし（verdict） | `欠け:`・`該当なし:` | 欠けを見せて止める（`/create-pr` は確かめる） |
+| 1 | 検査の欠け（check）・該当なし（verdict）・値の意味の契約の欠け（append の ask・design） | `欠け:`・`該当なし:` | 欠けを見せて止める（`/create-pr` は確かめる）。append（ask・design）の値の意味の契約の欠けは、`欠け:` の行に従って直し、append を流し直す |
 | 2 | 引数不正 | `引数:` | 止めて報告する（skill の手順か CLI の版の食い違い。手で引数を変えて通さない） |
 | 3 | 別のブランチの報告ファイル（前の作業の残骸） | `別のブランチ:` | 下の「題材の鍵」の手順で退避かキャンセルを確かめる |
-| 4 | 前提が成り立たない（`check --since` が今の節の数より大きい・`--since-hash` の節 1〜k の hash が控えと違う＝報告ファイルが退避・差し替えされた・detached HEAD・レビュー中に計画が変わった・検証役の HEAD や作業ツリー・`git ls-remote` の失敗） | `前提:` | 止めて報告する |
+| 4 | 前提が成り立たない（`check --since` が今の節の数より大きい・`--since-hash` の節 1〜k の hash が控えと違う＝報告ファイルが退避・差し替えされた・detached HEAD・レビュー中に計画が変わった・検証役の HEAD や作業ツリー・`git ls-remote` の失敗・value-contract.py が同じディレクトリに無い・検査する文書が読めない（文字コード・権限）） | `前提:` | 止めて報告する |
 | 5 | 想定外（捕まえていない例外。python の既定の rc=1 と取り違えないため別にする） | `想定外:` | 止めて報告する |
 | その他 | python3 が起動できない・スクリプトが無い（rc=2 になる。だから呼ぶ前に `test -f` で確かめる）など | — | 止めて報告する |
 

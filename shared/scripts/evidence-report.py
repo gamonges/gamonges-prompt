@@ -9,6 +9,7 @@
                                [--title <題名>] [--plan <p> [--plan-hash <h>]] [--run <ID>]
                                [--verdict <値>] [--head <SHA> --range <k> --range-hash <h>]（verify）
                                [--head <SHA>]（review。レビューした版。check --verify-pr が段 P の HEAD と照合する）
+                               --value-contract <文書>（ask・design は必須。値の意味の契約の検査に落ちたら節を書かない）
     evidence-report.py check   [--require a,b] [--verify] [--verify-pr] [--remote]
     evidence-report.py verdict --skill review-plan --plan <p> --run <ID> [--plan-hash <h>]
     evidence-report.py verdict --skill plan-lgtm --plan <p> [--plan-hash <h>] [--after <ISO 8601>]
@@ -31,6 +32,7 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+import importlib.util
 import os
 import re
 import subprocess
@@ -49,6 +51,11 @@ VERDICTS = {
 STANDARD = ("ask", "design", "review-plan", "plan-lgtm", "implement", "review", "fix-lgtm-implement")
 # grill は任意の工程なので標準の工程（STANDARD）には数えず、節を書けるようにだけする
 KNOWN = STANDARD + ("verify", "grill")
+# 証拠の節を書く前に、値の意味の契約（shared/skills/brief/reference/value-contract.md）を検査する工程と対象のブロック。
+# ask の research.md は追記型なので今回のブロック、design の計画は全体を見る
+VALUE_CONTRACT_BLOCK = {"ask": "last", "design": "all"}
+# 値の意味の契約を検査する文書は工程の主成果物に固定する（合格した別の文書を検査させて、欠けた成果物を完了扱いにさせないため）
+VALUE_CONTRACT_DOC = {"ask": "tmp/research.md", "design": "tmp/plan.md"}
 DASH = " — "
 HEADER = re.compile(r"^## (\S+) — (\S+) — (.+)$")
 
@@ -399,6 +406,19 @@ def validate_append(a, root):
         die(2, "引数: --head は verify と review の節だけが持つ")
     if skill != "verify" and not arts:
         die(2, "引数: --artifact が要る（成果物のパス）")
+    if skill in VALUE_CONTRACT_BLOCK:
+        if not a.value_contract:
+            die(2, "引数: ask・design は --value-contract が要る（値の意味の契約を検査する文書。tmp/research.md か tmp/plan.md）")
+        doc = VALUE_CONTRACT_DOC[skill]
+        if rel_to_root(root, a.value_contract, "--value-contract") != doc:
+            die(2, "引数: {} の --value-contract は {}（工程の主成果物。{}）".format(skill, doc, a.value_contract))
+        if doc not in arts:
+            die(2, "引数: --value-contract の {} を --artifact にも渡す（検査した文書を節に成果物として記録するため）".format(doc))
+        if not os.path.isfile(os.path.join(root, doc)):
+            # 名前付きパイプ・ディレクトリは開かない（open が報告ファイルのロックの中で待つ・失敗するため）
+            die(2, "引数: --value-contract は通常ファイル（{}）".format(a.value_contract))
+    elif a.value_contract:
+        die(2, "引数: --value-contract は ask・design の節だけが持つ")
     plan = None
     if skill in ("review-plan", "plan-lgtm", "fix-lgtm-implement"):
         if not a.plan:
@@ -421,6 +441,29 @@ def validate_append(a, root):
                 .format(a.plan_hash[:12], h[:12]))
         plan = (rel, h)
     return arts, rcs, plan
+
+
+def load_value_contract():
+    # install 先でも同じディレクトリに並ぶ（setup.sh が shared/scripts/*.py を実体コピーする）
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "value-contract.py")
+    if not os.path.isfile(path):
+        die(4, "前提: value-contract.py が無い（{}）。./setup.sh install が要る".format(path))
+    spec = importlib.util.spec_from_file_location("value_contract", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def value_contract_problems(a):
+    """値の意味の契約の欠けを返す。照合するコマンドは同じ呼び出しの --cmd のすべて（--no-cmd なら空で照合する）"""
+    vc = load_value_contract()
+    try:
+        # 読めない文書（文字コード・権限）は検査の CLI と同じく前提（rc=4）にする
+        text = vc.read_doc(a.value_contract)
+        problems, _ = vc.check(text, VALUE_CONTRACT_BLOCK[a.skill], list(a.cmd))
+    except vc.Fail as e:
+        die(e.rc, e.msg)
+    return problems
 
 
 def build_section(a, arts, rcs, plan, sections):
@@ -474,6 +517,13 @@ def cmd_append(a):
         else:
             sections = []
         arts, rcs, plan = validate_append(a, root)
+        if a.skill in VALUE_CONTRACT_BLOCK:
+            # 検査に落ちた試行で節が残ると、節の有無で見る完了の照合（worker-spec.py）を通ってしまう。節を書く CLI が検査を持つ
+            problems = value_contract_problems(a)
+            if problems:
+                for p in problems:
+                    print(p)
+                die(1, "欠け: 値の意味の契約に {} 件。証拠の節は書かない（{} か --cmd・--rc を直して流し直す）".format(len(problems), a.value_contract))
         if a.skill == "plan-lgtm":
             # plan-lgtm の節は今回の review-plan の節を写したもの。照合せずに書くと、判定の後に差し替わった計画に LGTM が付く
             rp = find_review_plan(sections, clean(a.run))
@@ -861,6 +911,7 @@ def main(argv):
     ap.add_argument("--head")
     ap.add_argument("--range")
     ap.add_argument("--range-hash")
+    ap.add_argument("--value-contract")
 
     cp = sub.add_parser("check")
     common(cp)
