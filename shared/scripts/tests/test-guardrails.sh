@@ -2060,6 +2060,50 @@ for layout in old new both; do
     assert_hook_empty "SY-4 [$layout] 同期済みなら何も出さず exit 0（毎セッション鳴る通知は無視される）" "$out"
 done
 
+# worker の禁止事項（~/.claude/worker-rules/）。worker-spec.py の既定の読み場所で、古いと古い禁止事項が
+# 指示書に写る。scripts が同期していても知らせる（scripts の通知に相乗りすると、こちらだけのずれが黙る）
+sy_rules() {  # $1=名前 → scripts は同期・worker-rules も同期した sandbox HOME
+    local h base
+    h="$(make_sync_fixture "$1" new repo-body)"
+    base="${h%/home}"
+    mkdir -p "$base/repo/shared/worker-rules" "$h/.claude/worker-rules"
+    printf '%s\n' '- rule' > "$base/repo/shared/worker-rules/common.md"
+    printf '%s\n' '- rule' > "$h/.claude/worker-rules/common.md"
+    echo "$h"
+}
+h="$(sy_rules wr-sync)"
+assert_hook_empty "SY-5 scripts と worker-rules が両方同期していれば何も出さない" "$(run_sync_hook "$h")"
+
+h="$(sy_rules wr-diff)"
+printf '%s\n' '- edited' > "$h/.claude/worker-rules/common.md"
+ctx="$(sync_context "$(run_sync_hook "$h")")"
+assert_contains "SY-6 worker-rules だけ違えば common.md を名指しする" "$ctx" "common.md (差分あり)"
+assert_contains "SY-6 worker-rules の通知と分かる見出しを付ける" "$ctx" "[worker-rules 未同期]"
+assert_not_contains "SY-6 scripts は同期しているので scripts の通知は出さない" "$ctx" "[scripts 未同期]"
+assert_contains "SY-6 worker-rules の通知でも hook は exit 0" "rc=$(cat "$RC_FILE")" "rc=0"
+
+h="$(sy_rules wr-orphan)"
+printf '%s\n' '- old' > "$h/.claude/worker-rules/gone.md"
+assert_contains "SY-7 インストール先にだけある md を orphan として知らせる" "$(sync_context "$(run_sync_hook "$h")")" "gone.md (orphan)"
+
+h="$(sy_rules wr-missing)"
+rm "$h/.claude/worker-rules/common.md"
+assert_contains "SY-8 未インストールの md を知らせる" "$(sync_context "$(run_sync_hook "$h")")" "common.md (未インストール)"
+
+h="$(sy_rules wr-both)"
+printf '%s\n' local-edit > "$h/.claude/scripts/hook-a.sh"
+printf '%s\n' '- edited' > "$h/.claude/worker-rules/common.md"
+ctx="$(sync_context "$(run_sync_hook "$h")")"
+assert_contains "SY-9 両方ずれていれば scripts の通知を出す" "$ctx" "hook-a.sh (差分あり)"
+assert_contains "SY-9 両方ずれていれば worker-rules の通知も出す" "$ctx" "common.md (差分あり)"
+
+# install 元が shared/worker-rules を持たない古いブランチにある間は比べない（全件を未インストールと誤報しない）
+h="$(make_sync_fixture wr-norepo new repo-body)"
+mkdir -p "$h/.claude/worker-rules"
+printf '%s\n' '- rule' > "$h/.claude/worker-rules/common.md"
+out="$(run_sync_hook "$h")"
+assert_hook_empty "SY-10 install 元に shared/worker-rules が無ければ worker-rules を比べず黙る" "$out"
+
 # --- DG: 破壊的 git の判定（Claude 側。turn_id なし）。検出の分岐ごとに ask の例と素通しの例を置く ---
 # 分岐を 1 つ消しても他の分岐のテストは通るので、分岐ごとに両側を持たないと、その分岐が黙って消えても気づけない
 dg() { t_expect "DG $1" "$2" "$3" "$CONFIRM_HOOK"; }

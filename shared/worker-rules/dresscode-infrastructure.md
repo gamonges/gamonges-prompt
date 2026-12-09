@@ -1,0 +1,1 @@
+- Datadog・AWS の設定に書き込まない（apply スクリプトの --apply・terraform apply・cdk deploy・Datadog の画面や API での変更を含む）。dry-run・plan・diff は可

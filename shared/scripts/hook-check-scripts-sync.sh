@@ -4,6 +4,7 @@
 # --------------------------
 # SessionStart hook。~/.claude/scripts/ が repo と同期しているかを cmp で照合し、
 # ズレていればメインエージェントに通知する。
+# あわせて ~/.claude/worker-rules/（worker-spec.py の既定の禁止事項）も install 元の shared/worker-rules/ と照合する。
 #
 # scripts は実体コピー方式のため「編集・pull したが ./setup.sh install を忘れた」状態が
 # 静かに成立する（hook は失敗せず古いスクリプトで動き続ける）。人間が忘れることを前提に
@@ -78,18 +79,48 @@ for installed in "$INSTALLED"/*.sh "$INSTALLED"/*.py; do
     fi
 done
 
-[ ${#stale[@]} -eq 0 ] && exit 0
+# worker の禁止事項。ずれていると古い禁止事項が worker の指示書に写る（失敗はしない）。
+# install 元が shared/worker-rules を持たない古いブランチにある間は比べない
+INSTALLED_RULES="$HOME/.claude/worker-rules"
+REPO_RULES="${repo_dir}/shared/worker-rules"
+stale_rules=()
+if [ -d "$REPO_RULES" ]; then
+    for rule in "$REPO_RULES"/*.md; do
+        [ -f "$rule" ] || continue
+        name=$(basename "$rule")
+        if [ -L "$INSTALLED_RULES/$name" ] || [ ! -f "$INSTALLED_RULES/$name" ]; then
+            stale_rules+=("${name} (未インストール)")
+        elif ! cmp -s "$rule" "$INSTALLED_RULES/$name"; then
+            stale_rules+=("${name} (差分あり)")
+        fi
+    done
+    for installed in "$INSTALLED_RULES"/*.md; do
+        [ -e "$installed" ] || [ -L "$installed" ] || continue
+        name=$(basename "$installed")
+        [ -f "$REPO_RULES/$name" ] && continue
+        stale_rules+=("${name} (orphan)")
+    done
+fi
+
+[ ${#stale[@]} -eq 0 ] && [ ${#stale_rules[@]} -eq 0 ] && exit 0
 
 # bash 3.2 では set -u 下で空配列を "${arr[@]}" 展開すると unbound variable となり
-# exit 127 で終わる（実測）。上のガードで空は弾いているが、ガードを消しただけで
-# 「常に exit 0」の契約が破れるのは危うい。${arr[@]+...} で構造的に保証する
-list=$(printf '%s, ' ${stale[@]+"${stale[@]}"})
-list=${list%, }
+# exit 127 で終わる（実測）。片方だけ空のことがあるので ${arr[@]+...} で構造的に保証する
+msg=""
+if [ ${#stale[@]} -gt 0 ]; then
+    list=$(printf '%s, ' ${stale[@]+"${stale[@]}"})
+    msg="⚠️ [scripts 未同期] ${#stale[@]} 件が repo と一致していません: ${list%, }。hook は失敗せず古いスクリプトで動き続けるため、メインチェックアウトで \`./setup.sh install\` を実行してください。"
+fi
+if [ ${#stale_rules[@]} -gt 0 ]; then
+    list=$(printf '%s, ' ${stale_rules[@]+"${stale_rules[@]}"})
+    [ -n "$msg" ] && msg="${msg} "
+    msg="${msg}⚠️ [worker-rules 未同期] ~/.claude/worker-rules/ の ${#stale_rules[@]} 件が repo と一致していません: ${list%, }。worker-spec.py が古い禁止事項を指示書に写すため、メインチェックアウトで \`./setup.sh install\` を実行してください。"
+fi
 
-jq -n --arg list "$list" --arg n "${#stale[@]}" '{
+jq -n --arg msg "$msg" '{
   hookSpecificOutput: {
     hookEventName: "SessionStart",
-    additionalContext: ("⚠️ [scripts 未同期] \($n) 件が repo と一致していません: \($list)。hook は失敗せず古いスクリプトで動き続けるため、メインチェックアウトで `./setup.sh install` を実行してください。")
+    additionalContext: $msg
   }
 }' 2>/dev/null || true
 

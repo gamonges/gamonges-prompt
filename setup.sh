@@ -5,7 +5,8 @@
 # =============================================================================
 #
 # このスクリプトは、リポジトリ内の Skills, Agents (subagent 定義), settings.json を ~/.claude/ 配下に
-# シンボリックリンクとして、Scripts を実体コピーとして配置します。
+# シンボリックリンクとして、Scripts と worker の禁止事項（shared/worker-rules/ → ~/.claude/worker-rules/）を
+# 実体コピーとして配置します。
 # これにより、すべてのプロジェクトで共通して使用できるようになります。
 # nvim/ は ~/.config/nvim へ symlink します（Claude と Codex の共通の段。Codex の段では張りません）。
 #
@@ -41,6 +42,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 共通資産（Claude Code・Codex の両方が使うもの）は shared/ に置く。claude/ に残るのは Claude Code 固有の settings.json だけ
 REPO_SKILLS_DIR="${SCRIPT_DIR}/shared/skills"
 REPO_SCRIPTS_DIR="${SCRIPT_DIR}/shared/scripts"
+# worker の禁止事項。worker-spec.py が自分の位置の ../worker-rules を読むので、~/.claude/scripts/ の隣へ実体コピーする
+REPO_WORKER_RULES_DIR="${SCRIPT_DIR}/shared/worker-rules"
+CLAUDE_WORKER_RULES_DIR="${HOME}/.claude/worker-rules"
 REPO_GLOBAL_RULES="${SCRIPT_DIR}/shared/global-rules.md"
 REPO_COMMANDS_DIR="${SCRIPT_DIR}/claude/commands"
 # Claude Code がユーザーレベルの subagent を読み込むのは ~/.claude/agents/ だけ（サブフォルダも再帰的に読む）
@@ -648,6 +652,80 @@ install_scripts() {
     fi
 
     log_info "Scripts: ${count} 件インストール完了（スクリプト編集後は ./setup.sh install の再実行が必要）"
+}
+
+# worker の禁止事項のインストール（実体コピー）
+#
+# worker-spec.py は --rules-dir を省くと自分の位置の ../worker-rules を読む。scripts と同じ理由
+# （メインチェックアウトのブランチ切替で消える）で symlink にせず、install のたびに実体をコピーする。
+# 前回 sha は scripts の記録とは別に ~/.claude/worker-rules/.installed-from に持ち、全件のコピーと
+# orphan の退避が済んでから書く。先に書くと、途中で止まった回の後に「前回 sha と違う」と誤って退避を積む
+install_worker_rules() {
+    local src_dir="$REPO_WORKER_RULES_DIR"
+    local target_dir="$CLAUDE_WORKER_RULES_DIR"
+    if [[ ! -d "$src_dir" ]]; then
+        log_warning "  ! ${src_dir} がありません。Worker rules を省略します"
+        return 0
+    fi
+    log_info "Worker rules をインストールしています（実体コピー）..."
+    mkdir -p "$target_dir"
+
+    local prev_sha=""
+    if [[ -f "${target_dir}/.installed-from" ]]; then
+        prev_sha=$(cut -f3 "${target_dir}/.installed-from" 2>/dev/null || true)
+    fi
+
+    local count=0 src name target
+    for src in "$src_dir"/*.md; do
+        [ -f "$src" ] || continue
+        name=$(basename "$src")
+        target="${target_dir}/${name}"
+        if [[ -L "$target" ]]; then
+            rm "$target"
+        elif [[ -d "$target" ]]; then
+            log_warning "  ! ${name} はディレクトリです。退避します"
+            mv "$target" "${target}.backup.$(date +%Y%m%d%H%M%S).$$"
+        elif [[ -f "$target" ]] && ! cmp -s "$src" "$target"; then
+            # 前回 sha の内容から変わっているものだけをローカル改変とみなす（install_scripts と同じ判定）。
+            # 前回 sha が無い・その sha にファイルが無いときは初回で、守るべき改変は無い
+            if [[ -n "$prev_sha" ]] \
+                && git -C "$SCRIPT_DIR" cat-file -e "${prev_sha}:shared/worker-rules/${name}" 2>/dev/null \
+                && ! git -C "$SCRIPT_DIR" show "${prev_sha}:shared/worker-rules/${name}" 2>/dev/null | cmp -s - "$target"; then
+                cp "$target" "${target}.backup.$(date +%Y%m%d%H%M%S).$$"
+                log_warning "  ! ${name} はローカル改変あり。バックアップしました"
+            fi
+        fi
+        # worker-spec が読んでいる最中に半端な中身を見せないよう、rename(2) で置き換える
+        cp "$src" "${target}.new"
+        mv -f "${target}.new" "$target"
+        log_success "  ✓ ${name}"
+        count=$((count + 1))
+    done
+
+    # repo から消えた md は退避する。残すと、消えた repo の禁止事項が置いてあるように見える。
+    # ~/.claude/worker-rules/ は install だけが書く場所なので、scripts と違い --prune-scripts を待たない
+    local orphans=() installed n
+    for installed in "$target_dir"/*.md; do
+        [ -e "$installed" ] || [ -L "$installed" ] || continue
+        n=$(basename "$installed")
+        [ -f "${src_dir}/${n}" ] && continue
+        orphans+=("$n")
+    done
+    if [ ${#orphans[@]} -gt 0 ]; then
+        local backup_dir="${target_dir}/.orphan-backup.$(date +%Y%m%d%H%M%S).$$"
+        mkdir -p "$backup_dir"
+        for n in "${orphans[@]}"; do
+            log_warning "  ! 退避: ${n} は repo に無い orphan → ${backup_dir}/"
+            mv "${target_dir}/${n}" "${backup_dir}/${n}"
+        done
+    fi
+
+    printf '%s\t%s\t%s\n' "$SCRIPT_DIR" \
+        "$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)" \
+        "$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
+        > "${target_dir}/.installed-from"
+
+    log_info "Worker rules: ${count} 件インストール完了（shared/worker-rules/ の編集後は ./setup.sh install の再実行が必要）"
 }
 
 # 「自分のリンク」か。Codex 側の install・uninstall・status と verify-skills.sh の check 8 で同じ本体を使う
@@ -1408,6 +1486,26 @@ uninstall() {
         rm "${scripts_target_dir}/.installed-from"
     fi
 
+    # Worker rules の削除。repo と同じ中身の md だけを消し、手で変えたものは残す
+    local rules_count=0 rule rule_target
+    for rule in "$REPO_WORKER_RULES_DIR"/*.md; do
+        [ -f "$rule" ] || continue
+        rule_target="${CLAUDE_WORKER_RULES_DIR}/$(basename "$rule")"
+        if [[ -f "$rule_target" && ! -L "$rule_target" ]] && cmp -s "$rule" "$rule_target"; then
+            rm "$rule_target"
+            ((rules_count++)) || true
+        elif [[ -e "$rule_target" || -L "$rule_target" ]]; then
+            log_warning "  ! スキップ: worker-rules/$(basename "$rule")（repo と差分あり。手動で確認してください）"
+        fi
+    done
+    if [[ -f "${CLAUDE_WORKER_RULES_DIR}/.installed-from" ]]; then
+        rm "${CLAUDE_WORKER_RULES_DIR}/.installed-from"
+    fi
+    rmdir "$CLAUDE_WORKER_RULES_DIR" 2>/dev/null || true
+    if [[ $rules_count -gt 0 ]]; then
+        log_success "  ✓ 削除: worker-rules ${rules_count} 件"
+    fi
+
     # Settings の削除
     local settings_source="${SCRIPT_DIR}/claude/settings.json"
     local settings_target="${CLAUDE_DIR}/settings.json"
@@ -1451,7 +1549,7 @@ uninstall() {
 
     uninstall_launchd
 
-    log_info "削除完了 - Scripts: ${scripts_count} 件, Skills: ${skills_count} 件, Commands: ${commands_count} 件, Agents: ${agents_count} 件, Settings: ${settings_count} 件, Neovim: ${nvim_count} 件"
+    log_info "削除完了 - Scripts: ${scripts_count} 件, Worker rules: ${rules_count} 件, Skills: ${skills_count} 件, Commands: ${commands_count} 件, Agents: ${agents_count} 件, Settings: ${settings_count} 件, Neovim: ${nvim_count} 件"
 }
 
 # 状態表示
@@ -1588,6 +1686,33 @@ show_status() {
     fi
 
     echo ""
+    # worker-spec.py の既定の読み場所。無い・古いと spec が rc=4 で止まるか、古い禁止事項を写す
+    echo -e "${BLUE}[Worker rules]${NC} (${CLAUDE_WORKER_RULES_DIR})"
+    if [[ -d "$CLAUDE_WORKER_RULES_DIR" ]]; then
+        local rule rule_name rule_target
+        for rule in "$REPO_WORKER_RULES_DIR"/*.md; do
+            [ -f "$rule" ] || continue
+            rule_name=$(basename "$rule")
+            rule_target="${CLAUDE_WORKER_RULES_DIR}/${rule_name}"
+            if [[ -f "$rule_target" && ! -L "$rule_target" ]] && cmp -s "$rule" "$rule_target"; then
+                echo -e "  ${GREEN}✓${NC} ${rule_name} (コピー済み)"
+            elif [[ -f "$rule_target" ]]; then
+                echo -e "  ${YELLOW}!${NC} ${rule_name} (repo と差分あり — ./setup.sh install で再コピー)"
+            else
+                echo -e "  ${RED}✗${NC} ${rule_name} (未インストール)"
+            fi
+        done
+        local installed_rule
+        for installed_rule in "$CLAUDE_WORKER_RULES_DIR"/*.md; do
+            [ -e "$installed_rule" ] || [ -L "$installed_rule" ] || continue
+            [ -f "${REPO_WORKER_RULES_DIR}/$(basename "$installed_rule")" ] && continue
+            echo -e "  ${YELLOW}!${NC} $(basename "$installed_rule") (repo に無い orphan — ./setup.sh install で退避)"
+        done
+    else
+        echo "  (ディレクトリが存在しません — ./setup.sh install が要る)"
+    fi
+
+    echo ""
     echo -e "${BLUE}[Skills]${NC} (${CLAUDE_SKILLS_DIR})"
     if [[ -d "$CLAUDE_SKILLS_DIR" ]]; then
         local has_skills=false
@@ -1667,6 +1792,8 @@ main() {
             warn_if_worktree
             init_claude_dir
             install_scripts "$prune_scripts"
+            echo ""
+            run_stage "Worker rules" install_worker_rules
             echo ""
             install_skills
             echo ""

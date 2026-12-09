@@ -440,10 +440,17 @@ run_all() {
     assert_rc "禁止 common.md が無い rc=4" 4
     assert_has "禁止 common.md が無い 理由" "$ERR" "common.md"
     assert_no_file "禁止 common.md が無い 書かない" "$SPEC"
+    # repo の md が無ければ common だけで書き、無いことを stderr と指示書の両方に 1 行で残す（打ち間違いに気づけるように）
     rules; rm "$RULES/demo.md"
     spec_pre ask
-    assert_rc "禁止 repo.md が無い rc=4" 4
-    assert_has "禁止 repo.md が無い 理由" "$ERR" "demo.md"
+    assert_rc "禁止 repo.md が無い rc=0（common だけで書く）" 0
+    assert_has "禁止 repo.md が無い stderr に注記" "$ERR" "repo 固有の禁止事項なし（$RULES/demo.md が無い）"
+    assert_has "禁止 repo.md が無い 指示書に注記" "$(cat "$SPEC" 2>/dev/null)" "repo 固有の禁止事項なし（$RULES/demo.md が無い）"
+    if printf '%s\n' "$(cat "$SPEC" 2>/dev/null)" | grep -q -e '^- repo 固有の禁止事項なし'; then fail "禁止 repo.md が無い 注記を項目の行にしない"; else pass "禁止 repo.md が無い 注記を項目の行にしない"; fi
+    rules
+    spec_pre ask
+    assert_not_has "禁止 repo.md がある 注記を出さない（stderr）" "$ERR" "repo 固有の禁止事項なし"
+    assert_not_has "禁止 repo.md がある 注記を出さない（指示書）" "$(cat "$SPEC" 2>/dev/null)" "repo 固有の禁止事項なし"
     rules; printf '# 共通\n\n見出しだけ\n' >"$RULES/common.md"
     spec_pre ask
     assert_rc "禁止 common.md が 0 項目 rc=1" 1
@@ -884,13 +891,13 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     OUT="$("$PY" "$FK/worker-spec.py" gate --spec "$SP_OLD" 2>&1)"; RC=$?
     assert_rc "gate check が rc=1 で欠けの行なし rc=1" 1
     assert_has "gate check が rc=1 で欠けの行なし 理由" "$OUT" "欠けの行なし"
-    # F-8: --rules-dir が無ければ rc=2（cwd の common.md を読まない）
+    # F-8: --rules-dir を空で明示したら rc=2（cwd の common.md を読まない。省いたときの既定は G-1 の節）
     printf -- '- cwd の禁止\n' >common.md; printf '' >demo.md
     next_spec
-    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --repo demo
-    assert_rc "spec --rules-dir が無い rc=2" 2
-    assert_has "spec --rules-dir が無い 理由" "$ERR" "--rules-dir"
-    assert_no_file "spec --rules-dir が無い 書かない" "$SPEC"
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "" --repo demo
+    assert_rc "spec --rules-dir が空 rc=2" 2
+    assert_has "spec --rules-dir が空 理由" "$ERR" "--rules-dir"
+    assert_no_file "spec --rules-dir が空 書かない" "$SPEC"
     rm -f common.md demo.md
     # F-9: 取り込めない箇条書きは rc=2（正常な common.md がある状態で repo.md に 1 行だけ）
     local line
@@ -1534,6 +1541,12 @@ wiring() {
     assert_has "worker-launch が worker-spec.py の存在を確かめる" "$T" "test -f ~/.claude/scripts/worker-spec.py"
     assert_has "worker-launch が evidence-report.py の存在を確かめる" "$T" "test -f ~/.claude/scripts/evidence-report.py"
     assert_has "worker-launch が value-contract.py の存在を確かめる" "$T" "test -f ~/.claude/scripts/value-contract.py"
+    # 禁止事項の正本は CLI と同じ install で入る。正本があれば CLI も --rules-dir の省略を知る版
+    assert_has "worker-launch が禁止事項の正本の存在を確かめる" "$T" "test -f ~/.claude/worker-rules/common.md"
+    local spec_block
+    spec_block="$(printf '%s\n' "$T" | awk '/^## 3\. /{f=1} f&&/^```$/{n++; if(n==2) exit; next} f&&n==1')"
+    assert_has "worker-launch の 3 節の例は spec のコマンドを書く（切り出せている）" "$spec_block" "worker-spec.py spec"
+    assert_not_has "worker-launch の 3 節の例は --rules-dir を書かない（既定の正本を読む）" "$spec_block" "--rules-dir"
     local n
     for n in "$NEXT_IMPL" "$NEXT_PARTIAL" "$NEXT_POST"; do
         assert_has "worker-launch の次の一手の表が gate の文と同じ: ${n:0:20}" "$T" "$n"
@@ -1722,6 +1735,143 @@ principles_wiring() {
     done
 }
 
+# ============================================================ G-1: 正本の禁止事項（shared/worker-rules/）
+
+RULES_REPO="$REPO_ROOT/shared/worker-rules"
+# example-repo-without-rules は正本にファイルの無い架空の repo（common だけで書き、注記が出る）
+WORKER_REPOS=(dresscode-app-sdk dresscode-backend dresscode-data-connector dresscode-frontend dresscode-infrastructure
+    gamonges-prompt example-repo-without-rules)
+# 移す前の正本（Kaka の home の worker-rules/）の項目。正本のファイルから作らない
+# （正本を書き換えて移す前の項目が落ちたら、このテストが落ちるため）
+OLD_COMMON=(
+    'GitHub Actions を実行しない（workflow_dispatch・rerun を含む）'
+    'マージしない'
+    'setup.sh install を実行しない'
+    'tmp/ をコミットしない'
+    'Greptile はオーナーの許可を取ってから呼ぶ'
+    'PR・issue のコメントやレビュースレッドへの返信は、文案ごとにオーナーの許可を取ってから投稿する'
+    'レビュー・CI・デプロイ・オーナーの答えを待つときは、sleep やポーリングで居座らずに、待っている理由を報告してターンを終える（待ちが解けたら Kaka が send で再開させる）'
+    'vitest・型検査・build は `bash ~/.claude/scripts/heavy-lock.sh <コマンド>` で包んで流す（重い処理を Mac 全体で 1 本ずつにする。12/4 にメモリを使い切って Mac が止まったため）'
+    '止める・消すのは、自分が起動して PID・コンテナの名前か ID を控えたものだけにする。pkill -f・killall や、docker の ancestor・name などの絞り込みで一括に stop・rm しない（ほかの worktree・セッションの dev サーバーや共有の DB を巻き込む）'
+)
+# old_repo_items <repo>: 移す前の repo 固有の項目（1 行 1 項目。空の repo は何も出さない）
+old_repo_items() {
+    case "$1" in
+        dresscode-backend)
+            printf '%s\n' 'vitest を全件で実行しない（pnpm test・sql-test・引数なしの vitest）。対象を絞る' ;;
+        dresscode-frontend)
+            printf '%s\n' 'vitest を全件で実行しない（pnpm test・sql-test・引数なしの vitest）。対象を絞る' \
+                'vitest には `--maxWorkers=3` を付ける（既定だと 11 本・約 4.5GB になる）' ;;
+        dresscode-infrastructure)
+            printf '%s\n' 'Datadog・AWS の設定に書き込まない（apply スクリプトの --apply・terraform apply・cdk deploy・Datadog の画面や API での変更を含む）。dry-run・plan・diff は可' ;;
+    esac
+}
+# Kaka のメモから足した項目（common は全 repo、backend は dresscode-backend だけ）。行頭の語で照らす
+ADDED_COMMON=('ブラウザは必ず headless で立てる。' 'PR を Ready にしない・--draft を外さない' '指示書で頼まれたとき以外は、ブランチ名を変えない')
+ADDED_BACKEND=('単独の typecheck のコマンド（pnpm run typecheck・tsc・tsrs）をローカルで流さない' 'make slot-assign が失敗したら、後続の make'
+    'develop 以外のブランチ（main・release）で make を使う前に' '全体の lint:check を流さない。' 'ローカルの DB を psql などで直接触らない' 'prisma migrate reset を流さない')
+# forbid_items <指示書>: 禁止事項の節の「- 」の行の中身（1 行 1 項目）
+forbid_items() {
+    awk '/^## 禁止事項$/{f=1;next} f&&/^## /{exit} f&&/^- /{sub(/^- /,"");print}' "$1"
+}
+# items_with_prefix <本文> <語>: 語で始まる項目の数
+items_with_prefix() {
+    local n=0 l
+    while IFS= read -r l; do [[ "$l" == "$2"* ]] && n=$((n + 1)); done <<<"$1"
+    echo "$n"
+}
+
+run_migrated_rules() {
+    new_repo || return
+    printf 'q\n' >tmp/context.md
+    local repo items it n want
+    for repo in "${WORKER_REPOS[@]}"; do
+        next_spec
+        ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES_REPO" --repo "$repo"
+        assert_rc "G-1 ${repo} 正本で spec rc=0" 0
+        [[ -f "$SPEC" ]] || continue
+        items="$(forbid_items "$SPEC")"
+        if [[ -f "$RULES_REPO/$repo.md" ]]; then
+            assert_not_has "G-1 ${repo} ファイルがあれば注記を出さない" "$(cat "$SPEC")" "repo 固有の禁止事項なし"
+        else
+            assert_has "G-1 ${repo} ファイルが無ければ指示書に注記" "$(cat "$SPEC")" "repo 固有の禁止事項なし（$RULES_REPO/$repo.md が無い）"
+            assert_has "G-1 ${repo} ファイルが無ければ stderr に注記" "$ERR" "repo 固有の禁止事項なし"
+        fi
+        for it in "${OLD_COMMON[@]}"; do
+            n="$(count_of "$items" "$it")"
+            if [[ "$n" == 1 ]]; then pass "G-1 ${repo} 移す前の共通の項目: ${it:0:20}"; else fail "G-1 ${repo} 移す前の共通の項目が ${n} 行: ${it}"; fi
+        done
+        while IFS= read -r it; do
+            [[ -n "$it" ]] || continue
+            n="$(count_of "$items" "$it")"
+            if [[ "$n" == 1 ]]; then pass "G-1 ${repo} 移す前の repo の項目: ${it:0:20}"; else fail "G-1 ${repo} 移す前の repo の項目が ${n} 行: ${it}"; fi
+        done < <(old_repo_items "$repo")
+        for it in "${ADDED_COMMON[@]}"; do
+            n="$(items_with_prefix "$items" "$it")"
+            if [[ "$n" == 1 ]]; then pass "G-1 ${repo} 足した共通の項目: ${it:0:20}"; else fail "G-1 ${repo} 足した共通の項目が ${n} 行: ${it}"; fi
+        done
+        for it in "${ADDED_BACKEND[@]}"; do
+            n="$(items_with_prefix "$items" "$it")"
+            want=0; [[ "$repo" == dresscode-backend ]] && want=1
+            if [[ "$n" == "$want" ]]; then pass "G-1 ${repo} backend の項目が ${want} 行: ${it:0:20}"; else fail "G-1 ${repo} backend の項目が ${n} 行（期待 ${want}）: ${it}"; fi
+        done
+        # 項目の総数 = CLI の push の 2 行 + 共通（移す前 9・足した 3）+ repo（移す前 + 足した backend の 6）
+        want=$((2 + ${#OLD_COMMON[@]} + ${#ADDED_COMMON[@]} + $(old_repo_items "$repo" | grep -c .)))
+        [[ "$repo" == dresscode-backend ]] && want=$((want + ${#ADDED_BACKEND[@]}))
+        n="$(printf '%s\n' "$items" | grep -c .)"
+        if [[ "$n" == "$want" ]]; then pass "G-1 ${repo} 禁止事項の項目が ${want} 行"; else fail "G-1 ${repo} 禁止事項の項目が ${n} 行（期待 ${want}）"; fi
+    done
+
+    # --rules-dir を省くと、repo の中の worker-spec.py は shared/worker-rules を読む。cwd の common.md は読まない
+    local explicit
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES_REPO" --repo dresscode-backend
+    explicit="$(forbid_items "$SPEC")"
+    printf -- '- cwd の禁止\n' >common.md; printf -- '- cwd の backend\n' >dresscode-backend.md
+    next_spec
+    ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --repo dresscode-backend
+    assert_rc "G-1 --rules-dir 省略 rc=0" 0
+    items="$(forbid_items "$SPEC" 2>/dev/null)"
+    assert_not_has "G-1 --rules-dir 省略 cwd の common.md を読まない" "$items" "cwd の"
+    if [[ -n "$items" && "$items" == "$explicit" ]]; then pass "G-1 --rules-dir 省略 正本を明示したときと同じ禁止事項"; else fail "G-1 --rules-dir 省略 禁止事項が正本の明示と違う: ${items:0:200}"; fi
+    rm -f common.md dresscode-backend.md
+
+    # インストール先の形（scripts/ の隣に worker-rules/）を写して、スクリプトの位置からの相対であることを確かめる
+    local inst="$BASE/inst$N"
+    mkdir -p "$inst/scripts" "$inst/worker-rules" "$BASE/explicit$N"
+    cp "$WS" "$REPO_ROOT/shared/scripts/evidence-report.py" "$REPO_ROOT/shared/scripts/value-contract.py" "$inst/scripts/"
+    printf -- '- 隣の共通\n' >"$inst/worker-rules/common.md"; printf -- '- 隣の demo\n' >"$inst/worker-rules/demo.md"
+    printf -- '- 明示の共通\n' >"$BASE/explicit$N/common.md"; : >"$BASE/explicit$N/demo.md"
+    next_spec
+    OUT="$("$PY" "$inst/scripts/worker-spec.py" spec --templates-dir "$TPL" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --repo demo 2>&1)"; RC=$?
+    assert_rc "G-1 写しの --rules-dir 省略 rc=0" 0
+    items="$(forbid_items "$SPEC" 2>/dev/null)"
+    assert_has "G-1 写しの --rules-dir 省略 隣の common を読む" "$items" "隣の共通"
+    assert_has "G-1 写しの --rules-dir 省略 隣の repo を読む" "$items" "隣の demo"
+    assert_not_has "G-1 写しの --rules-dir 省略 repo の正本を読まない" "$items" "ブラウザは必ず headless"
+    # 明示したらそれだけを読む（既定の隣も repo の正本も読まない）
+    next_spec
+    OUT="$("$PY" "$inst/scripts/worker-spec.py" spec --templates-dir "$TPL" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$BASE/explicit$N" --repo demo 2>&1)"; RC=$?
+    assert_rc "G-1 写しの --rules-dir 明示 rc=0" 0
+    items="$(forbid_items "$SPEC" 2>/dev/null)"
+    assert_has "G-1 写しの --rules-dir 明示 明示した common を読む" "$items" "明示の共通"
+    assert_not_has "G-1 写しの --rules-dir 明示 隣を読まない" "$items" "隣の"
+    # 隣に worker-rules/ が無ければ rc=4。理由に既定の場所と install（明示のときは注記を付けない）
+    rm -rf "$inst/worker-rules"
+    next_spec
+    OUT="$("$PY" "$inst/scripts/worker-spec.py" spec --templates-dir "$TPL" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --repo demo 2>&1)"; RC=$?
+    assert_rc "G-1 写しの既定に正本が無い rc=4" 4
+    assert_has "G-1 写しの既定に正本が無い 理由に既定のパス" "$OUT" "$inst/worker-rules/common.md"
+    assert_has "G-1 写しの既定に正本が無い 理由に install" "$OUT" "./setup.sh install"
+    assert_no_file "G-1 写しの既定に正本が無い 書かない" "$SPEC"
+    rm -f "$BASE/explicit$N/demo.md"
+    next_spec
+    OUT="$("$PY" "$inst/scripts/worker-spec.py" spec --templates-dir "$TPL" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$BASE/explicit$N" --repo demo 2>&1)"; RC=$?
+    assert_rc "G-1 明示に repo の md が無い rc=0" 0
+    assert_has "G-1 明示に repo の md が無い 注記に明示した dir のパス" "$OUT" "repo 固有の禁止事項なし（$BASE/explicit$N/demo.md が無い）"
+    assert_not_has "G-1 明示に repo の md が無い 既定の注記を付けない" "$OUT" "既定の場所"
+}
+
 # ============================================================ 実行
 
 PYS=(python3)
@@ -1730,6 +1880,7 @@ if [[ -x /usr/bin/python3 ]] && [[ "$(command -v python3)" != "/usr/bin/python3"
 for PY in "${PYS[@]}"; do
     LABEL="[$PY] "
     run_all
+    run_migrated_rules
     run_launch
     cd "$REPO_ROOT" || exit 1
     run_external

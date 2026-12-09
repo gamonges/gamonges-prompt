@@ -1,0 +1,12 @@
+- GitHub Actions を実行しない（workflow_dispatch・rerun を含む）
+- マージしない
+- setup.sh install を実行しない
+- tmp/ をコミットしない
+- Greptile はオーナーの許可を取ってから呼ぶ
+- PR・issue のコメントやレビュースレッドへの返信は、文案ごとにオーナーの許可を取ってから投稿する
+- レビュー・CI・デプロイ・オーナーの答えを待つときは、sleep やポーリングで居座らずに、待っている理由を報告してターンを終える（待ちが解けたら Kaka が send で再開させる）
+- vitest・型検査・build は `bash ~/.claude/scripts/heavy-lock.sh <コマンド>` で包んで流す（重い処理を Mac 全体で 1 本ずつにする。12/4 にメモリを使い切って Mac が止まったため）
+- 止める・消すのは、自分が起動して PID・コンテナの名前か ID を控えたものだけにする。pkill -f・killall や、docker の ancestor・name などの絞り込みで一括に stop・rm しない（ほかの worktree・セッションの dev サーバーや共有の DB を巻き込む）
+- ブラウザは必ず headless で立てる。headless で確かめられないときは headed に戻さず、報告して止まる（headed はオーナーの前面のウィンドウを奪う）
+- PR を Ready にしない・--draft を外さない（Ready はオーナーか Kaka が、PR 作成後の検査を確かめてから行う）
+- 指示書で頼まれたとき以外は、ブランチ名を変えない（tmp/report.md の証拠の照合がブランチ名で行われ、変えると次の工程が止まる。変えたいときは報告して止まる）
