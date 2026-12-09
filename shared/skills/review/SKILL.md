@@ -29,6 +29,22 @@ Perform comprehensive code review using specialized AI agents working in paralle
 
 - Pull Request exists for the current branch (draft or opened), OR the user appended a PR link or number after the command. Either way, the PR must be open and its head branch must be the current branch (the diff is taken from the local `HEAD`).
 - If not met: stop immediately, notify the user, do not proceed.
+- 例外: `--eval`（評価用の入口。過去の head を回し直して効果を数えるため）のときは PR を要しない。条件と飛ばす段は「評価用の入口」の節
+
+## 評価用の入口（`--eval`）
+
+```
+/review --eval --base <base の sha> [--pr <owner>/<repo>#<n>] [--lenses <dir>]
+```
+
+今の作業ツリーの HEAD を head とし、`<base>...HEAD` の差分をレビューする（過去の PR の指摘の時点の head を detached で checkout した使い捨ての worktree で回す）。
+
+- 止める条件: `--base` が無い・作業ツリーが dirty（`git --no-optional-locks status --porcelain` が空でない）・`git merge-base --is-ancestor <base> HEAD` が失敗する
+- 出力先: `out_dir=./tmp/review-eval`（通常は `./tmp/review`）。消去・観点の出力・スナップショット・`_overview.md`・unified.md・Phase 5 の edge の出力のすべてを `$out_dir` に向ける。`./tmp/review/` には触れない（通常のレビューの結果を消さない・/fix と atlas の変換が評価の結果を読まないため）。以下の本文の `tmp/review/` は `$out_dir` と読み替える
+- 飛ばす段: PR の確定（Phase 1 の PR の検査）・Phase 1.6（CI の取得）・Phase 5.5（Critical の再現。ヘッダに `**Critical の再現**: 対象外（評価）` と書く。評価の worktree は依存が入っておらず再現が揺れ、採点は再現を使わないため）・Phase 6（証拠の節。評価の worktree の `tmp/report.md` は工程の証拠ではないため）
+- PR の情報: `--pr` があれば `gh pr view <n> -R <owner>/<repo> --json title` だけを読む（読み取り）。本文は今の版で指摘の時点の版を取れないので読まず、`pr_body` は「なし（評価）」
+- unified.md の `**PR #…**` 行の代わりに `**評価**: base <sha> / head <sha>（PR <ref か なし>）` を書く。atlas の変換（`review-to-atlas-notes.py`）は PR 番号の行が無いと止まる。評価の結果を atlas の Notes に流さないため、止まるのが正しい
+- GitHub へは書き込まない（`gh pr comment`・`gh pr review`・`gh api` の GET 以外を使わない）
 
 ## Subagent Output Template
 
@@ -97,7 +113,36 @@ status: stable
 
 ### Phase 1: Collect PR Context
 
+`--eval` のときは、下の PR の確定のブロックの代わりに次を流し、`# Collect metadata & diff` の `base_branch`・`pr_title`・`pr_body` の 3 行も流さない（ここで決める）。以後の段は `$out_dir` に書く。
+
 ```bash
+# --eval: 評価用の入口（PR の確定と CI を飛ばす）
+out_dir=./tmp/review-eval
+base_branch="<--base の sha。無ければ空>"
+eval_pr="<--pr の <owner>/<repo>#<n>。無ければ空>"
+if [ -z "$base_branch" ]; then
+    echo "--eval needs --base <sha>"; exit 1
+fi
+if [ -n "$(git --no-optional-locks status --porcelain)" ]; then
+    echo "--eval needs a clean worktree"; exit 1
+fi
+if ! git merge-base --is-ancestor "$base_branch" HEAD; then
+    echo "--base $base_branch is not an ancestor of HEAD"; exit 1
+fi
+pr_number=eval
+pr_title="なし"
+if [ -n "$eval_pr" ]; then
+    pr_title=$(gh pr view "${eval_pr##*#}" -R "${eval_pr%#*}" --json title --jq '.title') || pr_title="なし（取得失敗）"
+fi
+pr_body="なし（評価）"
+# 前回の評価の結果だけを消す（./tmp/review は触らない）
+find "$out_dir" -mindepth 1 -maxdepth 1 -type f -delete 2>/dev/null; mkdir -p "$out_dir"
+```
+
+`--eval` でないときは `out_dir=./tmp/review` として次を流す。
+
+```bash
+out_dir=./tmp/review
 # Verify PR exists（引数の PR 番号または URL があればそれを使い、無ければ今のブランチの open な PR を探す）
 current_branch=$(git branch --show-current)
 if [ -z "$current_branch" ]; then
@@ -133,12 +178,13 @@ fi
 # PR が確定した直後に、前回の結果を消す（どちらの経路でもここを通る）。PR の確認より前で消すと、
 # PR の無いブランチで実行したときに /fix が読む前回の unified.md まで消える。
 # rm -f ./tmp/review/* は zsh では空のディレクトリで no matches found になるので find で消す
-find ./tmp/review -mindepth 1 -maxdepth 1 -type f -delete 2>/dev/null; mkdir -p ./tmp/review
+find "$out_dir" -mindepth 1 -maxdepth 1 -type f -delete 2>/dev/null; mkdir -p "$out_dir"
 
-# Collect metadata & diff
+# Collect metadata & diff（--eval では次の 3 行を流さない）
 base_branch=$(gh pr view "$pr_number" --json baseRefName --jq '.baseRefName')
 pr_title=$(gh pr view "$pr_number" --json title --jq '.title')
 pr_body=$(gh pr view "$pr_number" --json body --jq '.body')
+# ここから下は --eval でも流す
 head_sha=$(git rev-parse HEAD)  # unified.md のヘッダに書く。Notes の変換スクリプトがこの SHA と HEAD の一致で鮮度を判定する
 changed_files=$(git diff --name-only "${base_branch}...HEAD")
 full_diff=$(git diff "${base_branch}...HEAD")
@@ -146,14 +192,16 @@ commit_log=$(git log --oneline "${base_branch}...HEAD")
 diff_lines=$(git diff --stat "${base_branch}...HEAD" | tail -1)
 ```
 
-Phase 1 で決めた変数（`$pr_number`・`$base_branch`・`$full_diff`・`$commit_log` 等）は Phase 1.6 以降の bash ブロックでも使う。同じシェルで続けて実行するか、別の呼び出しにするなら `# Collect metadata & diff` 以降の取得だけをやり直す（PR の確定と消去は流し直さない。流し直すと Phase 1.6 が書いた今回の `_ci-failures.md` を消す。空のまま `gh pr checks ""` を呼ぶと別の PR の CI を見て、空の差分をレビューに渡す）。
+Phase 1 で決めた変数（`$out_dir`・`$pr_number`・`$base_branch`・`$full_diff`・`$commit_log` 等）は Phase 1.6 以降の bash ブロックでも使う。同じシェルで続けて実行するか、別の呼び出しにするなら `# Collect metadata & diff` 以降の取得だけをやり直す（PR の確定と消去は流し直さない。流し直すと Phase 1.6 が書いた今回の `_ci-failures.md` を消す。空のまま `gh pr checks ""` を呼ぶと別の PR の CI を見て、空の差分をレビューに渡す）。
 
 ### Phase 1.6: Collect CI Status
+
+`--eval` では行わない（`$pr_number` が PR を指さず、`gh pr checks` が別の PR を見るため）。
 
 PR の CI チェック結果を取得し、失敗があれば `tmp/review/_ci-failures.md` に記録する。後続の Phase 4 で unified.md の先頭セクションとして提示する。
 
 ```bash
-mkdir -p tmp/review
+mkdir -p "$out_dir"
 ci_checks=$(gh pr checks "$pr_number" --json name,state,bucket,link 2>/dev/null || echo "[]")
 failed_checks=$(echo "$ci_checks" | jq -c '.[] | select(.bucket == "fail")')
 ```
@@ -180,12 +228,12 @@ status: stable
 
 ### Phase 1.7: Static Scan
 
-リポジトリが ast-grep の規則（`sgconfig.yml`）を持つときだけ、差分のファイルにかける。規則はリポジトリが持ち、ここは実行と受け渡しだけを行う。どの分岐でも結果を `$static_scan` に 1 行で残し、Phase 2.5 で `_overview.md` に書く（黙って何もしない分岐を作らない）。ブロックの最後に出力する 1 行が `$static_scan` の値なので、それを控えて Phase 2.5 で使う（別の Bash 呼び出しではシェル変数が残らない。`base_branch` も同じなので、Phase 1 の値をこの呼び出しの中で代入してから実行する。Phase 1.7 を流し直すと、前回の結果を消してから作る）。
+リポジトリが ast-grep の規則（`sgconfig.yml`）を持つときだけ、差分のファイルにかける。規則はリポジトリが持ち、ここは実行と受け渡しだけを行う。どの分岐でも結果を `$static_scan` に 1 行で残し、Phase 2.5 で `_overview.md` に書く（黙って何もしない分岐を作らない）。ブロックの最後に出力する 1 行が `$static_scan` の値なので、それを控えて Phase 2.5 で使う（別の Bash 呼び出しではシェル変数が残らない。`base_branch`・`out_dir` も同じなので、Phase 1 の値をこの呼び出しの中で代入してから実行する。Phase 1.7 を流し直すと、前回の結果を消してから作る）。
 
 ```bash
-mkdir -p tmp/review
+mkdir -p "$out_dir"
 # 前回の結果を消す。残すと、ヒットの無い今回の実行でも古いヒットが今回の結果として渡る
-rm -f tmp/review/_static-scan.md tmp/review/_static-scan.rows tmp/review/_static-scan.err tmp/review/_static-scan.paths
+rm -f $out_dir/_static-scan.md $out_dir/_static-scan.rows $out_dir/_static-scan.err $out_dir/_static-scan.paths
 root=$(git rev-parse --show-toplevel)
 # 判定は先に当たったもので止める
 if [ ! -f "$root/sgconfig.yml" ]; then
@@ -196,32 +244,32 @@ elif ! command -v ast-grep >/dev/null 2>&1; then
 elif [ -z "${base_branch:-}" ]; then
   # 空のままだと差分は HEAD...HEAD になり、「対象なし」に化ける
   static_scan="失敗（base_branch が空。Phase 1 の取得をやり直す）"
-elif ! git diff --name-only --diff-filter=d -z "${base_branch}...HEAD" > tmp/review/_static-scan.paths 2> tmp/review/_static-scan.err; then
-  static_scan="失敗（$(head -n 1 tmp/review/_static-scan.err)）"
+elif ! git diff --name-only --diff-filter=d -z "${base_branch}...HEAD" > $out_dir/_static-scan.paths 2> $out_dir/_static-scan.err; then
+  static_scan="失敗（$(head -n 1 $out_dir/_static-scan.err)）"
 else
-  if [ ! -s tmp/review/_static-scan.paths ]; then
+  if [ ! -s $out_dir/_static-scan.paths ]; then
     # GNU xargs は空入力でも 1 回起動し、パスの無い scan は $root 全体を走査する
     static_scan="対象なし（差分に検査対象のファイルが無い）"
   else
     # --config を明示するのは、ast-grep が親ディレクトリへ設定を探し、repo の外の設定を拾うため。
     # `--` は、差分のファイル名をオプションとして読ませないため（`--max-results=1` という名前のファイルで残りのヒットが黙って落ちる）
     (cd "$root" && xargs -0 -r ast-grep scan --config "$root/sgconfig.yml" --json=stream --) \
-      < tmp/review/_static-scan.paths \
-      > tmp/review/_static-scan.jsonl 2> tmp/review/_static-scan.err
+      < $out_dir/_static-scan.paths \
+      > $out_dir/_static-scan.jsonl 2> $out_dir/_static-scan.err
     # error 重大度のヒットは、成功でも定型の 2 行を stderr に出して非 0 で終わる。
     # xargs の終了コード（GNU 123・BSD 1）もヒットと失敗を区別しないので、定型行を除いた stderr で判定する
     # 空行は別の -e にする（macOS の grep は空の選択肢 `(…|)` を構文エラーにする）。
     # grep 自体が失敗したら元の stderr を使う（捨てると失敗が 0 件に化ける）
     grep -v -E -e '^Error: [0-9]+ error\(s\) found in code\.$' \
       -e '^Help: Scan succeeded and found error level diagnostics in the codebase\.$' -e '^$' \
-      tmp/review/_static-scan.err > tmp/review/_static-scan.err.real
-    [ $? -le 1 ] || cp tmp/review/_static-scan.err tmp/review/_static-scan.err.real
-    hits=$(grep -c . tmp/review/_static-scan.jsonl)
-    err_head=$(head -n 1 tmp/review/_static-scan.err.real)
+      $out_dir/_static-scan.err > $out_dir/_static-scan.err.real
+    [ $? -le 1 ] || cp $out_dir/_static-scan.err $out_dir/_static-scan.err.real
+    hits=$(grep -c . $out_dir/_static-scan.jsonl)
+    err_head=$(head -n 1 $out_dir/_static-scan.err.real)
     if [ "$hits" -gt 0 ] && [ -n "$err_head" ]; then
-      static_scan="一部失敗（${hits} 件、tmp/review/_static-scan.md・${err_head}）"
+      static_scan="一部失敗（${hits} 件、$out_dir/_static-scan.md・${err_head}）"
     elif [ "$hits" -gt 0 ]; then
-      static_scan="${hits} 件（tmp/review/_static-scan.md）"
+      static_scan="${hits} 件（$out_dir/_static-scan.md）"
     elif [ -n "$err_head" ]; then
       static_scan="失敗（${err_head}）"
     else
@@ -231,17 +279,17 @@ else
       # range の行は 0 始まり。message の改行は表の行を割るので空白にする。
       # 失敗したら rows を消す（リダイレクトで jq の前に作られるので、残すと途中までの rows から md が作られる）
       jq -r '"| `\(.file):L\(.range.start.line + 1)` | \(.ruleId) | \(.message | gsub("[\\r\\n]+"; " ") | gsub("\\|"; "\\|")) |"' \
-        tmp/review/_static-scan.jsonl > tmp/review/_static-scan.rows \
-        || { rm -f tmp/review/_static-scan.rows; static_scan="一部失敗（${hits} 件、rows の生成に失敗）"; }
+        $out_dir/_static-scan.jsonl > $out_dir/_static-scan.rows \
+        || { rm -f $out_dir/_static-scan.rows; static_scan="一部失敗（${hits} 件、rows の生成に失敗）"; }
     fi
     # err は失敗の証拠なので、定型行以外があるときだけ残す
-    if [ -n "$err_head" ]; then mv tmp/review/_static-scan.err.real tmp/review/_static-scan.err; else rm -f tmp/review/_static-scan.err tmp/review/_static-scan.err.real; fi
-    rm -f tmp/review/_static-scan.jsonl
+    if [ -n "$err_head" ]; then mv $out_dir/_static-scan.err.real $out_dir/_static-scan.err; else rm -f $out_dir/_static-scan.err $out_dir/_static-scan.err.real; fi
+    rm -f $out_dir/_static-scan.jsonl
   fi
 fi
 # 後始末は全分岐の後に置く（git diff が失敗した分岐にも paths が残りうる）。空の err は失敗の証拠ではないので消す
-rm -f tmp/review/_static-scan.paths
-[ -s tmp/review/_static-scan.err ] || rm -f tmp/review/_static-scan.err
+rm -f $out_dir/_static-scan.paths
+[ -s $out_dir/_static-scan.err ] || rm -f $out_dir/_static-scan.err
 echo "$static_scan"
 ```
 
@@ -300,14 +348,14 @@ The main agent analyzes the PR holistically before launching subagents. This ana
 
 <!-- tmp-frontmatter: tmp/review/_overview.md -->
 ```bash
-mkdir -p tmp/review
+mkdir -p "$out_dir"
 
 # PR 差分とコミット履歴のスナップショット
-echo "$full_diff" > tmp/review/_pr-diff.snapshot
-echo "$commit_log" > tmp/review/_commits.snapshot
+echo "$full_diff" > $out_dir/_pr-diff.snapshot
+echo "$commit_log" > $out_dir/_commits.snapshot
 
 # Phase 2 の分析結果（修正の目的 / アプローチ / 設計判断 / 影響範囲 / 人間レビュー観点 / 横展開の確認対象）
-cat > tmp/review/_overview.md <<'EOF'
+cat > $out_dir/_overview.md <<'EOF'
 ---
 type: Review Report
 title: {PR タイトル}
@@ -453,7 +501,7 @@ Codex は再起動の対象にしない（失敗は `--out` の `status` で返�
 
 選んだ観点が 0 本で Codex が `status: ok`（指摘 0 件を含む）なら、Codex の結果だけで unified.md を書き、`**観点の状態**:` は `選択なし` とする（0 本は失敗ではなく、点検する観点が無かっただけのため）。一部だけ未実施なら unified.md を書き、ヘッダの `**観点の状態**:` の行で未実施の観点と理由を示す（部分の結果にも価値があり、区別はその行で付くため）。
 
-`mkdir -p ./tmp/review` してから、**`./reference/unified-report-template.md`** に記載されたテンプレートに従って `./tmp/review/unified.md` を生成する。
+`mkdir -p "$out_dir"` してから、**`./reference/unified-report-template.md`** に記載されたテンプレートに従って `$out_dir/unified.md`（通常は `./tmp/review/unified.md`）を生成する。`--eval` ではヘッダの `**PR #…**` 行を `**評価**: base <sha> / head <sha>（PR <ref か なし>）` に置き換える。
 
 テンプレートには以下のセクションが含まれる（順序固定）:
 - ヘッダ（PR 番号 / ブランチ / レビュー対象の HEAD の SHA（Phase 1 の `$head_sha`。40 桁のまま） / レビュー日 / 差分規模 / プロジェクトタイプ / Codex レビュー / 観点の状態）
@@ -501,7 +549,7 @@ Phase 4 の集約結果が以下のいずれかに該当する場合、追加の
 
 ### Phase 5.5: Critical の再現
 
-Phase 4 で unified.md を書いたときだけ行う（Phase 5 を行ったら、その統合の後）。Critical を 1 件ずつ実行で確かめ、証明できたか・できなかったかを unified.md に書く。手順・判定・行の形・件数の数え方は `./reference/critical-repro.md` に従う。
+Phase 4 で unified.md を書いたときだけ行う（Phase 5 を行ったら、その統合の後）。`--eval` では行わず、ヘッダに `**Critical の再現**: 対象外（評価）` と書いて Phase 4 の「3. Console output」に進む。Critical を 1 件ずつ実行で確かめ、証明できたか・できなかったかを unified.md に書く。手順・判定・行の形・件数の数え方は `./reference/critical-repro.md` に従う。
 
 - Critical が 0 件なら実行役を起こさず、ヘッダに `**Critical の再現**: 対象なし（Critical 0 件）` を書く
 - Critical があれば、再現の実行役を **1 本だけ** 起こして全件（Claude の観点・Codex・edge の区別なし）を渡す。失敗しても再起動せず、全件を `判定できず` にする（毎回の工程に足す呼び出しを 1 本に保つため）
@@ -509,5 +557,7 @@ Phase 4 で unified.md を書いたときだけ行う（Phase 5 を行ったら�
 - ここで Phase 4 の「3. Console output」を出し、その後に Phase 6 へ進む（Critical 0 件・実行役の失敗の分岐でも同じ）
 
 ### Phase 6: 証拠の節
+
+`--eval` では行わない（評価の worktree の `tmp/report.md` は工程の証拠ではないため）。
 
 unified.md を書いた回は Phase 5.5 の結果を unified.md に書いた後（Critical 0 件・実行役の失敗の分岐を含む。Phase 5 を行ったら、その統合も済んだ後）、unified.md を書かなかった回は Phase 4 の後に、1 回だけ書く。`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill review --artifact tmp/review/unified.md --head <Phase 1 の $head_sha の値> --cmd <静的検査などで回したコマンド> --rc <終了コード> … --claim … --unverified …` で `tmp/report.md` に節を足す（回したコマンドが無ければ `--no-cmd`）。`--head` はレビューした版で、PR の後の工程の前提（`check --verify-pr`）が段 P の HEAD と照合する（今の HEAD と違えば rc=4。レビューの間にコミットしたら、レビューをやり直す）。主張は Critical の要旨と件数と再現の件数（`証明 N / 未証明 M / 判定できず K`。証明できた Critical はその旨）、未確認は Codex のレビューが未実施だったこと・未証明の Critical など。終了コードの扱いは正典の表に従う

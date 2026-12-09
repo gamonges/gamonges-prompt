@@ -4,7 +4,7 @@
 
 | | `/review` | `/review-plan` |
 |---|---|---|
-| 基底のパス | `tmp/review/codex-review.json` | `tmp/plan-review-codex.json` |
+| 基底のパス | `tmp/review/codex-review.json`（`--eval` では `tmp/review-eval/codex-review.json`） | `tmp/plan-review-codex.json` |
 | 起動するコマンド | `codex-run.sh review --base <base_branch の値> --out <out>` | `codex-run.sh plan --plan <対象の計画ファイル> --out <out>` |
 | 起動する位置 | Phase 3 の 3（Claude のレビュアーと同じターン） | フェーズ 1 の直後 |
 | 待ち合わせる位置 | Phase 4 の 1 の先頭（他のレビュアーの結果を読む前） | フェーズ 4 の先頭（`plan-review.md` を書く前） |

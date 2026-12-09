@@ -38,13 +38,14 @@ description: レビュー依頼された PR を「AI に任せる部分」と「
 ## パラメーター
 
 ```
-/pr-explain <PR> [--full] [--no-open] [--lenses <dir>]
+/pr-explain <PR> [--full] [--no-open] [--lenses <dir>] [--ref <sha>]
 ```
 
 - `<PR>`: PR の URL（`https://github.com/<owner>/<repo>/pull/<n>`）か `<owner>/<repo>#<n>`。無ければ聞き返す（推測で PR を選ばない）。呼び出し側がボットで聞き返せないときは、ファイルを作らず「PR の指定が必要」と報告して終える
 - `--full`: フル版で回す。省略時は軽い版
 - `--no-open`: フル版の図解をブラウザで開かない（`ORCA_CHAT_SCRATCH_DIR` があるときは開かないので効かない）
 - `--lenses <dir>`: 観点ファイルのディレクトリ。省略時は環境変数 `PR_EXPLAIN_LENSES_DIR`。中の `<repo 名（owner を除く）>.md` を読む（`./reference/repo-lenses.md`）
+- `--ref <sha>`: head の代わりに `<sha>` を見る（評価用。過去の指摘の時点の head で回し直して効果を数えるため）。扱いはフェーズ 1 の「`--ref` のとき」
 
 ## 出力先
 
@@ -71,12 +72,18 @@ description: レビュー依頼された PR を「AI に任せる部分」と「
 1. **PR の情報を取る**: `gh pr view "$PR_NUM" -R "$PR_REPO" --json number,title,body,author,state,baseRefName,headRefName,headRefOid,additions,deletions,changedFiles,files,url`（`PR_REPO='<owner>/<repo>'`・`PR_NUM='<n>'`）
    - 失敗したら（PR が見つからない・gh が未認証など）ファイルを作らず、原因を 1 行報告して終える
    - `state` が `OPEN` 以外（merged・closed）でも続ける。報告と解説の冒頭に状態を書く
+   - **`--ref` のとき**: 手順 1 の後に `<sha>` を head として扱い、以後の「`headRefOid`」はすべて `<sha>` と読む。base は、PR が merge commit で入っていれば（`gh pr view --json mergeCommit` のコミットの親が 2 つ）`git merge-base <sha> <マージのコミット>^1`（手元に clone が無ければ `gh api "repos/$PR_REPO/commits/<マージのコミット>" --jq '.parents[0].sha'` で 1 つ目の親を取り、`gh api "repos/$PR_REPO/compare/<その sha>...<sha>" --jq .merge_base_commit.sha`）、squash で入った・未マージの PR では `gh api "repos/$PR_REPO/compare/<baseRefName>...<sha>" --jq .merge_base_commit.sha`（merge commit で入った PR でこれを使うと `<sha>` が base の祖先なので base が `<sha>` 自身になり、差分が空になる）。決めた base の SHA を控える
+     - 手順 2 の出力ディレクトリの既定は `<repo>-<n>-<sha の先頭 7 桁>/`（確認と別名の規則は手順 2 のまま）
+     - 手順 3 の差分は `gh api -H 'Accept: application/vnd.github.diff' "repos/$PR_REPO/compare/<base の SHA>...<sha>" > <出力ディレクトリ>/diff.patch`。手順 4 は当てない
+     - 変更ファイルの一覧と増減は `diff.patch` から数える（手順 1 の `files[]`・`additions`・`deletions`・`changedFiles` は今の head の値なので使わない）
+     - PR 本文は今の版で、指摘の時点の版を取れないので読まない。項目 3（本文と差分の食い違い）は「評価のため本文なし」と書く
+     - 規約ファイル・観点の材料（CODEOWNERS など）は `ref=<sha>` で読み、head に無いときの `ref=<baseRefName>` は固定の base の SHA に置き換える。検証役（フル版のフェーズ 4）にも固定の SHA だけを渡す
 2. **出力ディレクトリを決める**: 既定は `./tmp/pr-explain/<repo>-<n>/`。これから書くファイル（軽い版は `quick.md`、フル版は `explain.md`・`verify.md`・`comments-draft.md`・`data.json`・`overview.html` と、`ORCA_CHAT_SCRATCH_DIR` があればその直下の `<出力ディレクトリの名前>-overview.html`）のどれかが既にあれば、上書き / 別名 / キャンセルを確認する
    - 軽い版の後にフル版を呼ぶのが通常の流れなので、ディレクトリがあること・`quick.md` があることはフル版の確認の理由にしない
    - 別名は `<repo>-<n>-<head の先頭 7 桁>/`。それも既にあれば上書きを確認する（ボットなら末尾に `-2`・`-3` … を付けた最初の空き）
    - 呼び出し側がボットで確認できないときは別名にする（前回の解説を黙って消さないため）
 3. **差分を取る**: `mkdir -p <出力ディレクトリ>` の後に `gh pr diff "$PR_NUM" -R "$PR_REPO" > <出力ディレクトリ>/diff.patch`。失敗したら（差分が大きすぎる等）原因を報告して終える（軽い版の `quick.md` も作らない）
-4. **head が動いていないか確かめる**: `gh pr view "$PR_NUM" -R "$PR_REPO" --json headRefOid` を取り直し、手順 1 と違えば手順 1 からやり直す（取得中に push されると、差分は新しい head・成果物の SHA は古い head になる）。やり直しは 1 回だけで、2 回目も違えば「取得中に push が続いた」と報告して終える
+4. **head が動いていないか確かめる**（`--ref` のときは当てない）: `gh pr view "$PR_NUM" -R "$PR_REPO" --json headRefOid` を取り直し、手順 1 と違えば手順 1 からやり直す（取得中に push されると、差分は新しい head・成果物の SHA は古い head になる）。やり直しは 1 回だけで、2 回目も違えば「取得中に push が続いた」と報告して終える
 5. **観点ファイルを探す**: `./reference/repo-lenses.md` の「観点ファイルの探し方」に従い、`--lenses <dir>` か `PR_EXPLAIN_LENSES_DIR` の `<repo 名>.md` を探す。見つかったらパスを控え、モードごとに決まった節を読む（軽い版は `## 区分を上げる条件` だけ、フル版はすべて）。無ければ汎用の観点だけで進め、解説に「repo 固有の観点なし」と書く
 
 報告には、使った出力ディレクトリのパスを必ず含める。
@@ -199,7 +206,7 @@ skill は対象の作業ディレクトリで動くので、install 後の絶対
 | `pins[]` | `{n, where, question}`。n は整数。図に載らないファイル（生成物・設定など）のピンは、この一覧にだけ出す |
 | `files[]` | `{kind, name, what, added}`。kind は `new`・`mod`・`ext`・`gen`、added は非負の整数 |
 
-`files[].added` は、フェーズ 1 の `gh pr view` の `files[].additions` をまとまりごとに足した実数（目分量で書かない）。削除行数は図に出さない。文字列の中の `` `…` `` は code の表示になる。空の配列の節は見出しごと隠れる。
+`files[].added` は、フェーズ 1 の `gh pr view` の `files[].additions` をまとまりごとに足した実数（目分量で書かない。`--ref` のときは `diff.patch` から数える）。削除行数は図に出さない。文字列の中の `` `…` `` は code の表示になる。空の配列の節は見出しごと隠れる。
 
 置き場所:
 

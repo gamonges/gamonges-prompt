@@ -293,6 +293,8 @@ run_tests() {
     assert_contains "T-R1 I の body に詳細説明" "$(add_opt 4 body)" "握りつぶしてよいか"
     assert_eq "T-R1 --context は渡さない" "no" "$(any_opt context)"
     assert_contains "T-R1 件数を出す" "$(out)" "added 4"
+    # 旧形式（H-n の箇条書き）の固定。J-n を足した後も、古い unified.md は 4 件・未解釈 0 件で読む
+    assert_contains "T-R1 旧形式の未解釈は 0 件" "$(out)" "skipped (unparsed) 0"
 
     # T-R2: HEAD が headRefOid と違う
     R="$(make_repo r2)"; H="$(head_of "$R")"; set_pr "0123456789abcdef0123456789abcdef01234567"; set_list; reset_calls
