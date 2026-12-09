@@ -335,6 +335,170 @@ assert_eq "前回 sha の判定(iii) 改変なし: install は成功する" "0" 
 assert_eq "前回 sha の判定(iii) 改変なし: 退避を作らない" "0" "$(f13_backups "$H")"
 assert_eq "前回 sha の判定(iii) 改変なし: 新しい内容に置き換わる" "echo v3" "$(cat "$H/.claude/scripts/hook-a.sh" 2>/dev/null)"
 
+# 前回 sha の判定の fixture repo には shared/worker-rules が無い。無い repo からの install は
+# worker-rules の段を飛ばして成功し、空のディレクトリも作らない
+assert_eq "WR-0 shared/worker-rules の無い repo からの install は ~/.claude/worker-rules を作らない" "no" \
+    "$([[ -e "$H/.claude/worker-rules" ]] && echo yes || echo no)"
+
+SETUP="$SETUP_BACKUP"
+
+# ===========================================================================
+# C-WR: worker の禁止事項（shared/worker-rules/*.md）の実体コピー
+# worker-spec.py は --rules-dir を省くと自分の位置の ../worker-rules を読む。
+# ~/.claude/scripts/ の隣に置かれないと、既定の spec が rc=4 で止まる
+# ===========================================================================
+echo "== C-WR: worker-rules の実体コピー =="
+
+EXPECTED_RULES="$(find "$REPO_SHARED/worker-rules" -maxdepth 1 -name '*.md' -type f 2>/dev/null | wc -l | tr -d ' ')"
+assert_positive "WR-1 shared/worker-rules に md がある" "$EXPECTED_RULES"
+
+wr_copied=0
+wr_exec=0
+for f in "$REPO_SHARED"/worker-rules/*.md; do
+    [[ -f "$f" ]] || continue
+    t="$H1/.claude/worker-rules/$(basename "$f")"
+    [[ -f "$t" && ! -L "$t" ]] && cmp -s "$f" "$t" && wr_copied=$((wr_copied + 1))
+    [[ -x "$t" ]] && wr_exec=$((wr_exec + 1))
+done
+assert_count_eq "WR-1 shared/worker-rules の全件が ~/.claude/worker-rules に実体で内容一致" "$EXPECTED_RULES" "$wr_copied"
+assert_eq "WR-1 禁止事項の md に実行ビットを付けない" "0" "$wr_exec"
+assert_eq "WR-1 worker-rules の .installed-from の 1 列目は install 元" "$REPO_ROOT" \
+    "$(cut -f1 "$H1/.claude/worker-rules/.installed-from" 2>/dev/null)"
+assert_eq "WR-1 worker-rules の .installed-from の 3 列目は install 元の HEAD" \
+    "$(git -C "$REPO_ROOT" rev-parse --short HEAD)" \
+    "$(cut -f3 "$H1/.claude/worker-rules/.installed-from" 2>/dev/null)"
+
+# 前回 sha の判定用の最小 repo。f13 と同じく本物の setup.sh を複製し、worker-rules を 2 版持つ
+wr_commit() {  # $1=dir, $2=common.md の項目
+    local dir="$1"
+    printf -- '- %s\n' "$2" >"$dir/shared/worker-rules/common.md"
+    printf -- '- zzz %s\n' "$2" >"$dir/shared/worker-rules/zzz.md"
+    git -C "$dir" add -A >/dev/null 2>&1
+    git -C "$dir" commit -q -m "wr $2" >/dev/null 2>&1
+    git -C "$dir" rev-parse --short HEAD
+}
+
+# 結果はグローバルの WR_REPO / WR_SHA_V1 / WR_SHA_V2 に入れる（$(…) で呼ぶと代入が親に戻らない）
+wr_setup() {
+    local dir="$WORK/wr-repo"
+    WR_REPO="$dir"
+    git_init "$dir"
+    cp "$SETUP_BACKUP" "$dir/setup.sh"
+    mkdir -p "$dir/shared/skills/demo" "$dir/shared/agents" "$dir/shared/scripts" "$dir/shared/worker-rules" "$dir/claude"
+    printf '%s\n' '---' 'name: demo' 'description: demo' '---' >"$dir/shared/skills/demo/SKILL.md"
+    printf '%s\n' '{}' >"$dir/claude/settings.json"
+    printf '%s\n' 'echo a' >"$dir/shared/scripts/hook-a.sh"
+    : >"$dir/shared/global-rules.md"
+    : >"$dir/shared/worker-rules/demo.md"
+    WR_SHA_V1="$(wr_commit "$dir" v1)"
+    WR_SHA_V2="$(wr_commit "$dir" v2)"
+}
+
+wr_home() {  # $1=名前, $2=.installed-from の sha（空なら記録なし）, $3=インストール済みの common.md の中身（空なら置かない）
+    local h
+    h="$(new_home "wr-$1")"
+    mkdir -p "$h/.claude/worker-rules"
+    [[ -n "$3" ]] && printf -- '%s\n' "$3" >"$h/.claude/worker-rules/common.md"
+    [[ -n "$2" ]] && printf '%s\t%s\t%s\n' "$WR_REPO" main "$2" >"$h/.claude/worker-rules/.installed-from"
+    echo "$h"
+}
+
+wr_backups() { find "$1/.claude/worker-rules" -maxdepth 1 -name '*.backup.*' | wc -l | tr -d ' '; }
+wr_common() { cat "$1/.claude/worker-rules/common.md" 2>/dev/null; }
+
+wr_setup
+assert_positive "WR-2 fixture repo に 2 つの commit がある（sha が空でない）" "$([[ -n "$WR_SHA_V1" && -n "$WR_SHA_V2" && "$WR_SHA_V1" != "$WR_SHA_V2" ]] && echo 1 || echo 0)"
+SETUP="$WR_REPO/setup.sh"
+
+# (a) 前回 sha の内容から手で変えたもの → 退避してから置き換える
+H="$(wr_home edited "$WR_SHA_V1" '- local-edit')"
+run_setup "$H" install
+assert_eq "WR-2(a) 改変あり: install は成功する" "0" "$(last_rc)"
+assert_eq "WR-2(a) 改変あり: ローカル改変を退避する" "1" "$(wr_backups "$H")"
+assert_eq "WR-2(a) 改変あり: 退避した中身は改変のまま" "- local-edit" "$(cat "$H"/.claude/worker-rules/common.md.backup.* 2>/dev/null)"
+assert_eq "WR-2(a) 改変あり: 新しい版に置き換わる" "- v2" "$(wr_common "$H")"
+assert_eq "WR-2(a) .installed-from が今の HEAD に更新される" "$WR_SHA_V2" "$(cut -f3 "$H/.claude/worker-rules/.installed-from" 2>/dev/null)"
+
+# (b) 前回 sha の内容のまま（repo が更新されただけ）→ 退避しない
+H="$(wr_home clean "$WR_SHA_V1" '- v1')"
+run_setup "$H" install
+assert_eq "WR-2(b) 改変なし: install は成功する" "0" "$(last_rc)"
+assert_eq "WR-2(b) 改変なし: 退避を作らない" "0" "$(wr_backups "$H")"
+assert_eq "WR-2(b) 改変なし: 新しい版に置き換わる" "- v2" "$(wr_common "$H")"
+
+# (c) 途中で止まった install: 記録は前回の sha のまま残し、やり直しで退避を積まない。
+#     記録を先に書くと、止まった回の後に「新しい sha の中身と違う」と、まだコピーしていない
+#     ファイルを改変と誤って退避する。demo.md の置き換えを失敗させ、common.md だけが済み、
+#     zzz.md は前回の版のまま（無改変・未コピー）の状態を作る
+H="$(wr_home resumed "$WR_SHA_V1" '- v1')"
+: >"$H/.claude/worker-rules/demo.md"
+printf -- '- zzz v1\n' >"$H/.claude/worker-rules/zzz.md"
+mkdir -p "$H/.claude/worker-rules/demo.md.new/blocker"
+run_setup "$H" install
+assert_eq "WR-2(c) 途中で失敗: install は失敗で終わる" "1" "$(last_rc)"
+assert_contains "WR-2(c) 途中で失敗: 失敗した段に Worker rules を挙げる" "$(last_out)" "  - Worker rules"
+assert_eq "WR-2(c) 途中で失敗: 記録は前回の sha のまま" "$WR_SHA_V1" "$(cut -f3 "$H/.claude/worker-rules/.installed-from" 2>/dev/null)"
+assert_eq "WR-2(c) 途中で失敗: 先のファイルは置き換わっている" "- v2" "$(wr_common "$H")"
+assert_eq "WR-2(c) 途中で失敗: 後のファイルは前回の版のまま" "- zzz v1" "$(cat "$H/.claude/worker-rules/zzz.md")"
+rm -rf "$H/.claude/worker-rules/demo.md.new"
+run_setup "$H" install
+assert_eq "WR-2(c) やり直し: install は成功する" "0" "$(last_rc)"
+assert_eq "WR-2(c) やり直し: 無改変で未コピーだったファイルを退避しない" "0" "$(wr_backups "$H")"
+assert_eq "WR-2(c) やり直し: 後のファイルも新しい版になる" "- zzz v2" "$(cat "$H/.claude/worker-rules/zzz.md")"
+assert_eq "WR-2(c) やり直し: 記録が今の HEAD になる" "$WR_SHA_V2" "$(cut -f3 "$H/.claude/worker-rules/.installed-from" 2>/dev/null)"
+
+# (d) 記録なし（初回）→ 中身が違っても退避しない（守るべき改変は定義上無い）
+H="$(wr_home first "" '- someone')"
+run_setup "$H" install
+assert_eq "WR-2(d) 初回: 退避を作らない" "0" "$(wr_backups "$H")"
+assert_eq "WR-2(d) 初回: repo の版になる" "- v2" "$(wr_common "$H")"
+
+# (e) scripts の記録とは別に持つ。scripts の記録の sha を worker-rules の判定に使わない
+H="$(wr_home separate "" '- local-edit')"
+mkdir -p "$H/.claude/scripts"
+printf '%s\t%s\t%s\n' "$WR_REPO" main "$WR_SHA_V1" >"$H/.claude/scripts/.installed-from"
+run_setup "$H" install
+assert_eq "WR-2(e) scripts の記録だけがある: worker-rules は初回として退避しない" "0" "$(wr_backups "$H")"
+
+# (f) 置き場所がディレクトリ・symlink
+H="$(wr_home dir "" "")"
+mkdir -p "$H/.claude/worker-rules/common.md"
+echo keep >"$H/.claude/worker-rules/common.md/inner"
+run_setup "$H" install
+assert_eq "WR-2(f) ディレクトリ: install は成功する" "0" "$(last_rc)"
+assert_eq "WR-2(f) ディレクトリ: 中身ごと退避する" "keep" "$(cat "$H"/.claude/worker-rules/common.md.backup.*/inner 2>/dev/null)"
+assert_eq "WR-2(f) ディレクトリ: 実体のファイルを置く" "- v2" "$([[ -f "$H/.claude/worker-rules/common.md" ]] && wr_common "$H")"
+
+H="$(wr_home link "" "")"
+echo "elsewhere" >"$WORK/wr-link-target.md"
+ln -s "$WORK/wr-link-target.md" "$H/.claude/worker-rules/common.md"
+run_setup "$H" install
+assert_eq "WR-2(f) symlink: 実体のファイルに置き換える" "yes" "$([[ -f "$H/.claude/worker-rules/common.md" && ! -L "$H/.claude/worker-rules/common.md" ]] && echo yes || echo no)"
+assert_eq "WR-2(f) symlink: リンク先には書き込まない" "elsewhere" "$(cat "$WORK/wr-link-target.md")"
+
+# (g) repo に無い md（orphan）は退避する。残すと、消した repo の禁止事項を worker-spec が読めないまま
+#     「置いてある」ように見える。md 以外は触らない
+H="$(wr_home orphan "" "")"
+echo "- old" >"$H/.claude/worker-rules/removed-repo.md"
+echo "memo" >"$H/.claude/worker-rules/notes.txt"
+run_setup "$H" install
+assert_eq "WR-2(g) orphan: install は成功する" "0" "$(last_rc)"
+assert_eq "WR-2(g) orphan: 置き場所から外す" "no" "$([[ -e "$H/.claude/worker-rules/removed-repo.md" ]] && echo yes || echo no)"
+assert_eq "WR-2(g) orphan: 中身を退避先に残す" "- old" "$(cat "$H"/.claude/worker-rules/.orphan-backup.*/removed-repo.md 2>/dev/null)"
+assert_contains "WR-2(g) orphan: 警告を出す" "$(last_out)" "removed-repo.md"
+assert_eq "WR-2(g) md 以外は触らない" "memo" "$(cat "$H/.claude/worker-rules/notes.txt" 2>/dev/null)"
+
+# (h) uninstall: repo と同じ md だけを消し、手で変えたものは残して警告する
+H="$(wr_home uninst "" "")"
+run_setup "$H" install
+echo "- hand" >>"$H/.claude/worker-rules/demo.md"
+run_setup "$H" uninstall
+assert_eq "WR-3 uninstall は成功する" "0" "$(last_rc)"
+assert_eq "WR-3 uninstall は repo と同じ md を消す" "no" "$([[ -e "$H/.claude/worker-rules/common.md" ]] && echo yes || echo no)"
+assert_eq "WR-3 uninstall は手で変えた md を残す" "- hand" "$(tail -n 1 "$H/.claude/worker-rules/demo.md" 2>/dev/null)"
+assert_contains "WR-3 uninstall は残した md を警告する" "$(last_out)" "demo.md"
+assert_eq "WR-3 uninstall は worker-rules の .installed-from を消す" "no" "$([[ -e "$H/.claude/worker-rules/.installed-from" ]] && echo yes || echo no)"
+
 SETUP="$SETUP_BACKUP"
 
 # ===========================================================================
@@ -375,6 +539,25 @@ out="$(HOME="$H_GONE" /bin/bash "$REPO_SHARED/scripts/verify-skills.sh" 2>&1)"
 assert_contains "install 元が削除されていれば警告する" "$out" "指すチェックアウトがありません"
 assert_contains "install 元の警告の後も verify が最後まで走る（後続の check が飛ばない）" "$out" "skills verified)"
 
+# verify の check 4 の worker-rules。ずれは warn 止まりで fail にしない（install 待ちの状態のため）
+out="$(HOME="$H1" bash "$REPO_SHARED/scripts/verify-skills.sh" 2>&1)"
+assert_contains "WR-5 install 直後の verify は worker-rules を同期済みとする" "$out" "All worker rules are in sync with repo"
+WR_ONE="$(basename "$(ls "$REPO_SHARED"/worker-rules/*.md | head -1)")"
+printf '%s\n' '- edited' >>"$H1/.claude/worker-rules/$WR_ONE"
+echo "- old" >"$H1/.claude/worker-rules/wr-gone.md"
+WR_TWO="$(basename "$(ls "$REPO_SHARED"/worker-rules/*.md | tail -1)")"
+mv "$H1/.claude/worker-rules/$WR_TWO" "$WORK/wr-two.keep"
+out="$(HOME="$H1" bash "$REPO_SHARED/scripts/verify-skills.sh" 2>&1)"
+rc=$?
+assert_contains "WR-5 手で変えた md を差分ありと示す" "$out" "stale: worker-rules/$WR_ONE (repo と差分あり)"
+assert_contains "WR-5 インストール先にだけある md を orphan と示す" "$out" "stale: worker-rules/wr-gone.md (repo に存在しない orphan)"
+assert_contains "WR-5 無い md を未インストールと示す" "$out" "stale: worker-rules/$WR_TWO (未インストール)"
+assert_contains "WR-5 件数を数えて warn にする" "$out" "3 worker rules out of sync"
+assert_eq "WR-5 worker-rules のずれでは verify は fail にならない" "0" "$rc"
+cp "$REPO_SHARED/worker-rules/$WR_ONE" "$H1/.claude/worker-rules/$WR_ONE"
+rm "$H1/.claude/worker-rules/wr-gone.md"
+mv "$WORK/wr-two.keep" "$H1/.claude/worker-rules/$WR_TWO"
+
 # ===========================================================================
 # status / uninstall: 定数の付け替え漏れは「0 件を処理して成功」になる
 # ===========================================================================
@@ -391,6 +574,10 @@ assert_contains "T-N6 status に [Neovim] 節がある" "$(last_out)" "[Neovim]"
 assert_contains "T-N6 [Neovim] 節は \$HOME/.config/nvim を示す" "$(last_out | grep -F '[Neovim]')" "($H1/.config/nvim)"
 assert_contains "T-N6 status が nvim をリンク済みと示す" "$(last_out)" "nvim (リンク済み)"
 assert_not_contains "T-N9 ~/.codex が無い HOME の status に Codex の nvim の行は出ない" "$(last_out)" "nvim: [Neovim] 節の共通のリンクを使う"
+# [Worker rules] 節: repo の md ごとに 1 行で、install 直後は全件「コピー済み」
+wr_status="$(last_out | awk '/\[Worker rules\]/{f=1;next} f&&/^$/{exit} f')"
+assert_contains "WR-4 status に [Worker rules] 節がある" "$(last_out)" "[Worker rules]"
+assert_count_eq "WR-4 [Worker rules] 節が全件をコピー済みと示す" "$EXPECTED_RULES" "$(printf '%s\n' "$wr_status" | grep -c 'コピー済み' || true)"
 
 # install が何も置いていないと「0 件残る」が空振りで通る。撤去前に置かれていた件数を先に見る
 pre_skills="$(find "$H1/.claude/skills" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
@@ -406,6 +593,8 @@ left_scripts="$(find "$H1/.claude/scripts" -mindepth 1 -maxdepth 1 -name '*.sh' 
 assert_eq "uninstall は install した skills を全件撤去する" "0" "$left_skills"
 assert_eq "uninstall は install した agents を全件撤去する" "0" "$left_agents"
 assert_eq "uninstall は install した scripts を全件撤去する" "0" "$left_scripts"
+left_rules="$(find "$H1/.claude/worker-rules" -mindepth 1 -maxdepth 1 -name '*.md' 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "WR-3 uninstall は install した worker-rules を全件撤去する" "0" "$left_rules"
 assert_eq "uninstall は settings.json のリンクを撤去する" "no" \
     "$([[ -e "$H1/.claude/settings.json" || -L "$H1/.claude/settings.json" ]] && echo yes || echo no)"
 

@@ -1,0 +1,2 @@
+- vitest を全件で実行しない（pnpm test・sql-test・引数なしの vitest）。対象を絞る
+- vitest には `--maxWorkers=3` を付ける（既定だと 11 本・約 4.5GB になる）

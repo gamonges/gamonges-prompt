@@ -5,7 +5,7 @@
                                [--external-file <path>] [--external "<情報源>|<URL>|<取得日時>|<ラベル>|<要約>"]… \
                                [--external-none "<情報源>=<検索語や理由>"]…
     worker-spec.py spec        --worktree <wt> --out <path> --goal …  --done … --steps a,b,… \
-                               --rules-dir <dir> --repo <名前> [--pr <n> --pr-branch <b> --pr-head <SHA>]
+                               [--rules-dir <dir>] --repo <名前> [--pr <n> --pr-branch <b> --pr-head <SHA>]
     worker-spec.py gate        --spec <指示書>
     worker-spec.py verify-spec --worktree <wt> --out <path>
     worker-spec.py launch-check --spec-file <指示書> [--launch-worktree <絶対パス>|-]
@@ -568,9 +568,9 @@ def cmd_context(a):
 
 # ------------------------------------------------------------ spec
 
-def read_rules(path):
+def read_rules(path, note=""):
     if not os.path.isfile(path):
-        die(4, "前提: 禁止事項のファイルが無い（{}）".format(path))
+        die(4, "前提: 禁止事項のファイルが無い（{}）{}".format(path, note))
     items = []
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -646,7 +646,7 @@ def stage_p_problems(wt, since=None, since_hash=None):
     die(4, "前提: check --verify-pr が rc={}（{}）".format(rc, one_line(err or out)))
 
 
-def build_spec(steps, a, goals, dones, rules, mark):
+def build_spec(steps, a, goals, dones, rules, mark, repo_note=""):
     kind = kind_of(steps)
     done = ["- " + d for d in dones]
     if kind in ("impl", "post"):
@@ -690,6 +690,9 @@ def build_spec(steps, a, goals, dones, rules, mark):
     else:
         forbid = ["- push しない（PR の前の工程）", "- force push をしない"]
     forbid += ["- " + x for x in rules]
+    if repo_note:
+        # 「- 」で始めない（禁止事項の項目として数えない・worker が規則と読み違えない）
+        forbid += ["", repo_note]
 
     tpl = code_block(os.path.join(templates_dir(a), "worker-request.md"))
     return fill(tpl, {
@@ -741,12 +744,28 @@ def cmd_spec(a):
         die(2, "引数: PR の前の工程に {} は渡さない".format(", ".join(given)))
     if not re.fullmatch(r"[A-Za-z0-9._-]+", a.repo or "") or a.repo.startswith("."):
         die(2, "引数: --repo は repo の名前（{}）".format(a.repo))
-    if not a.rules_dir:
+    note = ""
+    if a.rules_dir is None:
+        # 既定は install のコピー先（~/.claude/scripts/ の隣の ~/.claude/worker-rules/。repo では shared/worker-rules/）。
+        # cwd や HOME ではなくスクリプトの位置に固定するので、どこから呼んでも同じ正本を読む
+        rules_dir = os.path.normpath(os.path.join(HERE, "..", "worker-rules"))
+        note = "（既定の場所。./setup.sh install が要る）"
+    elif not a.rules_dir:
         # 空のままだと os.path.join が cwd の common.md を読む
-        die(2, "引数: --rules-dir が無い")
-    rules_dir = os.path.expanduser(a.rules_dir)
-    common = read_rules(os.path.join(rules_dir, "common.md"))
-    repo_rules = read_rules(os.path.join(rules_dir, a.repo + ".md"))
+        die(2, "引数: --rules-dir が空")
+    else:
+        rules_dir = os.path.expanduser(a.rules_dir)
+    common = read_rules(os.path.join(rules_dir, "common.md"), note)
+    # repo 固有の md は無くてもよい（公開の正本に、禁止事項の無い repo の名前を載せないため）。
+    # 打ち間違いで repo 固有の禁止事項が黙って落ちないよう、無いことを stderr と指示書の両方に残す
+    repo_path = os.path.join(rules_dir, a.repo + ".md")
+    repo_note = ""
+    if os.path.isfile(repo_path):
+        repo_rules = read_rules(repo_path, note)
+    else:
+        repo_rules = []
+        repo_note = "repo 固有の禁止事項なし（{} が無い）".format(repo_path)
+        print(repo_note, file=sys.stderr)
     if not common:
         die(1, "欠け: 共通の禁止事項（{}）に項目が無い".format(os.path.join(rules_dir, "common.md")))
 
@@ -762,7 +781,7 @@ def cmd_spec(a):
     mark = {"since": int(tok[0]), "since_hash": tok[1], "branch": branch, "worktree": wt,
             "started": datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()}
 
-    write_new(out, build_spec(steps, a, goals, dones, common + repo_rules, mark))
+    write_new(out, build_spec(steps, a, goals, dones, common + repo_rules, mark, repo_note))
     print(out)
     print("起動: orca orchestration worker-start --spec-file {} --worktree path:{} --agent <agent>".format(
         shlex.quote(out), shlex.quote(wt)))

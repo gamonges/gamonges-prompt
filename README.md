@@ -71,11 +71,12 @@ cd gamonges-prompt
 | settings.json | `~/.claude/settings.json`（symlink） | — |
 | Neovim の設定 | `~/.config/nvim`（`nvim/` への symlink。既存の実ディレクトリ・実ファイル・他所へのリンクは `nvim.pre-install.*` に退避） | （共通。Codex の段では張らない。Codex の外部エディタも nvim） |
 | Scripts | `~/.claude/scripts/`（**実体コピー**。編集・pull したら `./setup.sh install` を再実行する） | （共通。Codex の hook も同じスクリプトを実行する） |
+| Worker rules | `~/.claude/worker-rules/`（`shared/worker-rules/*.md` の**実体コピー**。Kaka の worker の指示書に写す禁止事項で、`worker-spec.py` が `--rules-dir` を省くと読む。編集したら `./setup.sh install` を再実行する。手で直したファイルは `.backup.*` に、repo から消えた md は `.orphan-backup.*/` に退避する） | （共通） |
 | 毎晩のディスク掃除 | `~/Library/LaunchAgents/local.gamonges-prompt.disk-cleanup.plist`（macOS だけ。HOME が本物のホームのときだけ launchd に登録する。中身と止め方は「毎晩のディスク掃除（macOS）」） | （共通） |
 
 install が失敗したとき・並行して実行したとき:
 
-- `~/.claude/CLAUDE.md` の共通規約と、Codex 側の各段（hooks.json → skills → agents → `~/.codex/AGENTS.md` の順）は、1 つが失敗しても残りの段を最後まで実行し、最後に失敗した段の一覧を出して exit 1 で終わる（完了メッセージは出ない。理由は各段の ✗ の行にある）。hooks.json を最初に置くのは、他の段の失敗で Codex のガードが入らないままにしないため。それより前の scripts・skills・agents・settings.json の配置で失敗したときは、その場で止まる
+- `~/.claude/worker-rules/` の配置・`~/.claude/CLAUDE.md` の共通規約と、Codex 側の各段（hooks.json → skills → agents → `~/.codex/AGENTS.md` の順）は、1 つが失敗しても残りの段を最後まで実行し、最後に失敗した段の一覧を出して exit 1 で終わる（完了メッセージは出ない。理由は各段の ✗ の行にある）。hooks.json を最初に置くのは、他の段の失敗で Codex のガードが入らないままにしないため。それより前の scripts・skills・agents・settings.json の配置で失敗したときは、その場で止まる
 - 次のときは、そのファイルに何も書き込まずに段を失敗させる（uninstall は同じ場合に撤去せず warn する）: 読めない、またはマーカーの並びが「BEGIN 行 1 つ・その後ろに END 行 1 つ」でない `~/.claude/CLAUDE.md`・`~/.codex/AGENTS.md`（BEGIN 以降を消さないため。手で直す）、空・JSON のオブジェクトでない `~/.codex/hooks.json`、読んだ後に他のツール（Codex・Orca・Muxy）が書き換えた hooks.json（もう一度 install する）、hooks.json に自前 hook が残っているのに自前 hook を 1 本も含まない `claude/settings.json`（撤去は uninstall の役目）
 - install・uninstall・migrate は `~/.claude/.setup.lock` で直列化する（status は取らない）。実行中に別の setup.sh を起動すると、後の方が PID を出して止まる。強制終了（SIGKILL 等）の後にロックが残ったら、他に setup.sh が動いていないことを確かめてから `rm -rf ~/.claude/.setup.lock` で消す（自動では奪わない）
 
@@ -89,7 +90,7 @@ install が失敗したとき・並行して実行したとき:
 
 ```bash
 ./shared/scripts/verify-skills.sh   # SKILL.md 数 / frontmatter (name とディレクトリ名の一致) /
-                                    # symlink / scripts の同期・orphan・install 元 / listing budget /
+                                    # symlink / scripts と worker-rules の同期・orphan・install 元 / listing budget /
                                     # disable-model-invocation と agents/openai.yaml の一致 /
                                     # Codex 側（~/.codex があるとき）の skills・agents・AGENTS.md・hooks.json の同期と位置 /
                                     # Claude・Codex の設定に serena の MCP 登録が残っていないか（warn）

@@ -11,7 +11,7 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 
 ## 0. 呼ぶ前に
 
-`test -f ~/.claude/scripts/worker-spec.py`・`test -f ~/.claude/scripts/evidence-report.py`・`test -f ~/.claude/scripts/value-contract.py`（ask・design の worker の append が値の意味の契約の検査に使う）で存在を確かめる。無ければ「`./setup.sh install` が要る（scripts は実体コピーで、install するまで入らない）」と報告して止める。`python3 <無いスクリプト>` も rc=2 を返すので、確かめないと引数不正と取り違える。
+`test -f ~/.claude/scripts/worker-spec.py`・`test -f ~/.claude/scripts/evidence-report.py`・`test -f ~/.claude/scripts/value-contract.py`（ask・design の worker の append が値の意味の契約の検査に使う）と、禁止事項の正本の写し `test -f ~/.claude/worker-rules/common.md` で存在を確かめる。無ければ「`./setup.sh install` が要る（scripts と禁止事項は実体コピーで、install するまで入らない）」と報告して止める。正本と、`--rules-dir` を省ける CLI は同じ install で入るので、正本があれば CLI も新しい（この手順書は main のマージで変わり、CLI は install まで古いまま。古い CLI に省略を渡すと rc=2 で止まる）。`python3 <無いスクリプト>` も rc=2 を返すので、確かめないと引数不正と取り違える。
 
 外部の情報を書く（下の「外部の情報を集めて書く」）ときは、`python3 ~/.claude/scripts/worker-spec.py context --help` に `--external-file` が出るかも確かめる。出なければ同じく「`./setup.sh install` が要る」と報告して止める（この手順書は main のマージで反映され、CLI は install で入るので、間に古い CLI が残る）。
 
@@ -25,7 +25,7 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 | 1 | 欠け（必須欄が空・common.md が 0 項目・gate で工程の節が無い・plan-lgtm／fix-lgtm-implement の判定が LGTM でない・対象の計画が違う・未コミット・未 push） | `欠け:` | gate なら欠けを添えて worker に戻す。spec・context なら値を足して回し直す |
 | 2 | 引数不正（工程の並び・push の行・空白を含むパス・短い SHA・印の壊れた指示書・外部の情報の書式／host／秘密／置き場など） | `引数:` | 止めて理由を読む。並びを変えて通すときは、オーナーの工程の規則（`memory/dev-cycle.md`）に合うかを先に確かめる |
 | 3 | 書き出し先が既にある（起動時に固定する。上書きしない） | `既にある:` | spec・verify-spec は新しい `--out` で書く（前の指示書は消さない。gate が読む）。context は既にある `tmp/context.md` を読んで足りるか確かめ、足りなければ worktree を作り直す（書き先が固定なので、別のパスには書けない） |
-| 4 | 前提が成り立たない（雛形・禁止事項のファイルが無い・雛形に `既知の前提` が無いのに外部の情報を渡した・起動先の前提・PR の後の並びで段 P の PASS が無い・段 P の版が固まっていない） | `前提:` | 止めて理由を読む。起動先を選び直すか、worker に戻す |
+| 4 | 前提が成り立たない（雛形・共通の禁止事項（`common.md`）が無い・雛形に `既知の前提` が無いのに外部の情報を渡した・起動先の前提・PR の後の並びで段 P の PASS が無い・段 P の版が固まっていない） | `前提:` | 止めて理由を読む。起動先を選び直すか、worker に戻す |
 | 5 | 想定外 | `想定外:` | 止めて報告する |
 
 **gate だけは例外**: 中で回す `evidence-report.py check` の rc が 0・1 以外なら、その rc をそのまま返す。gate の rc=3 は「別のブランチの報告ファイル」（前の作業の残骸。`./report.md` の「題材の鍵」の手順で退避かキャンセルを確かめる）、rc=4 は evidence-report.py の前提（`--since` が節の数より大きい＝報告ファイルが退避・差し替えされた・`git ls-remote` の失敗など。止めて報告する）。上の表の「既にある」と取り違えない
@@ -91,10 +91,11 @@ none|slack|MCP が使えない（<理由>）
 ```
 python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指示書のパス> \
   --goal "<目標>" … --done "<完了条件>" … --steps <工程の並び> \
-  --rules-dir ~/.orca/bots/new-bot/worker-rules --repo <repo 名> \
+  --repo <repo 名> \
   [--pr <番号> --pr-branch <ブランチ> --pr-head <40 桁の SHA>]   # PR の後の並びだけ
 ```
 
+- 禁止事項は既定で `~/.claude/worker-rules/`（`~/.claude/scripts/` の隣。正本は gamonges-prompt の `shared/worker-rules/`）を読む。`--rules-dir <dir>` は試すときだけ渡し、渡したらその dir だけを読む
 - 指示書の置き場は Kaka の持ち物（例: `~/.orca/bots/new-bot/worker-specs/<名前>.md`）。worker の worktree の中には書けない（rc=2。worker が書き換えないため）。`tmp/` の下にも置かない（frontmatter が無く、knowledge.py の lint が欠けと数える）
 - 指示書は 1 か所のディレクトリに置き、次の指示書は前の指示書の gate が rc=0 になってから作る（4 の gate が、同じディレクトリの次の指示書の印で範囲を閉じるため）
 - 指示書は目標・完了条件・工程・禁止事項の 4 節だけを持つ（雛形は `./worker-request.md`）。工程の行は引数つき（`/design ./tmp/context.md` など）、完了条件と push の禁止は並びから CLI が足す
@@ -105,9 +106,11 @@ python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指�
 - stdout の `orca orchestration worker-start --spec-file … --worktree path:… --agent <agent>` で起こす
 - **起動の検査**: PreToolUse の hook（`hook-require-worker-spec.sh`）が、Bash の `orchestration worker-start` の `--spec-file` を `python3 ~/.claude/scripts/worker-spec.py launch-check --spec-file <指示書> --launch-worktree <path: の値>` に通す。印の行も段 P の依頼文の形も無い指示書（手書き）・印と違う起動先（`--worktree` が `path:<印の worktree>` でない）・段 P の PASS が今の HEAD に届いていない PR の後の指示書・作った後に報告ファイルが差し替わった（退避・書き換え）PR の後の指示書は deny され、理由に回すべき手順が出る。`--spec-file` は stdout のとおり絶対パスで渡す（相対パス・`-` は止まる）。インラインの `--spec` と `--task`・`--retry-of` は検査しない。launch-check の rc は hook が読む（0 以外は deny。1 は欠け、2 は印の壊れ、4 は指示書・印の worktree が無いか段 P を確かめられない。2・4 のときは hook がこの節を次の一手として示す）。検査は hook 全体で 20 秒（`WORKER_SPEC_HOOK_TIMEOUT`）で打ち切り、時間切れも deny
 
-### 禁止事項のファイル（Kaka が作る）
+### 禁止事項のファイル
 
-`--rules-dir` に `common.md`（全 repo 共通）と `<repo 名>.md`（repo 固有）を置く。両方が無いと書かない（repo 名の打ち間違いで repo 固有の禁止事項が黙って落ちないため。repo 固有が無ければ空のファイルを置く）。
+正本は gamonges-prompt の `shared/worker-rules/` で、`./setup.sh install` が `~/.claude/worker-rules/` に実体コピーする。足す・直すときは repo で直して PR を出し、マージの後にオーナーが `./setup.sh install` を回す（`~/.claude/worker-rules/` を手で直さない。次の install で `.backup.*` に退避される）。repo 固有の禁止事項が無い repo には `<repo 名>.md` を置かない（公開の repo に社内の repo 名を載せないため）。ここの禁止事項は Kaka の worker の指示書（`spec`）にだけ入り、シリーズ（`/series-run`）の worker と段 P の依頼文には入らない。
+
+読み場所（既定、または `--rules-dir`）に `common.md`（全 repo 共通）と `<repo 名>.md`（repo 固有）がある。`common.md` が無いと書かない（rc=4）。`<repo 名>.md` が無ければ common だけで書き（rc=0）、stderr と指示書の禁止事項の節の末尾に「repo 固有の禁止事項なし（<パス> が無い）」を 1 行ずつ残す。repo 名を打ち間違えても止まらないので、この行が出たら、repo 固有の禁止事項が本当に無い repo かを確かめる
 
 - 1 項目は `- ` で始まる 1 行。見出しや説明の行は読まない。箇条書きに見えるのに `- ` で始まらない行（`* `・`+ `・`1. `・`1) `・`-` の直後がタブ・字下げした `-`・`*`・`+`）は、黙って落とさずに rc=2 で止める
 - **push の行を書かない**。項目に `push` を含む行（大文字小文字を問わない部分一致）があれば rc=2。push は CLI が工程で出し分ける: PR の前は「push しない（PR の前の工程）」、PR の後は「push は PR のブランチ `<b>` にだけ行う」。force push の禁止はどちらにも入る

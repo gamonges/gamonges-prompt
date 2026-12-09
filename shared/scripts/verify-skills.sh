@@ -10,6 +10,7 @@
 #    (b) 既定の入力が ./tmp/context.md の skill が、入口の正典 brief/reference/entry.md を参照していること
 # 3. 各 ~/.claude/skills/<name> が本リポを指す symlink であること
 # 4. shared/scripts/ と ~/.claude/scripts/ の同期状態 (実体コピー方式のため。warn 止まり)
+#    あわせて shared/worker-rules/ と ~/.claude/worker-rules/（worker-spec.py の既定の禁止事項）の同期状態
 # 5. skill listing の description 総文字数 (budget 監視。warn 止まり)
 # 6. settings.json に登録された hook の実体が存在すること
 # 7. (1) 同期状態を見る実装の対称性（逆走査・glob 対）と、複製した判定の一致（ask を返す hook 3 本の
@@ -267,6 +268,37 @@ elif ls "$INSTALLED_SCRIPTS"/*.sh >/dev/null 2>&1; then
     warn "scripts の出自が不明です（.installed-from が無い）。メインチェックアウトで ./setup.sh install を実行してください"
 fi
 
+# worker の禁止事項の同期状態。worker-spec.py は --rules-dir を省くと ~/.claude/worker-rules/ を読むので、
+# ずれていると古い禁止事項が指示書に写る。scripts とは案内が違う（orphan は install が退避する）ので別の配列に積む
+REPO_WORKER_RULES="${REPO_SHARED}/worker-rules"
+INSTALLED_WORKER_RULES="$HOME/.claude/worker-rules"
+stale_rules=()
+for rule in "$REPO_WORKER_RULES"/*.md; do
+    [ -f "$rule" ] || continue
+    name=$(basename "$rule")
+    if [ -L "$INSTALLED_WORKER_RULES/$name" ]; then
+        stale_rules+=("$name (symlink — ./setup.sh install で実体に置き換わる)")
+    elif [ ! -f "$INSTALLED_WORKER_RULES/$name" ]; then
+        stale_rules+=("$name (未インストール)")
+    elif ! cmp -s "$rule" "$INSTALLED_WORKER_RULES/$name"; then
+        stale_rules+=("$name (repo と差分あり)")
+    fi
+done
+for installed_path in "$INSTALLED_WORKER_RULES"/*.md; do
+    [ -e "$installed_path" ] || [ -L "$installed_path" ] || continue
+    name=$(basename "$installed_path")
+    [ -f "$REPO_WORKER_RULES/$name" ] && continue
+    stale_rules+=("$name (repo に存在しない orphan)")
+done
+if [ ${#stale_rules[@]} -eq 0 ]; then
+    pass "All worker rules are in sync with repo"
+else
+    for s in "${stale_rules[@]}"; do
+        echo "  stale: worker-rules/$s"
+    done
+    warn "${#stale_rules[@]} worker rules out of sync — run ./setup.sh install（orphan は install が .orphan-backup へ退避する）"
+fi
+
 # 5. skill listing の description 総文字数 (budget 監視。閾値はモデル依存のため fail にしない)
 #    disable-model-invocation: true の skill は listing に載らないため除外する
 #    python3 の不在や SKILL.md の読み込み失敗でスクリプト全体を落とさないよう if で包む。
@@ -419,7 +451,9 @@ fi
 #    ファイル全体ではなく関数本体を切り出して検査する。
 #    文字列の有無しか見ない粗い網であり、ロジックの同一性までは保証しない
 check_reverse_scan() {  # $1=表示名, $2=検査対象のテキスト
-    printf '%s' "$2" | grep -q 'orphan' \
+    # パイプで渡さない。grep -q が早く終わると printf が SIGPIPE で落ち、pipefail で「無い」に化ける
+    # （パイプの容量を超える verify-skills.sh 自身を渡したとき、実際に warn が出た）
+    grep -q 'orphan' <<<"$2" \
         || warn "$1 に orphan 検出がありません（同期状態を見る 3 実装の非対称）"
 }
 echo -e "${BLUE}== check 7(1): 同期状態を見る実装・ask を返す hook・自分のリンクの対称性 ==${NC}"
@@ -431,7 +465,7 @@ check_reverse_scan "setup.sh:show_status()"     "$(sed -n '/^show_status()/,/^}/
 # scripts を走査する箇所は *.sh と *.py の glob を対で持つ。片方を書き忘れると
 # 「.py ファイルだけ処理されない」という静かな取りこぼしになり、出力からは気づけない
 check_glob_pair() {  # $1=表示名, $2=検査対象のテキスト
-    printf '%s' "$2" | grep -q '\*\.py' \
+    grep -q '\*\.py' <<<"$2" \
         || warn "$1 に *.py の走査がありません（*.sh との glob 対の揃え忘れ）"
 }
 check_glob_pair "hook-check-scripts-sync.sh" "$(cat "$REPO_SHARED/scripts/hook-check-scripts-sync.sh")"
