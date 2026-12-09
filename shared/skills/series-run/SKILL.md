@@ -212,7 +212,7 @@ adapter の「出来事を待つ」で待ち、戻ってきたら次のとおり
 
 ### 5. 仕分け（triage）
 
-review の工程の完了の証拠を確かめたら（`review: 済み`）、coordinator が `<wt>/tmp/review/unified.md` と `<wt>/tmp/checks.md`（implement の後の checks。CI の失敗と bot の P0/P1）と、前の段からこの作業単位に届いた指摘（届け済み）のうち反映済みでないもの（4 の「`完了` にする前」と同じ判定）を読み、各指摘を横断計画の段の分担と series.md に照らして分ける。
+review の工程の完了の証拠を確かめたら（`review: 済み`）、coordinator が `<wt>/tmp/review/unified.md` と `<wt>/tmp/checks.md`（implement の後の checks。CI の失敗と bot の P0/P1）と、前の段からこの作業単位に届いた指摘（届け済み）のうち反映済みでないもの（4 の「`完了` にする前」と同じ判定）を読み、各指摘を横断計画の段の分担と series.md に照らして分ける。unified.md の `👤 判断事項`（J-n）は仕分けの対象にせず、完了の報告の参考に件数と種類だけを書く（直す指示ではなく、引き受けるかを人が決めるもの）。
 
 - **この作業単位で直す**
 - **後の段で配線される**（その段の名前。指摘の前提が後の段で満たされるもの）

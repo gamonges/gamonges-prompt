@@ -66,6 +66,9 @@ status: stable
 - **既存カバレッジ**: なし（tests/baz/qux.test.ts に該当ケース無し）
 - **想定挙動**: ...
 - **判定**: Critical / Minor / Info
+- **根拠**: 判定が Critical・Minor のとき必須。汎用の規則 ID（`G-behavior`・`G-access`・`G-data`・`G-secret`）か正本の `path:L`（定義は review skill の `reference/review-core.md` の 4。subagent には絶対パスで渡す）
+- **期待の出どころ**: 根拠が汎用の規則 ID のとき必須（呼び出し元・仕様・テストの `path:L`）
+- **壊れる行**: 根拠が汎用の規則 ID のとき必須（`path:L`）
 - **修正案**: ...
 ```
 
@@ -77,12 +80,16 @@ status: stable
 - Minor 判定は Minor Issues セクションへ
 - Info 判定は Info セクションへ
 - カテゴリ名を `[edge-{category}]` のタグで明示
+- `**根拠**:`（汎用の規則 ID なら `**期待の出どころ**:`・`**壊れる行**:` も）をそのまま写す。判定を確定するのはメインの「根拠の確認と重さの確定」の段（`../SKILL.md`）で、根拠の欄が空・条件を欠くものはそこで Info に移る
 
 ```markdown
 ### 1. {問題タイトル} [edge-boundary]
 - **確信度**: Medium
 - **カテゴリ**: edge-case
 - **ファイル**: `src/foo/bar.ts:L42`
+- **根拠**: `G-behavior`
+- **期待の出どころ**: `src/foo/caller.ts:L10`
+- **壊れる行**: `src/foo/bar.ts:L42`
 - **該当箇所**: 0 入力時の処理
 - **理由**: 配列が空の場合、`array[0]` で undefined アクセスが発生
 - **修正案**: 先頭の空チェック追加 `if (array.length === 0) return null`

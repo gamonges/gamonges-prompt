@@ -21,16 +21,20 @@ import re
 import subprocess
 import sys
 
-TYPES = {"C": "issue", "M": "suggestion", "I": "note", "H": "note"}
+# J は判断事項（引き受けるかを人が決めるもの）。H は旧形式の人間レビュー観点（古い unified.md を読み続けるため残す）
+TYPES = {"C": "issue", "M": "suggestion", "I": "note", "H": "note", "J": "note"}
 
-HEADING = re.compile(r"^### ([CMI]-\d+)\. (.+?)\s*$", re.ASCII)
+HEADING = re.compile(r"^### ([CMIJ]-\d+)\. (.+?)\s*$", re.ASCII)
 H_ITEM = re.compile(r"^- \*\*(H-\d+)\. (.+?)\*\* — (.+?)\s*$", re.ASCII)
 FILE_LINE = re.compile(r"^\*\*ファイル\*\*: (.+?)\s*$")
 REFS = re.compile(r"`([^`]+)`")
 # HEADING・H_ITEM に合わないのに項目らしい行。読み飛ばすと件数にも一覧にも出ずに消えるので、skip に積んで見せる
-LOOKS_LIKE_ITEM = re.compile(r"^(### [CMIH]|- \*\*H)\s*[-‐－―–]?\s*\d")
+LOOKS_LIKE_ITEM = re.compile(r"^(### [CMIHJ]|- \*\*[HJ])\s*[-‐－―–]?\s*\d")
 # 再現は /review の Phase 5.5 が Critical の **ファイル** の次に足す行（review/reference/critical-repro.md）
 META = re.compile(r"^\*\*(エージェント|ファイル|確信度|再現)\*\*")
+# 判定の根拠の欄と判断事項の 4 点。メタデータと同じく段落の前に並ぶので、段落には入れず「名前: 値」で本文の後ろに足す
+# （段落に入れると詳細の説明が落ち、捨てると根拠と判断の材料が note に残らない）
+FIELD = re.compile(r"^\*\*(根拠|期待の出どころ|壊れる行|出所|消せるか|代替案と却下理由|下書き（了承）|下書き（要相談）)\*\*: ?(.*?)\s*$")
 PR_HEADER = re.compile(r"^\*\*PR #(\d+)\*\*", re.ASCII)
 HEAD_HEADER = re.compile(r"^\*\*HEAD\*\*: `([0-9a-f]{40})`\s*$", re.ASCII)
 LINE_REF = re.compile(r"^(.+?):L(\d+)(?:-L?(\d+))?$", re.ASCII)
@@ -63,7 +67,7 @@ def is_block_end(line):
 def first_paragraph(lines):
     """メタデータ行と空行を飛ばした後の、最初の段落（コードブロック・見出し・区切りの前まで）"""
     i = 0
-    while i < len(lines) and (META.match(lines[i]) or not lines[i].strip()):
+    while i < len(lines) and (META.match(lines[i]) or FIELD.match(lines[i]) or not lines[i].strip()):
         i += 1
     para = []
     while i < len(lines):
@@ -106,9 +110,9 @@ def parse(text):
                 if fm:
                     ref, related = pick_refs(fm.group(1))
                     break
-            items.append(
-                {"id": m.group(1), "title": m.group(2), "ref": ref, "related": related, "detail": first_paragraph(block)}
-            )
+            fields = ["%s: %s" % fm.groups() for fm in (FIELD.match(b) for b in block) if fm and fm.group(2)]
+            detail = "\n\n".join(x for x in (first_paragraph(block), "\n".join(fields)) if x)
+            items.append({"id": m.group(1), "title": m.group(2), "ref": ref, "related": related, "detail": detail})
             i = j
             continue
         m = H_ITEM.match(line)
@@ -278,7 +282,8 @@ def main():
         if loc is None:
             skipped.append((it, why))
             continue
-        body = "[%s] %s" % (it["id"], it["title"])
+        # 判断事項は判定の note と見分けられるように、先頭に「判断事項」を付ける（種類はタイトルの【】に入っている）
+        body = "[%s] %s%s" % (it["id"], "判断事項" if it["id"].startswith("J-") else "", it["title"])
         if it["detail"]:
             body += "\n\n" + it["detail"]
         if it["related"]:
