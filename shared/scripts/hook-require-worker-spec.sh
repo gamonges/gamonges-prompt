@@ -148,7 +148,7 @@ def substitutions(word):
 
 
 def launches(text, depth=0):
-    """[(spec-file の値のリスト, worktree の値)] を起動ごとに返す"""
+    """[(spec-file の値のリスト, worktree の値, agent の値)] を起動ごとに返す"""
     if depth > 5:
         raise Unparsable("コマンド置換の入れ子が深い")
     ws = words(text)
@@ -163,7 +163,7 @@ def launches(text, depth=0):
     i = 0
     while i < len(ws):
         if ws[i] == "worker-start" and i > 0 and ws[i - 1] == "orchestration":
-            specs, wt = [], None
+            specs, wt, agent = [], None, None
             j = i + 1
             while j < len(ws) and kind(ws[j]) != "end":
                 w = ws[j]
@@ -179,9 +179,11 @@ def launches(text, depth=0):
                     specs.append(value)
                 elif opt == "--worktree":
                     wt = value
+                elif opt == "--agent":
+                    agent = value
                 j += 1
             if specs:
-                found.append((specs, wt))
+                found.append((specs, wt, agent))
             i = j
         i += 1
     return found
@@ -198,11 +200,14 @@ def expand(p):
 
 def main():
     try:
-        # コマンド置換と読み直しが同じ起動を 2 度拾いうる（"$(orca orchestration worker-start …)"）。検査は 1 回でよい
-        found = list(dict.fromkeys((tuple(specs), wt) for specs, wt in launches(CMD)))
+        # コマンド置換と読み直しが同じ起動を 2 度拾いうる（"$(orca orchestration worker-start …)"）。検査は 1 回でよい。
+        # agent も鍵に入れる（同じ指示書・worktree で agent だけ違う 2 本目を落とさない）
+        found = list(dict.fromkeys((tuple(specs), wt, agent) for specs, wt, agent in launches(CMD)))
     except Unparsable as e:
         return "worker-start のコマンドを解析できない（{}）。引用を閉じて、指示書は CLI が出したコマンドのまま起こす".format(e)
-    for specs, wt in found:
+    for specs, wt, agent in found:
+        # 照らすのは起動コマンドに書いた --agent だけ（--terminal で使い回す端末の実際の agent は hook から知れない）
+        launched_agent = agent if agent else "-"
         where = "-"
         if wt is not None and wt.startswith("path:"):
             p = expand(wt[len("path:"):])
@@ -222,7 +227,8 @@ def main():
             if left <= 0:
                 return late
             try:
-                p = subprocess.run([sys.executable, CLI, "launch-check", "--spec-file", path, "--launch-worktree", where],
+                p = subprocess.run([sys.executable, CLI, "launch-check", "--spec-file", path, "--launch-worktree", where,
+                                    "--launch-agent=" + launched_agent],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=left)
             except subprocess.TimeoutExpired:
                 return late

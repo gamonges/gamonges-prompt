@@ -92,8 +92,11 @@ none|slack|MCP が使えない（<理由>）
 python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指示書のパス> \
   --goal "<目標>" … --done "<完了条件>" … --steps <工程の並び> \
   --repo <repo 名> \
+  [--agent codex] \
   [--pr <番号> --pr-branch <ブランチ> --pr-head <40 桁の SHA>]   # PR の後の並びだけ
 ```
+
+- **`--agent codex`**: Codex は worktree の `.claude/rules` を読まないので、Codex 向けの指示書にだけ、当たる規約を工程の始めに全文読む一覧として載せる（工程の節の判断の行の前）。`.claude/rules` を再帰に読み、`paths` の無い規約と、計画（`tmp/plan.md`・`tmp/fix-plan.md`。最初の工程が ask・grill・design でないときだけ読む）に出てくるファイルに `paths` の glob が当たる規約を「今読む」、残りを「索引」（`paths` と description の頭）に並べる。計画の無い指示書は「今読む」が常に効く規約だけになり、design の後に索引を変更するファイルに照らして読むよう書く。計画の語は `git ls-files` に末尾一致で解き、basename だけの語は 1 件に定まるときだけ使う。`.claude/rules` が無い repo には「読む規約なし」の 1 行だけ。値は `claude`・`codex` だけ（ほかは rc=2）。`claude`（既定）の指示書は従来と同じ中身で、印に `agent=` を書かない（Codex の指示書は印に `agent=codex` を持つ）
 
 - 禁止事項は既定で `~/.claude/worker-rules/`（`~/.claude/scripts/` の隣。正本は gamonges-prompt の `shared/worker-rules/`）を読む。`--rules-dir <dir>` は試すときだけ渡し、渡したらその dir だけを読む
 - 指示書の置き場は Kaka の持ち物（例: `~/.orca/bots/new-bot/worker-specs/<名前>.md`）。worker の worktree の中には書けない（rc=2。worker が書き換えないため）。`tmp/` の下にも置かない（frontmatter が無く、knowledge.py の lint が欠けと数える）
@@ -103,8 +106,8 @@ python3 ~/.claude/scripts/worker-spec.py spec --worktree <worktree> --out <指�
 - 工程の節には、原則の行も常に入る（正典は `../../principles/SKILL.md`。試作の行の後・判断の行の前。工程の始めに索引を読ませ、索引の「いつ当てる」に当たる作業の前に当てる原則の全文を読ませ、完了報告に名乗りの 1 行を書かせる。段 P の依頼文には入らない）
 - 完了条件の 4 問目: 結果の正しさを示すもの（エージェントでも人でもない判定。テスト・実測・外部の判定など。`/sharpen` の 4 問の 4 問目）を思いついたときだけ `--done` に書く。4 問を Kaka が毎回通すことはしない（worker の ask が毎回当てる）
 - `spec` は印の行に、起動時の報告ファイルの節の数（`since`）とその範囲の hash（`since_hash`。`evidence-report.py range` の値）、起動の時刻（`started`）、起動時のブランチ（`branch`）を自動で書く（4 の gate が、起動の後の節だけで工程を数え、報告ファイルの差し替えとブランチの切り替えを見つけるため。手で書かない）
-- stdout の `orca orchestration worker-start --spec-file … --worktree path:… --agent <agent>` で起こす
-- **起動の検査**: PreToolUse の hook（`hook-require-worker-spec.sh`）が、Bash の `orchestration worker-start` の `--spec-file` を `python3 ~/.claude/scripts/worker-spec.py launch-check --spec-file <指示書> --launch-worktree <path: の値>` に通す。印の行も段 P の依頼文の形も無い指示書（手書き）・印と違う起動先（`--worktree` が `path:<印の worktree>` でない）・段 P の PASS が今の HEAD に届いていない PR の後の指示書・作った後に報告ファイルが差し替わった（退避・書き換え）PR の後の指示書は deny され、理由に回すべき手順が出る。`--spec-file` は stdout のとおり絶対パスで渡す（相対パス・`-` は止まる）。インラインの `--spec` と `--task`・`--retry-of` は検査しない。launch-check の rc は hook が読む（0 以外は deny。1 は欠け、2 は印の壊れ、4 は指示書・印の worktree が無いか段 P を確かめられない。2・4 のときは hook がこの節を次の一手として示す）。検査は hook 全体で 20 秒（`WORKER_SPEC_HOOK_TIMEOUT`）で打ち切り、時間切れも deny
+- stdout の `orca orchestration worker-start --spec-file … --worktree path:… --agent <agent>` で起こす（`--agent` は spec に渡した値。指示書の中身が agent で違うので、別の agent で起こさない）
+- **起動の検査**: PreToolUse の hook（`hook-require-worker-spec.sh`）が、Bash の `orchestration worker-start` の `--spec-file` を `python3 ~/.claude/scripts/worker-spec.py launch-check --spec-file <指示書> --launch-worktree <path: の値> --launch-agent=<--agent の値。無ければ ->` に通す。印の行も段 P の依頼文の形も無い指示書（手書き）・印と違う起動先（`--worktree` が `path:<印の worktree>` でない）・段 P の PASS が今の HEAD に届いていない PR の後の指示書・作った後に報告ファイルが差し替わった（退避・書き換え）PR の後の指示書・印の agent と違う `--agent` での起動（Codex の指示書を `--agent` なしか `--agent claude` で、Claude の指示書を `--agent codex` で）は deny され、理由に回すべき手順が出る。agent は起動コマンドの `--agent` だけを照らす（`--terminal` で使い回す端末の実際の agent は hook から知れない）。`--spec-file` は stdout のとおり絶対パスで渡す（相対パス・`-` は止まる）。インラインの `--spec` と `--task`・`--retry-of` は検査しない。launch-check の rc は hook が読む（0 以外は deny。1 は欠け、2 は印の壊れ、4 は指示書・印の worktree が無いか段 P を確かめられない。2・4 のときは hook がこの節を次の一手として示す）。検査は hook 全体で 20 秒（`WORKER_SPEC_HOOK_TIMEOUT`）で打ち切り、時間切れも deny
 
 ### 禁止事項のファイル
 
