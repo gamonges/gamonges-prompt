@@ -812,11 +812,14 @@ WSPEC="$REPO_ROOT/shared/skills/series-run/reference/worker-spec.md"
 ITEM="$(grep -m1 '^- 共有の検証環境（STG など）で検証する worker の Change の先頭に' "$WSPEC" || true)"
 if [[ -n "$ITEM" ]]; then pass "worker-spec に preflight の項目がある"; else fail "worker-spec に preflight の項目が無い"; fi
 for word in 'stg-preflight.py' '--dry-run' '--out' 'tmp/preflight/result.md' 'rc=0' 'rc=1' 'rc=2' 'rc=4' '流し直し' \
-  '引数:' '設定:' 'coordinator' 'ブラウザ以外の要確認' '先行のクエリ' 'preamble の `ask`' 'tabs_context'; do
+  '引数:' '設定:' 'coordinator' 'ブラウザ以外の要確認' '先行のクエリ' 'preamble の `ask`' \
+  'playwright-cli -s=' 'Claude in Chrome は使わない' '遷移後の URL' 'ログイン画面' '同じセッションの playwright-cli' 'Flashwright は使わない'; do
   assert_has "worker-spec の preflight の項目に「${word}」がある" "$word" "$ITEM"
 done
 assert_lacks "worker-spec の preflight の項目は worker に gateway を起動させない" "start.sh" "$ITEM"
 assert_lacks "worker-spec の preflight の項目に --type question を書かない" "--type question" "$ITEM"
+# ブラウザの接続は worker のセッションの Claude in Chrome（tabs_context）でなく、名前付きの playwright-cli で確かめる（worker-rules の STG の確認の行）
+assert_lacks "worker-spec の preflight の項目に tabs_context を書かない" "tabs_context" "$ITEM"
 
 echo
 echo "pass=$pass_count fail=$fail_count"
