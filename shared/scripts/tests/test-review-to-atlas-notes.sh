@@ -293,6 +293,8 @@ run_tests() {
     assert_contains "T-R1 I の body に詳細説明" "$(add_opt 4 body)" "握りつぶしてよいか"
     assert_eq "T-R1 --context は渡さない" "no" "$(any_opt context)"
     assert_contains "T-R1 件数を出す" "$(out)" "added 4"
+    # 旧形式（H-n の箇条書き）の固定。J-n を足した後も、古い unified.md は 4 件・未解釈 0 件で読む
+    assert_contains "T-R1 旧形式の未解釈は 0 件" "$(out)" "skipped (unparsed) 0"
 
     # T-R2: HEAD が headRefOid と違う
     R="$(make_repo r2)"; H="$(head_of "$R")"; set_pr "0123456789abcdef0123456789abcdef01234567"; set_list; reset_calls
@@ -725,6 +727,146 @@ EOF
     assert_contains "T-R17 C-1 の body は詳細の段落" "$out_s" "user が見つからないと null を返し"
     assert_not_contains "T-R17 C-1 の body に再現の行を入れない" "$out_s" "回せず"
     assert_eq "T-R17 C-2 の位置はファイルの行" "15" "$(add_opt 1 start-line)"
+
+    # T-R18: 判断事項（J-n）は見出しの形で note になる。旧形式の H-n の箇条書きと同じレポートに並んでも両方を読む
+    # （変更前の変換は J を黙って落とし、件数にも未解釈にも出なかった）
+    R="$(make_repo r18)"; set_pr "$(head_of "$R")"; set_list; reset_calls
+    write_report "$R" <<'EOF'
+## 👀 人間レビュー観点（Human Review Points）
+
+### 設計判断
+
+- **H-1. 状態を二重に持っている** — `src/foo.ts:L7`
+  キャッシュと store の両方に同じ値がある。
+
+---
+
+## 👤 判断事項（Judgment Items）
+
+### J-1. 【新しい仕組み・抽象】共通の基底クラスを足した
+**ファイル**: `src/foo.ts:L20-24`
+**消せるか**: 呼び出し元 3 か所を戻せば消せる
+**代替案と却下理由**: 各所に関数を置く案。重複が増えるので選ばなかった
+**下書き（了承）**: 基底クラスでまとめる方針で了承します
+**下書き（要相談）**: 基底クラスにする理由を相談させてください
+
+### J-2. 【新しい依存】外部ライブラリを足した
+**ファイル**: `src/foo.ts:L30`
+**消せるか**: 置き換えに移行が要る
+**代替案と却下理由**: 自前実装。保守が重いので選ばなかった
+**下書き（了承）**: 依存の追加を了承します
+**下書き（要相談）**: 依存の追加を相談させてください
+EOF
+    run_script "$R" --pr 38 --atlas-notes "$WORK/atlas-notes"
+    assert_eq "T-R18 exit 0" "0" "$(rc)"
+    assert_eq "T-R18 add は H-1・J-1・J-2 の 3 回" "3" "$(add_count)"
+    assert_contains "T-R18 未解釈は 0 件" "$(out)" "skipped (unparsed) 0"
+    assert_eq "T-R18 J-1 の type は note" "note" "$(add_opt 2 type)"
+    assert_eq "T-R18 J-2 の type は note" "note" "$(add_opt 3 type)"
+    assert_eq "T-R18 J-1 の位置は **ファイル** の行（start）" "20" "$(add_opt 2 start-line)"
+    assert_eq "T-R18 J-1 の位置は **ファイル** の行（end）" "24" "$(add_opt 2 end-line)"
+    out_s="$(add_opt 2 body)"
+    assert_contains "T-R18 J-1 の body は判断事項と種類で始まる" "$out_s" "[J-1] 判断事項【新しい仕組み・抽象】共通の基底クラスを足した"
+    assert_contains "T-R18 J-1 の body に消せるか" "$out_s" "消せるか: 呼び出し元 3 か所を戻せば消せる"
+    assert_contains "T-R18 J-1 の body に代替案と却下理由" "$out_s" "代替案と却下理由: 各所に関数を置く案"
+    assert_contains "T-R18 J-1 の body に要相談の下書き" "$out_s" "下書き（要相談）: 基底クラスにする理由を相談させてください"
+    assert_not_contains "T-R18 J-1 の body に J-2 の欄を混ぜない" "$out_s" "外部ライブラリ"
+    assert_contains "T-R18 H-1 も読む（旧形式）" "$(add_opt 1 body)" "[H-1] 状態を二重に持っている"
+
+    # T-R19: 判断事項らしいが正式な形でない行（箇条書きの J・番号の区切りが違う見出し）は未解釈として見せる
+    R="$(make_repo r19)"; set_pr "$(head_of "$R")"; set_list; reset_calls
+    write_report "$R" <<'EOF'
+## 👤 判断事項（Judgment Items）
+
+- **J-2. 箇条書きの判断事項** — `src/foo.ts:L7`
+
+### J1. 区切りの無い見出し
+**ファイル**: `src/foo.ts:L8`
+
+## ❌ Critical Issues（修正必須）
+
+### C-1. null を返す経路がある
+**ファイル**: `src/foo.ts:L42-50`
+**根拠**: `G-behavior`
+**期待の出どころ**: `src/foo.ts:L3`
+**壊れる行**: `src/foo.ts:L42`
+
+user が見つからないと null を返し、呼び出し側で落ちる。
+EOF
+    run_script "$R" --pr 38 --atlas-notes "$WORK/atlas-notes"
+    assert_eq "T-R19 exit 0" "0" "$(rc)"
+    assert_eq "T-R19 add は C-1 の 1 回" "1" "$(add_count)"
+    assert_contains "T-R19 未解釈は 2 件" "$(out)" "skipped (unparsed) 2"
+    assert_contains "T-R19 箇条書きの J を未解釈に出す" "$(out)" "- **J-2. 箇条書きの判断事項**"
+    assert_contains "T-R19 区切りの無い J の見出しを未解釈に出す" "$(out)" "### J1. 区切りの無い見出し"
+
+    # T-R20: 判定の根拠の欄（根拠・期待の出どころ・壊れる行・当たる行）は本文に残し、詳細の段落を落とさない。再現の行は入れない
+    R="$(make_repo r20)"; set_pr "$(head_of "$R")"; set_list; reset_calls
+    write_report "$R" <<'EOF'
+## ❌ Critical Issues（修正必須）
+
+### C-1. null を返す経路がある
+**エージェント**: backend-developer | **確信度**: High | **カテゴリ**: bug
+**ファイル**: `src/foo.ts:L42-50`
+**再現**: 証明 — 既存のテストを絞って回し rc=1（詳細: _repro.md の C-1）
+**根拠**: `G-behavior`
+**期待の出どころ**: `src/foo.ts:L3`
+**壊れる行**: `src/foo.ts:L42`
+
+user が見つからないと null を返し、呼び出し側で落ちる。
+
+## ⚠️ Minor Issues（改善提案）
+
+### M-1. 規約の命名に合わない
+**エージェント**: reviewer | **確信度**: Low | **カテゴリ**: naming
+**ファイル**: `src/foo.ts:L15`
+**根拠**: `docs/rule.md:L12`
+
+data という名前は規約の命名に合わない。
+
+### M-2. 同じ判定が 2 か所に重複している
+**エージェント**: code-quality | **確信度**: High | **カテゴリ**: design
+**ファイル**: `src/foo.ts:L20`
+**根拠**: `lenses/repo.md:L53`（オーナー固有の観点）
+**当たる行**: `src/foo.ts:L30-38`・`src/bar.ts:L5-13`
+
+ログの文言まで同じ 9 行がある。共有の関数に寄せる案。
+EOF
+    run_script "$R" --pr 38 --atlas-notes "$WORK/atlas-notes"
+    assert_eq "T-R20 exit 0" "0" "$(rc)"
+    assert_eq "T-R20 add は 3 回" "3" "$(add_count)"
+    out_s="$(add_opt 1 body)"
+    assert_contains "T-R20 C-1 の body に詳細の段落" "$out_s" "user が見つからないと null を返し"
+    assert_contains "T-R20 C-1 の body に根拠" "$out_s" '根拠: `G-behavior`'
+    assert_contains "T-R20 C-1 の body に期待の出どころ" "$out_s" '期待の出どころ: `src/foo.ts:L3`'
+    assert_contains "T-R20 C-1 の body に壊れる行" "$out_s" '壊れる行: `src/foo.ts:L42`'
+    assert_not_contains "T-R20 C-1 の body に再現の行を入れない" "$out_s" "再現"
+    assert_not_contains "T-R20 C-1 の body にメタデータ（エージェント）を入れない" "$out_s" "エージェント"
+    assert_eq "T-R20 C-1 の位置は **ファイル** の行（根拠の行の参照で動かない）" "42" "$(add_opt 1 start-line)"
+    out_s="$(add_opt 2 body)"
+    assert_contains "T-R20 M-1 の body に詳細の段落" "$out_s" "data という名前は規約の命名に合わない"
+    assert_contains "T-R20 M-1 の body に根拠" "$out_s" '根拠: `docs/rule.md:L12`'
+    # 観点ファイルの観点を根拠にした項目（根拠の (iv)）は **当たる行** の欄を持つ。欄と知らないと最初の段落と取り違え、説明が落ちる
+    out_s="$(add_opt 3 body)"
+    assert_contains "T-R20 M-2 の body に詳細の段落" "$out_s" "ログの文言まで同じ 9 行がある"
+    assert_contains "T-R20 M-2 の body に当たる行" "$out_s" '当たる行: `src/foo.ts:L30-38`・`src/bar.ts:L5-13`'
+    assert_not_contains "T-R20 M-2 の body に欄の太字を残さない" "$out_s" "**当たる行**"
+    assert_eq "T-R20 M-2 の位置は **ファイル** の行（当たる行の参照で動かない）" "20" "$(add_opt 3 start-line)"
+
+    # T-R21: 評価の入口（/review --eval）のレポートは **PR #N** の行の代わりに **評価** の行を持つ。atlas に流さないので止まる
+    R="$(make_repo r21)"; set_pr "$(head_of "$R")"; set_list; reset_calls
+    write_report "$R" '**評価**: base 0123456 / head 89abcde（PR o/r#38）' <<'EOF'
+## ❌ Critical Issues（修正必須）
+
+### C-1. null を返す経路がある
+**ファイル**: `src/foo.ts:L42-50`
+
+user が見つからないと null を返し、呼び出し側で落ちる。
+EOF
+    run_script "$R" --pr 38 --atlas-notes "$WORK/atlas-notes"
+    assert_eq "T-R21 評価のレポートは exit 1" "1" "$(rc)"
+    assert_contains "T-R21 PR 番号の行が無いと出す" "$(err)" "PR 番号（**PR #N**）がありません"
+    assert_eq "T-R21 add は 0 回" "0" "$(add_count)"
 }
 
 # python3 と /usr/bin/python3 が別物なら両方で全件を回す（3.9 で動くことの検証）

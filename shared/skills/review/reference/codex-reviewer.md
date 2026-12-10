@@ -4,7 +4,7 @@
 
 | | `/review` | `/review-plan` |
 |---|---|---|
-| 基底のパス | `tmp/review/codex-review.json` | `tmp/plan-review-codex.json` |
+| 基底のパス | `tmp/review/codex-review.json`（`--eval` では `tmp/review-eval/codex-review.json`） | `tmp/plan-review-codex.json` |
 | 起動するコマンド | `codex-run.sh review --base <base_branch の値> --out <out>` | `codex-run.sh plan --plan <対象の計画ファイル> --out <out>` |
 | 起動する位置 | Phase 3 の 3（Claude のレビュアーと同じターン） | フェーズ 1 の直後 |
 | 待ち合わせる位置 | Phase 4 の 1 の先頭（他のレビュアーの結果を読む前） | フェーズ 4 の先頭（`plan-review.md` を書く前） |
@@ -74,7 +74,7 @@ Codex 上で動いているときも同じように起動する。ラッパー�
 - 出所の書き方（`<model>` は `<out>` の `model` から取る）:
   - `/review`: **エージェント**欄に `codex(<model>)`（例: `codex(gpt-6.2-sol)`）。カテゴリは本文から既存のタグを 1 つ選ぶ（迷えば `correctness`）。Info の書式にはエージェント欄が無いので、Codex の指摘を Info に写すときは Minor と同じ `**エージェント**: codex(<model>) | **確信度**: … | **カテゴリ**: …` の行を `**ファイル**:` の前に足す
   - `/review-plan`: 指摘ごとに `**出所**: Codex（<model>）` の行を足す
-- 確信度（`/review` だけ。`/review-plan` のレポートには確信度の欄が無いので書かない）: `confidence` が 0.8 以上なら High、0.5 以上なら Medium、それ未満なら Low。**区分は上の表より先に確信度で決める**: Low なら `severity` によらず Info の下部に `(Low confidence)` を付けて置く（`/review` の既存の規則。Phase 5 の Critical にも数えない）
+- 確信度（`/review` だけ。`/review-plan` のレポートには確信度の欄が無いので書かない）: `confidence` が 0.8 以上なら High、0.5 以上なら Medium、それ未満なら Low。確信度は区分を下げない: Low でも上の表の区分で写し、`(Low confidence)` の札を付ける（`/review` の重さは、全件が集まった後の「根拠の確認と重さの確定」の段で `./review-core.md` の 3 の適用の順に決まる。Codex の指摘は正本を読まず `**根拠**:` が空になりやすいので、その段でメインが補えなければ Info に移る）
 - 番号は Claude の指摘と通しで振る（`/fix` が `C-n`・`M-n` で出典を書くため）。各 skill の並べ替えを済ませてから、区分ごとに上から振る
 - 重複: Codex の指摘と Claude の指摘が、同じファイルで行範囲が重なり、同じ問題を述べていれば 1 件にまとめる（Codex の指摘にはカテゴリが無いので、カテゴリタグでは照合しない）。Claude 側が節名で参照しているとき（`plan.md (ステップ 3)`）は、Codex の行がその節に入っていれば重なるとみなす
   - 区分は重い方、確信度は高い方、カテゴリは Claude 側のタグにする。見出し・参照・本文・修正案は Claude 側を使う
