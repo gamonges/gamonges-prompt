@@ -1766,8 +1766,12 @@ old_repo_items() {
             printf '%s\n' 'Datadog・AWS の設定に書き込まない（apply スクリプトの --apply・terraform apply・cdk deploy・Datadog の画面や API での変更を含む）。dry-run・plan・diff は可' ;;
     esac
 }
-# Kaka のメモから足した項目（common は全 repo、backend は dresscode-backend だけ）。行頭の語で照らす
-ADDED_COMMON=('ブラウザは必ず headless で立てる。' 'PR を Ready にしない・--draft を外さない' '指示書で頼まれたとき以外は、ブランチ名を変えない')
+# Kaka のメモ・オーナーの決定から足した項目（common は全 repo、backend は dresscode-backend だけ）。行頭の語で照らす
+ADDED_COMMON=('ブラウザは必ず headless で立てる。' 'PR を Ready にしない・--draft を外さない' '指示書で頼まれたとき以外は、ブランチ名を変えない'
+    'STG の挙動確認のブラウザは playwright-cli で立てる')
+# STG の確認の行の本文に要る語。worker は指示書の文面だけで動くので、行頭だけ残って手段の決まりが欠けるのを捕まえる
+STG_RULE_WORDS=('-s=<名前>' 'open から close まで同じセッション' '--headed を付けず' 'Playwright MCP のプラグインは headed で立つので使わない'
+    'Claude in Chrome はオーナーの普段の Chrome とログインを操作するので使わない' 'Flashwright は使わない')
 ADDED_BACKEND=('単独の typecheck のコマンド（pnpm run typecheck・tsc・tsrs）をローカルで流さない' 'make slot-assign が失敗したら、後続の make'
     'develop 以外のブランチ（main・release）で make を使う前に' '全体の lint:check を流さない。' 'ローカルの DB を psql などで直接触らない' 'prisma migrate reset を流さない')
 # forbid_items <指示書>: 禁止事項の節の「- 」の行の中身（1 行 1 項目）
@@ -1784,7 +1788,7 @@ items_with_prefix() {
 run_migrated_rules() {
     new_repo || return
     printf 'q\n' >tmp/context.md
-    local repo items it n want
+    local repo items it n want stg
     for repo in "${WORKER_REPOS[@]}"; do
         next_spec
         ws spec --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES_REPO" --repo "$repo"
@@ -1810,12 +1814,16 @@ run_migrated_rules() {
             n="$(items_with_prefix "$items" "$it")"
             if [[ "$n" == 1 ]]; then pass "G-1 ${repo} 足した共通の項目: ${it:0:20}"; else fail "G-1 ${repo} 足した共通の項目が ${n} 行: ${it}"; fi
         done
+        stg="$(grep -F 'STG の挙動確認のブラウザは playwright-cli で立てる' <<<"$items" || true)"
+        for it in "${STG_RULE_WORDS[@]}"; do
+            assert_has "G-1 ${repo} STG の確認の行に「${it}」" "$stg" "$it"
+        done
         for it in "${ADDED_BACKEND[@]}"; do
             n="$(items_with_prefix "$items" "$it")"
             want=0; [[ "$repo" == dresscode-backend ]] && want=1
             if [[ "$n" == "$want" ]]; then pass "G-1 ${repo} backend の項目が ${want} 行: ${it:0:20}"; else fail "G-1 ${repo} backend の項目が ${n} 行（期待 ${want}）: ${it}"; fi
         done
-        # 項目の総数 = CLI の push の 2 行 + 共通（移す前 9・足した 3）+ repo（移す前 + 足した backend の 6）
+        # 項目の総数 = CLI の push の 2 行 + 共通（移す前 9・足した 4）+ repo（移す前 + 足した backend の 6）
         want=$((2 + ${#OLD_COMMON[@]} + ${#ADDED_COMMON[@]} + $(old_repo_items "$repo" | grep -c .)))
         [[ "$repo" == dresscode-backend ]] && want=$((want + ${#ADDED_BACKEND[@]}))
         n="$(printf '%s\n' "$items" | grep -c .)"

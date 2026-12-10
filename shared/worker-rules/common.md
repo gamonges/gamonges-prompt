@@ -8,5 +8,6 @@
 - vitest・型検査・build は `bash ~/.claude/scripts/heavy-lock.sh <コマンド>` で包んで流す（重い処理を Mac 全体で 1 本ずつにする。12/4 にメモリを使い切って Mac が止まったため）
 - 止める・消すのは、自分が起動して PID・コンテナの名前か ID を控えたものだけにする。pkill -f・killall や、docker の ancestor・name などの絞り込みで一括に stop・rm しない（ほかの worktree・セッションの dev サーバーや共有の DB を巻き込む）
 - ブラウザは必ず headless で立てる。headless で確かめられないときは headed に戻さず、報告して止まる（headed はオーナーの前面のウィンドウを奪う）
+- STG の挙動確認のブラウザは playwright-cli で立てる（worktree のディレクトリ名を -s=<名前> に付け、open から close まで同じセッションで操作する。-s を省くと既定のセッションをほかの worker と共有し、close が互いのブラウザを止めうる。--headed を付けず、設定ファイルでも headed にしない）。Playwright MCP のプラグインは headed で立つので使わない。Claude in Chrome はオーナーの普段の Chrome とログインを操作するので使わない（オーナーのログインでしか開けない画面は、報告してオーナーに見てもらう）。Flashwright は使わない（Playwright 互換の代替の実装で、確認の誤判定を招きうる）
 - PR を Ready にしない・--draft を外さない（Ready はオーナーか Kaka が、PR 作成後の検査を確かめてから行う）
 - 指示書で頼まれたとき以外は、ブランチ名を変えない（tmp/report.md の証拠の照合がブランチ名で行われ、変えると次の工程が止まる。変えたいときは報告して止まる）
