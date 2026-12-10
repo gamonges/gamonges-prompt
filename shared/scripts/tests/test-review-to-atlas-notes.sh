@@ -800,7 +800,7 @@ EOF
     assert_contains "T-R19 箇条書きの J を未解釈に出す" "$(out)" "- **J-2. 箇条書きの判断事項**"
     assert_contains "T-R19 区切りの無い J の見出しを未解釈に出す" "$(out)" "### J1. 区切りの無い見出し"
 
-    # T-R20: 判定の根拠の欄（根拠・期待の出どころ・壊れる行）は本文に残し、詳細の段落を落とさない。再現の行は入れない
+    # T-R20: 判定の根拠の欄（根拠・期待の出どころ・壊れる行・当たる行）は本文に残し、詳細の段落を落とさない。再現の行は入れない
     R="$(make_repo r20)"; set_pr "$(head_of "$R")"; set_list; reset_calls
     write_report "$R" <<'EOF'
 ## ❌ Critical Issues（修正必須）
@@ -823,10 +823,18 @@ user が見つからないと null を返し、呼び出し側で落ちる。
 **根拠**: `docs/rule.md:L12`
 
 data という名前は規約の命名に合わない。
+
+### M-2. 同じ判定が 2 か所に重複している
+**エージェント**: code-quality | **確信度**: High | **カテゴリ**: design
+**ファイル**: `src/foo.ts:L20`
+**根拠**: `lenses/repo.md:L53`（オーナー固有の観点）
+**当たる行**: `src/foo.ts:L30-38`・`src/bar.ts:L5-13`
+
+ログの文言まで同じ 9 行がある。共有の関数に寄せる案。
 EOF
     run_script "$R" --pr 38 --atlas-notes "$WORK/atlas-notes"
     assert_eq "T-R20 exit 0" "0" "$(rc)"
-    assert_eq "T-R20 add は 2 回" "2" "$(add_count)"
+    assert_eq "T-R20 add は 3 回" "3" "$(add_count)"
     out_s="$(add_opt 1 body)"
     assert_contains "T-R20 C-1 の body に詳細の段落" "$out_s" "user が見つからないと null を返し"
     assert_contains "T-R20 C-1 の body に根拠" "$out_s" '根拠: `G-behavior`'
@@ -838,6 +846,12 @@ EOF
     out_s="$(add_opt 2 body)"
     assert_contains "T-R20 M-1 の body に詳細の段落" "$out_s" "data という名前は規約の命名に合わない"
     assert_contains "T-R20 M-1 の body に根拠" "$out_s" '根拠: `docs/rule.md:L12`'
+    # 観点ファイルの観点を根拠にした項目（根拠の (iv)）は **当たる行** の欄を持つ。欄と知らないと最初の段落と取り違え、説明が落ちる
+    out_s="$(add_opt 3 body)"
+    assert_contains "T-R20 M-2 の body に詳細の段落" "$out_s" "ログの文言まで同じ 9 行がある"
+    assert_contains "T-R20 M-2 の body に当たる行" "$out_s" '当たる行: `src/foo.ts:L30-38`・`src/bar.ts:L5-13`'
+    assert_not_contains "T-R20 M-2 の body に欄の太字を残さない" "$out_s" "**当たる行**"
+    assert_eq "T-R20 M-2 の位置は **ファイル** の行（当たる行の参照で動かない）" "20" "$(add_opt 3 start-line)"
 
     # T-R21: 評価の入口（/review --eval）のレポートは **PR #N** の行の代わりに **評価** の行を持つ。atlas に流さないので止まる
     R="$(make_repo r21)"; set_pr "$(head_of "$R")"; set_list; reset_calls
