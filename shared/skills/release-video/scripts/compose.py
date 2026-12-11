@@ -7,7 +7,6 @@ import argparse
 import os
 import shlex
 import shutil
-import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -42,11 +41,13 @@ def scene_command(ctx, sc, item, out):
     d = ctx.dir
     length = item["length"]
     cmd = list(BASE)
-    if sc["kind"] == "card":
-        cmd += ["-loop", "1", "-framerate", "30", "-i", os.path.join(d, "cards", rv.card_name(sid))]
+    if sc["kind"] == "card" and not rv.is_motion(sc):
+        cmd += ["-loop", "1", "-framerate", "30", "-i", os.path.join(d, "cards", rv.card_name(sc))]
         vf = "scale=1920:1080,fps=30,format=yuv420p"
     else:
-        cmd += ["-i", os.path.join(d, "clips", rv.clip_name(sid))]
+        # 録画と動くカードは「長さのある映像」: 声（無音なら seconds）より短ければ最後のコマを延ばす
+        src = os.path.join(d, "cards", rv.card_name(sc)) if sc["kind"] == "card" else os.path.join(d, "clips", rv.clip_name(sid))
+        cmd += ["-i", src]
         short = max(0.0, length - item["video"])
         vf = "tpad=stop_mode=clone:stop_duration=%s,scale=1920:1080,fps=30,format=yuv420p" % f3(short)
     if sc.get("narr"):
@@ -62,16 +63,6 @@ def scene_command(ctx, sc, item, out):
 
 def concat_text(paths):
     return "".join("file '%s'\n" % p.replace("'", "'\\''") for p in paths)
-
-
-def run(cmd, what):
-    try:
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except OSError as e:
-        raise rv.fail_ext("ffmpeg を起動できない（%s）" % e)
-    if r.returncode != 0:
-        tail = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
-        raise rv.fail_ext("ffmpeg が失敗した（%s）%s" % (what, (": " + tail[-1]) if tail else ""))
 
 
 def main(argv=None):
@@ -115,10 +106,10 @@ def compose(args):
         raise rv.fail_ext("ffmpeg が PATH に無い（導入の案内は recording.md）")
     os.makedirs(build, exist_ok=True)
     for sid, c in cmds:
-        run(c, "シーン %s" % sid)
+        rv.run_ffmpeg(c, "シーン %s" % sid)
     rv.atomic_write(concat_file, concat_text(scene_outs))
     try:
-        run(final, "結合")
+        rv.run_ffmpeg(final, "結合")
         os.replace(part, outpath)
     finally:
         if os.path.exists(part):

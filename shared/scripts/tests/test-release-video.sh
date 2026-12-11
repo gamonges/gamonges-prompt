@@ -43,8 +43,9 @@ HPY="$(command -v python3)"
 
 # ---------------------------------------------------------------- 偽のコマンド
 # ffmpeg: 引数を 1 行ずつ $FAKE_DIR/ffmpeg.log に書き、最後の引数のファイルを作る。
-#   FAKE_FFMPEG_FAIL=concat なら、結合のときだけ（途中の出力を作ってから）失敗する
+#   FAKE_FFMPEG_FAIL=concat なら、結合のときだけ（途中の出力を作ってから）失敗する。all なら毎回（途中の出力を作ってから）失敗する
 # ffprobe: 最後の引数のファイル名ごとの長さを $FAKE_DIR/durations（「名前 秒」の行）から返す。無ければ 10.0
+#   引数に stream=width,height があれば、大きさを $FAKE_DIR/sizes（「名前 幅,高さ」の行）から返す。無ければ 1920,1080
 # say: -v・-o・-f を $FAKE_DIR/say.log に書き、-o のファイルを作る
 BIN="$BASE/bin"
 mkdir -p "$BIN"
@@ -58,6 +59,7 @@ printf 'FAKE' > "$last"
 if [ "${FAKE_FFMPEG_FAIL:-}" = "concat" ]; then
   case " $* " in *" concat "*) exit 1 ;; esac
 fi
+if [ "${FAKE_FFMPEG_FAIL:-}" = "all" ]; then exit 1; fi
 exit 0
 SH
 cat > "$BIN/ffprobe" <<'SH'
@@ -66,6 +68,12 @@ cat > "$BIN/ffprobe" <<'SH'
 last="${@: -1}"
 name="$(basename "$last")"
 v=""
+case " $* " in
+  *" stream=width,height "*)
+    if [ -f "$FAKE_DIR/sizes" ]; then v="$(awk -v n="$name" '$1==n{print $2}' "$FAKE_DIR/sizes" | head -n 1)"; fi
+    echo "${v:-1920,1080}"
+    exit 0 ;;
+esac
 if [ -f "$FAKE_DIR/durations" ]; then v="$(awk -v n="$name" '$1==n{print $2}' "$FAKE_DIR/durations" | head -n 1)"; fi
 echo "${v:-10.0}"
 SH
@@ -118,6 +126,29 @@ elif cmd == "cfg":
     pre = "window.__ovConfig = "
     assert first.startswith(pre) and first.endswith(";"), first[:60]
     print(json.dumps(json.loads(first[len(pre):-1]), ensure_ascii=False))
+elif cmd in ("tl", "frames", "cardent"):
+    # 被検の rv_common を直接呼ぶ（measure は映像を %.1f で出し 6.0 と 6.033 を見分けられない）
+    # tl <scripts> <dir>: 時間割の各項目を「id video length」（repr）で出す
+    # frames <scripts> <dir> <id>: コマ数・時刻の数・最後の時刻・2 つ目の時刻
+    # cardent <scripts> <dir> <id> <file> <duration>: mark が書くのと同じ形の cards の manifest の項目を置く（照合がそろった記録）
+    sys.path.insert(0, sys.argv[2])
+    import rv_common as rv
+    ctx = rv.load_ctx(sys.argv[3])
+    if cmd == "tl":
+        for it in rv.timeline(ctx)[0]:
+            print(it["id"], repr(it["video"]), repr(it["length"]))
+    elif cmd == "frames":
+        card = next(s for s in ctx.scenes if s["id"] == sys.argv[4])["card"]
+        ts = rv.frame_times(card)
+        print(rv.motion_frames(card), len(ts), repr(ts[-1]), repr(ts[1]))
+    else:
+        sc = next(s for s in ctx.scenes if s["id"] == sys.argv[4])
+        mp = rv.manifest_path(ctx, "cards")
+        m = rv.read_manifest(mp) or {}
+        f = os.path.join(ctx.dir, "cards", sys.argv[5])
+        m[sys.argv[4]] = {"sha": rv.input_sha(ctx, "cards", sc), "file": sys.argv[5],
+                          "content": rv.file_sha(f), "duration": float(sys.argv[6])}
+        rv.write_manifest(mp, m)
 elif cmd == "png":
     # png <path> <w> <h> <tag>: PNG の署名と IHDR（幅・高さ）だけを持つ偽の png。tag で中身を変える
     import struct, zlib
@@ -147,6 +178,44 @@ cat > "$FIX_SCENES" <<'JSON'
     {"id": "5", "section": "future", "kind": "card", "seconds": 8, "screen": "締め", "telop": "今後",
      "narr": "ご要望をお寄せください。",
      "card": {"kicker": "今後", "lines": ["次の予定"], "sub": "お待ちください"}}
+  ]
+}
+JSON
+
+# 動くカード（steps・図）を含む台本。計画の公開インターフェースの例のカード（終了 6.2 秒・187 コマ）をそのまま使う
+FIX_MOTION="$BASE/fixture-motion.json"
+cat > "$FIX_MOTION" <<'JSON'
+{
+  "version": 1,
+  "title": "動くカードの機能",
+  "max_seconds": 120,
+  "gap_seconds": 0.5,
+  "scenes": [
+    {"id": "1", "section": "intro", "kind": "card", "seconds": 8, "screen": "タイトルカード",
+     "telop": "概要", "narr": "新しい機能を紹介します。",
+     "card": {"kicker": "小見出し", "lines": ["本文 1", "**強調**"], "sub": "補足"}},
+    {"id": "3", "section": "value", "kind": "card", "seconds": 8, "screen": "仕組みの図", "telop": "申請の流れ", "narr": "申請は自動で振り分けられます",
+     "card": {
+       "kicker": "仕組み", "lines": ["申請は**自動で**振り分けられる"],
+       "grid": {"cols": 4, "rows": 2},
+       "nodes": [{"id": "form", "label": "申請フォーム", "at": [0, 1]},
+                 {"id": "route", "label": "振り分け", "at": [1.5, 1]},
+                 {"id": "team", "label": "担当チーム", "at": [3, 1]}],
+       "edges": [{"id": "e1", "from": "form", "to": "route"}, {"id": "e2", "from": "route", "to": "team"}],
+       "steps": [
+         {"do": "show", "id": "kicker", "at": 0, "dur": 0.4},
+         {"do": "show", "id": "lines.1", "at": 0.4, "dur": 0.6},
+         {"do": "show", "id": "form", "at": 1.2, "dur": 0.4},
+         {"do": "show", "id": "e1", "at": 1.6, "dur": 0.4},
+         {"do": "show", "id": "route", "at": 2.0, "dur": 0.4},
+         {"do": "show", "id": "e2", "at": 2.4, "dur": 0.4},
+         {"do": "show", "id": "team", "at": 2.8, "dur": 0.4},
+         {"do": "flow", "id": ["e1", "e2"], "label": "申請", "at": 3.4, "dur": 2.0},
+         {"do": "emph", "id": "team", "at": 5.4, "dur": 0.5},
+         {"do": "text", "id": "route", "set": "振り分け済み", "at": 5.6, "dur": 0.6}
+       ]}},
+    {"id": "2-1", "section": "demo", "kind": "record", "seconds": 10, "screen": "画面の操作",
+     "telop": "操作", "narr": "ここで押します。"}
   ]
 }
 JSON
@@ -333,6 +402,81 @@ suite_scenes() {
   bad_scene "narr が文字列でない" 'd["scenes"][1]["narr"] = 5' 'narr'
   bad_scene "version が違う" 'd["version"] = 2' 'version'
   bad_scene "scenes が空" 'd["scenes"] = []' 'scenes'
+
+  # --- validate: 動くカード・図（steps・grid・nodes・edges）。1 つの条件だけを崩し、場所と理由の語の両方で確かめる
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  sc scenes.py validate --dir "$D"
+  assert_rc "validate(図): 公開インターフェースの例のカードは exit 0" 0 "$rc" "$(head -n 1 "$W/err")"
+  bad_card() { # 名前 python の文（c が例のカードの card） 場所 理由の語
+    new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+    sc scenes.py validate --dir "$D"
+    H mut "$D/scenes.json" "c = d['scenes'][1]['card']; $2"
+    listing "$D" > "$W/before"
+    sc scenes.py validate --dir "$D"
+    listing "$D" > "$W/after"
+    if [ "$rc" -eq 1 ] && grep -qF -- "$3" "$W/err" && grep -qF -- "$4" "$W/err" && [ "$(grep -c . "$W/err")" -eq 1 ] && cmp -s "$W/before" "$W/after"; then
+      pass "validate(図): $1 → exit 1・「$3」と「$4」を含む 1 行"
+    else
+      fail "validate(図): $1 → rc=${rc}、stderr=$(head -c 200 "$W/err" | tr '\n' ' ')（期待: 「$3」「$4」）"
+    fi
+  }
+  bad_card "未知の語" 'c["steps"][0]["do"] = "zoom"' 'steps[0].do' '未知の語'
+  bad_card "未知の対象の id" 'c["steps"][2]["id"] = "nosuch"' 'steps[2].id' '対象が無い'
+  bad_card "at が無い" 'del c["steps"][0]["at"]' 'steps[0].at' '0 以上'
+  bad_card "at が負" 'c["steps"][0]["at"] = -1' 'steps[0].at' '0 以上'
+  bad_card "dur が 0" 'c["steps"][0]["dur"] = 0' 'steps[0].dur' '正の'
+  bad_card "dur が文字列" 'c["steps"][0]["dur"] = "1"' 'steps[0].dur' '正の'
+  bad_card "at が無限大" 'c["steps"][0]["at"] = float("inf")' 'steps[0].at' '有限'
+  bad_card "dur が NaN" 'c["steps"][0]["dur"] = float("nan")' 'steps[0].dur' '有限'
+  bad_card "終わりの 30 倍が有限でない（1e308）" 'c["steps"][0]["dur"] = 1e308' 'steps[0].dur' '有限'
+  bad_card "move に to が無い" 'c["steps"].append({"do": "move", "id": "form", "at": 0, "dur": 1})' 'steps[10].to' '番地'
+  bad_card "move の to が有限でない" 'c["steps"].append({"do": "move", "id": "form", "at": 0, "dur": 1, "to": [1, float("inf")]})' 'steps[10].to' '番地'
+  bad_card "text に set が無い" 'c["steps"].append({"do": "text", "id": "form", "at": 0, "dur": 1})' 'steps[10].set' '文字列'
+  bad_card "move の対象が矢印" 'c["steps"].append({"do": "move", "id": "e1", "at": 0, "dur": 1, "to": [0, 0]})' 'steps[10].id' '箱だけ'
+  bad_card "text の対象が本文" 'c["steps"].append({"do": "text", "id": "kicker", "at": 0, "dur": 1, "set": "x"})' 'steps[10].id' '箱だけ'
+  bad_card "flow の対象が箱" 'c["steps"][7]["id"] = "form"' 'steps[7].id' '矢印だけ'
+  bad_card "flow の対象が空の配列" 'c["steps"][7]["id"] = []' 'steps[7].id' '矢印だけ'
+  bad_card "flow の label が文字列でない" 'c["steps"][7]["label"] = 1' 'steps[7].label' '文字列'
+  bad_card "語に無いキー（show に to）" 'c["steps"][0]["to"] = [0, 0]' 'steps[0]' "未知のキー 'to'"
+  bad_card "steps が空の配列" 'c["steps"] = []' 'card.steps' '空でない配列'
+  bad_card "steps の要素がオブジェクトでない" 'c["steps"][0] = "show"' 'steps[0]' 'オブジェクトでない'
+  bad_card "lines.<n> が行数を超える" 'c["steps"][1]["id"] = "lines.2"' 'steps[1].id' '対象が無い'
+  bad_card "lines.0 は無い（1 始まり）" 'c["steps"][1]["id"] = "lines.0"' 'steps[1].id' '対象が無い'
+  bad_card "sub の無いカードで sub を対象にする" 'c["steps"][0]["id"] = "sub"' 'steps[0].id' '対象が無い'
+  bad_card "空文字の kicker を対象にする" 'c["kicker"] = ""' 'steps[0].id' '対象が無い'
+  bad_card "nodes があるのに grid が無い" 'del c["grid"]' 'card.grid' 'nodes があるとき必須'
+  bad_card "grid の cols が 0" 'c["grid"]["cols"] = 0' 'grid.cols' '正の整数'
+  bad_card "grid の rows が小数" 'c["grid"]["rows"] = 1.5' 'grid.rows' '正の整数'
+  bad_card "grid の未知のキー" 'c["grid"]["gap"] = 1' 'card.grid' "未知のキー 'gap'"
+  bad_card "grid がオブジェクトでない" 'c["grid"] = [4, 3]' 'card.grid' 'オブジェクトでない'
+  bad_card "nodes の要素がオブジェクトでない" 'c["nodes"][0] = "form"' 'nodes[0]' 'オブジェクトでない'
+  bad_card "edges が配列でない" 'c["edges"] = {}' 'card.edges' '配列でない'
+  bad_card "edges の要素がオブジェクトでない" 'c["edges"][0] = "e1"' 'edges[0]' 'オブジェクトでない'
+  bad_card "nodes が空の配列" 'c["nodes"] = []; c["edges"] = []' 'card.nodes' '空でない配列'
+  bad_card "箱の id が不正" 'c["nodes"][0]["id"] = "a.b"' 'nodes[0].id' '不正な id'
+  bad_card "箱の id が予約の名前" 'c["nodes"][0]["id"] = "kicker"' 'nodes[0].id' '予約'
+  bad_card "箱と矢印の id が重複" 'c["edges"][0]["id"] = "form"' 'edges[0].id' '重複'
+  bad_card "箱の label が文字列でない" 'c["nodes"][0]["label"] = 3' 'nodes[0].label' '文字列'
+  bad_card "箱の at が数 2 つでない" 'c["nodes"][0]["at"] = [0]' 'nodes[0].at' '番地'
+  bad_card "箱の未知のキー" 'c["nodes"][0]["w"] = 3' 'nodes[0]' "未知のキー 'w'"
+  bad_card "矢印の端点の箱が無い" 'c["edges"][0]["from"] = "nosuch"' 'edges[0].from' '箱が無い'
+  bad_card "矢印の両端が同じ箱" 'c["edges"][0]["to"] = "form"' 'edges[0].to' '同じ箱'
+  bad_card "nodes が無いのに edges がある" 'del c["nodes"]; del c["grid"]; c["steps"] = [s for s in c["steps"] if s["id"] in ("kicker", "lines.1")]' 'card.edges' 'nodes があるときだけ'
+  bad_card "カードの未知のキーは今のまま誤り" 'c["arrows"] = []' 'card' "未知のキー 'arrows'"
+  # 止めない側: 格子の外の箱・長いラベル・seconds より長い動き・図だけで steps 無し・nodes の無い grid
+  ok_card() { # 名前 python の文
+    new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+    H mut "$D/scenes.json" "c = d['scenes'][1]['card']; $2"
+    sc scenes.py validate --dir "$D"
+    assert_rc "validate(図): $1 は止めない（exit 0）" 0 "$rc" "$(head -n 1 "$W/err")"
+  }
+  ok_card "格子の外の箱の番地と move の行き先" 'c["nodes"][0]["at"] = [9, -2]; c["steps"].append({"do": "move", "id": "team", "at": 1, "dur": 1, "to": [7, 5]})'
+  ok_card "全角 30 字のラベル" 'c["nodes"][0]["label"] = "あ" * 30'
+  ok_card "seconds（8 秒）より長い動き（終了 20 秒）" 'c["steps"][-1]["dur"] = 14.4'
+  ok_card "steps の無い図（静止の図）" 'del c["steps"]'
+  ok_card "nodes の無い grid（害が無い）" 'del c["nodes"]; del c["edges"]; c["steps"] = [s for s in c["steps"] if s["id"] in ("kicker", "lines.1")]'
+  ok_card "flow の対象が矢印の id 1 つ（配列でない）・label なし" 'c["steps"][7]["id"] = "e1"; del c["steps"][7]["label"]'
+  ok_card "lines（本文の全体）を対象にする" 'c["steps"][1]["id"] = "lines"'
   # JSON の構文エラーと、ファイルが無い
   new_dir; printf '{"version": 1,}' > "$D/scenes.json"
   sc scenes.py validate --dir "$D"
@@ -837,6 +981,70 @@ suite_render() {
   sc render.py card --dir "$D"
   assert_has "card: 設定なしは既定の色" "$D/cards/1.html" "--accent:#5fd3e6"
   assert_not_has "card: logo_text が空ならロゴの要素を出さない" "$D/cards/1.html" 'class="logo"'
+  # 今の静止カード（steps も nodes も無い）の html は、描画エンジンも印も持たない（html の sha が変わらず cards が stale にならない）
+  assert_not_has "card(静止): data-rv を持たない" "$D/cards/1.html" "data-rv"
+  assert_not_has "card(静止): 雛形の印 <!--ENGINE--> が残らない" "$D/cards/1.html" "<!--ENGINE-->"
+
+  # --- 動くカード・静止の図の html: 他人の文字列が script を抜けない・本文に data-rv が付く
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  "$HPY" - "$D/scenes.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+c = d["scenes"][1]["card"]
+evil = "</script><b>&" + chr(0x2028) + "x" + chr(0x2029)
+c["nodes"][0]["label"] = evil
+c["steps"][-1]["set"] = evil + "set"
+c["steps"][7]["label"] = evil + "flow"
+c["sub"] = "補足"
+d["scenes"].append(dict(d["scenes"][1], id="4", card={k: v for k, v in c.items() if k != "steps"}))
+json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+  sc render.py card --dir "$D"
+  assert_rc "card(動く): exit 0" 0 "$rc" "$(head -n 1 "$W/err")"
+  for id in 3 4; do
+    kind="動く"; [ "$id" = 4 ] && kind="静止の図"
+    "$HPY" - "$D/cards/$id.html" "$D/scenes.json" "$id" > "$W/emb.out" 2>&1 <<'PY'
+import json, re, sys
+html = open(sys.argv[1], encoding="utf-8").read()
+card = next(s for s in json.load(open(sys.argv[2], encoding="utf-8"))["scenes"] if s["id"] == sys.argv[3])["card"]
+bad = []
+if html.count("</script") != 2:
+    bad.append("</script の数が %d（期待 2: 設定とエンジン）" % html.count("</script"))
+m = re.search(r"<script>window\.__rvCard = (.*?);</script>", html, re.S)
+if not m:
+    bad.append("設定の script が無い")
+else:
+    raw = m.group(1)
+    for ch in "<>&" + chr(0x2028) + chr(0x2029):
+        if ch in raw:
+            bad.append("設定の JSON に生の %r がある" % ch)
+    if "\\u003c" not in raw or "\\u0026" not in raw or "\\u003e" not in raw:
+        bad.append("設定の JSON に < > & のエスケープ列が無い")
+    cfg = json.loads(raw)
+    for k in ("grid", "nodes", "edges"):
+        if cfg.get(k) != card.get(k):
+            bad.append("設定の %s が台本と違う" % k)
+    if cfg.get("steps", []) != card.get("steps", []):
+        bad.append("設定の steps が台本と違う")
+    if cfg.get("id") != sys.argv[3]:
+        bad.append("設定の id")
+for rv in ('data-rv="kicker"', 'data-rv="lines"', 'data-rv="lines.1"', 'data-rv="sub"'):
+    if rv not in html:
+        bad.append("%s が無い" % rv)
+if "<!--ENGINE-->" in html:
+    bad.append("雛形の印が残っている")
+print("\n".join(bad))
+sys.exit(1 if bad else 0)
+PY
+    if [ "$?" -eq 0 ]; then pass "card($kind): </script は設定とエンジンの 2 つだけ・設定の JSON は < > & と行区切りをエスケープして台本の値に戻る・本文に data-rv"; else fail "card($kind): $(tr '\n' ' ' < "$W/emb.out" | cut -c1-300)"; fi
+  done
+  if command -v node >/dev/null 2>&1 && node --version >/dev/null 2>&1; then
+    "$HPY" -c 'import re,sys; h=open(sys.argv[1],encoding="utf-8").read(); open(sys.argv[2],"w",encoding="utf-8").write("\n".join(re.findall(r"<script>(.*?)</script>", h, re.S)))' "$D/cards/3.html" "$W/emb.js"
+    if node --check "$W/emb.js" 2>"$W/node.err"; then pass "card(動く): 埋めた script（設定とエンジン）が node --check を通る"; else fail "card(動く): node --check $(head -n 3 "$W/node.err" | tr '\n' ' ')"; fi
+  else
+    skip "card(動く): node が無いので埋めた script の構文を確かめていない"
+  fi
   assert_not_has "card: クレジットが空ならクレジットの要素を出さない" "$D/cards/5.html" 'class="credit"'
   # 設定の logo_text もエスケープされる
   new_dir; cp "$FIX_SCENES" "$D/scenes.json"
@@ -864,6 +1072,72 @@ JSON
   ENVP=()
   assert_rc "写し(card): --profile 無しでも写し（B）で card が通る" 0 "$rc" "$(head -n 1 "$W/err")"
   assert_has "写し(card): B の brand（ロゴ・色）が使われる" "$D/cards/1.html" "LOGO-B"
+
+  # --- shoot: run-code に渡す JS を書く。JS の中の値は「const 名前 = <JSON>;」の行から json.loads で読み戻して確かめる
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  H mut "$D/scenes.json" 'd["scenes"].append(dict(d["scenes"][1], id="4", card={k: v for k, v in d["scenes"][1]["card"].items() if k != "steps"}))'
+  sc render.py card --dir "$D"
+  cat > "$W/js.py" <<'PY'
+import hashlib, json, re, sys
+# js.py <js> <html> <port> <id> <期待する出力のパス（frames は末尾 /）> <種類 motion|diagram|static>
+js, html, port, sid, want_out, kind = sys.argv[1:7]
+src = open(js, encoding="utf-8").read()
+vals = dict((m.group(1), json.loads(m.group(2))) for m in re.finditer(r"^  const (url|sha|out|times) = (.*);$", src, re.M))
+bad = []
+if vals.get("url") != "http://127.0.0.1:%s/%s.html" % (port, sid):
+    bad.append("url=%r" % vals.get("url"))
+if vals.get("sha") != hashlib.sha256(open(html, "rb").read()).hexdigest():
+    bad.append("sha が cards/%s.html の sha-256 と違う" % sid)
+if vals.get("out") != want_out:
+    bad.append("out=%r（期待 %r）" % (vals.get("out"), want_out))
+if kind == "motion":
+    t = vals.get("times") or []
+    if len(t) != 187 or t[0] != 0 or t[-1] != 5.6 + 0.6 or t[1] != 1 / 30:
+        bad.append("times の数 %d・先頭 %r・最後 %r" % (len(t), t[:1], t[-1:]))
+    for w in ('type: "jpeg"', "quality: 90", 'padStart(5, "0")', '".jpg"'):
+        if w not in src:
+            bad.append("%s が無い" % w)
+else:
+    if "times" in vals or 'type: "png"' not in src:
+        bad.append("png 1 枚の形でない")
+want_render = {"motion": "RV.render(t)", "diagram": "RV.render(0)", "static": None}[kind]
+if (want_render and want_render not in src) or (not want_render and "RV.render" in src):
+    bad.append("描画エンジンの呼び方が種類（%s）と合わない" % kind)
+if "crypto.subtle.digest" not in src or "throw new Error" not in src:
+    bad.append("開いたページの sha の照合が無い")
+print("; ".join(bad))
+sys.exit(1 if bad else 0)
+PY
+  PORTN=18765
+  for c in "3 motion" "4 diagram" "1 static"; do
+    set -- $c
+    sc render.py shoot --dir "$D" --id "$1" --port "$PORTN"
+    js="$(cat "$W/out")"
+    if [ "$1" = 3 ]; then want="$D/cards/3.frames/"; else want="$D/cards/$1.png"; fi
+    if [ "$rc" -eq 0 ] && [ "$(grep -c . "$W/out")" = 1 ] && [ "$js" = "$D/cards/$1.shoot.js" ] && [ -f "$js" ] \
+       && "$HPY" "$W/js.py" "$js" "$D/cards/$1.html" "$PORTN" "$1" "$want" "$2" > "$W/js.out" 2>&1; then
+      pass "shoot($2): stdout は JS の絶対パス 1 行・URL・html の sha・出力のパス（' と空白を含む）が JSON で戻る・撮り方が種類どおり"
+    else
+      fail "shoot($2): rc=${rc} out=$(head -c 200 "$W/out") $(head -c 300 "$W/js.out" 2>/dev/null) err=$(head -c 200 "$W/err")"
+    fi
+  done
+  [ -d "$D/cards/3.frames" ] && [ -z "$(ls -A "$D/cards/3.frames")" ] && pass "shoot(motion): コマのディレクトリを空で用意する" || fail "shoot(motion): frames $(ls -A "$D/cards/3.frames" 2>&1 | head -3)"
+  # 前の失敗で残ったコマは shoot がやり直しの前に消す（encode の枚数の照合が古いコマで狂わない）
+  printf 'old' > "$D/cards/3.frames/00999.jpg"
+  sc render.py shoot --dir "$D" --id 3 --port "$PORTN"
+  [ "$rc" -eq 0 ] && [ ! -e "$D/cards/3.frames/00999.jpg" ] && pass "shoot(motion): 残っていた古いコマを消す" || fail "shoot(motion): 古いコマ rc=${rc}"
+  for p in abc 0 65536 -1; do
+    sc render.py shoot --dir "$D" --id 3 --port "$p"
+    assert_rc "shoot: --port ${p}（1〜65535 の整数でない）は exit 2" 2 "$rc"
+  done
+  sc render.py shoot --dir "$D" --id nosuch --port "$PORTN"
+  if [ "$rc" -eq 1 ] && grep -q nosuch "$W/err"; then pass "shoot: 無い id は exit 1"; else fail "shoot: 無い id rc=${rc}"; fi
+  sc render.py shoot --dir "$D" --id 2-1 --port "$PORTN"
+  if [ "$rc" -eq 1 ] && grep -qF "'2-1' の kind が record で、カードでない" "$W/err"; then pass "shoot: kind が card でない id は exit 1（カードでない）"; else fail "shoot: record の id rc=${rc}"; fi
+  printf ' ' >> "$D/cards/3.html"
+  rm -f "$D/cards/3.shoot.js"
+  sc render.py shoot --dir "$D" --id 3 --port "$PORTN"
+  if [ "$rc" -eq 1 ] && grep -q 'render.py card' "$W/err" && [ ! -e "$D/cards/3.shoot.js" ]; then pass "shoot: cards/<id>.html が今の台本と違えば exit 1・JS を書かない"; else fail "shoot: html 違い rc=${rc} $(head -c 200 "$W/err")"; fi
 
   # --- overlay
   new_dir; cp "$FIX_SCENES" "$D/scenes.json"
@@ -1102,6 +1376,35 @@ print(policy)
 sys.exit(0 if ok else 1)
 PY
   if [ "$?" -eq 0 ]; then pass "voice.md: 規約の文面（voice.py policy の出力）をそのまま見せ、既定の声を持たない"; else fail "voice.md: $(head -c 300 "$W/voice.out")"; fi
+  # cards の手順: shoot の出力（JS のパス）を変数に代入して || 止める で受け、run-code に --filename で渡す。URL・パスを JS に直に埋めない
+  "$HPY" - "$REF/../SKILL.md" > "$W/cards.out" 2>&1 <<'PY'
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+start = next((i for i, l in enumerate(lines) if l.strip() == "### cards"), None)
+if start is None:
+    print("### cards の節が無い"); sys.exit(1)
+end = next((i for i in range(start + 1, len(lines)) if re.match(r"^#{1,3} ", lines[i])), len(lines))
+body = lines[start:end]
+bad = []
+shoot = [l for l in body if "render.py shoot" in l]
+if not shoot:
+    bad.append("render.py shoot の行が無い")
+for l in shoot:
+    if not re.search(r'js="\$\(python3 \$S/render\.py shoot [^)]*\)" \|\| 止める', l):
+        bad.append("shoot の出力を代入と || 止める で受けていない: " + l.strip()[:80])
+if not any('run-code --filename "$js"' in l for l in body):
+    bad.append('run-code --filename "$js" が無い')
+for w in ("goto(", "screenshot(", "setViewportSize"):
+    if any(w in l for l in body):
+        bad.append("JS を手で書く形（%s）が残っている" % w)
+for w in ("render.py encode", "warnings", "### Error"):
+    if not any(w in l for l in body):
+        bad.append("%s が無い" % w)
+print("\n".join(bad))
+sys.exit(1 if bad else 0)
+PY
+  if [ "$?" -eq 0 ]; then pass "SKILL.md: cards の手順は shoot の出力を代入と || 止める で受けて run-code --filename に渡し、JS を手で書かない・encode・警告・### Error"; else fail "SKILL.md: cards の手順 $(tr '\n' ' ' < "$W/cards.out" | cut -c1-300)"; fi
+  sect_has "script-format.md: steps を直した後の再承認と撮り直し" "$REF/script-format.md" "動くカード・図" 再承認 撮り直
 }
 
 # ================================================================ voice.py
@@ -1186,7 +1489,10 @@ stop_servers() {
   for p in $SERVER_PIDS; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
   SERVER_PIDS=""
 }
-trap 'stop_servers; cleanup' EXIT
+# 途中で落ちても、このテストが開いたブラウザの session だけは閉じる（real_browser_suite が名前を入れる）
+BR_SES=""
+close_browser() { [ -n "$BR_SES" ] && (cd "$BASE" && playwright-cli "-s=$BR_SES" close) > /dev/null 2>&1; BR_SES=""; }
+trap 'close_browser; stop_servers; cleanup' EXIT
 
 closed_port() { "$HPY" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'; }
 
@@ -1424,6 +1730,202 @@ mk_prereq() { # [profile]  compose の手前（compose はまだ流さない）
   mk_done_base "${1:-}"
 }
 
+# ================================================================ 動くカードの長さと時間割（rv_common を直接呼ぶ）
+tl_line() { "$PY" "$HELPER" tl "$S" "$D" 2>"$W/tl.err" | awk -v id="$1" '$1==id{print $2" "$3}'; }
+pyval() { "$HPY" -c "print(repr($1))"; }
+suite_timeline() {
+  local M187 L
+  M187="$(pyval '187/30')"
+  # --- コマ数と時刻（例のカード: 終了 6.2 秒 → 187 コマ、最後は 6.2・2 つ目は 1/30）
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  L="$("$PY" "$HELPER" frames "$S" "$D" 3 2>&1)"
+  # 最後の時刻は仕様の式（全 step の at + dur の最大 = 5.6 + 0.6）の浮動小数の値そのもの
+  [ "$L" = "187 187 $(pyval '5.6 + 0.6') $(pyval '1/30')" ] && pass "長さ: 例のカード（終了 5.6 + 0.6 秒）は 187 コマ・最後のコマの時刻は at + dur・2 つ目は 1/30" || fail "長さ: 例のカード → $L"
+  # 終了 1.01 秒（30fps の境目に乗らない）→ ceil(30.3)+1 = 32 コマ、最後のコマは 1.01 ちょうど
+  H mut "$D/scenes.json" 'd["scenes"][1]["card"]["steps"] = [{"do": "hide", "id": "form", "at": 0.01, "dur": 1.0}]'
+  L="$("$PY" "$HELPER" frames "$S" "$D" 3 2>&1)"
+  [ "$L" = "32 32 1.01 $(pyval '1/30')" ] && pass "長さ: 終了 1.01 秒は 32 コマで、最後のコマの時刻は 1.01（完了した絵）" || fail "長さ: 1.01 秒 → $L"
+  # 終了 1.0 秒（境目に乗る）→ 31 コマ。浮動小数の端数で 1 コマ増えない（6.2 × 30 = 186.00000000000003 も上で確かめた）
+  H mut "$D/scenes.json" 'd["scenes"][1]["card"]["steps"] = [{"do": "hide", "id": "form", "at": 0.1, "dur": 0.9}]'
+  L="$("$PY" "$HELPER" frames "$S" "$D" 3 2>&1)"
+  [ "$L" = "31 31 1.0 $(pyval '1/30')" ] && pass "長さ: 終了 1.0 秒（0.1 + 0.9）は 31 コマ（端数で増えない）" || fail "長さ: 1.0 秒 → $L"
+
+  # --- 時間割の映像（mark の前 = manifest 無し）: steps から 187/30。声の推定（14 字 / 6）より長いので長さは映像 + gap
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  L="$(tl_line 3)"
+  [ "$L" = "$M187 $(pyval '187/30 + 0.5')" ] && pass "時間割(1): mark の前は映像が steps の長さ（187/30）・長さは映像 + gap" || fail "時間割(1): $L $(cat "$W/tl.err")"
+  L="$(tl_line 1)"
+  [ "$L" = "0.0 $(pyval '12/6 + 0.5')" ] && pass "時間割(7): 今の静止カードは映像 0・長さは声（推定 2.0）+ gap" || fail "時間割(7): 静止カード $L"
+  # 記録（sha・素材・中身・duration がそろう）→ 記録の 6.0
+  sc render.py card --dir "$D"
+  mkdir -p "$D/cards"; printf 'mp4-3' > "$D/cards/3.mp4"
+  "$PY" "$HELPER" cardent "$S" "$D" 3 3.mp4 6.0
+  L="$(tl_line 3)"
+  [ "$L" = "6.0 6.5" ] && pass "時間割(2): 記録が今の入力と素材に一致すれば記録の duration（6.0）" || fail "時間割(2): $L $(cat "$W/tl.err")"
+  cp "$D/cards/manifest.json" "$W/man-ok.json"
+  # (3) 記録の sha が今の入力と違う → steps から
+  H mut "$D/cards/manifest.json" 'd["3"]["sha"] = "0" * 64'
+  L="$(tl_line 3)"
+  [ "$L" = "$M187 $(pyval '187/30 + 0.5')" ] && pass "時間割(3): 記録の sha が今の入力と違えば steps から（187/30）" || fail "時間割(3): $L"
+  # (4) 素材のファイルが無い・中身が違う・duration が無い → steps から
+  cp "$W/man-ok.json" "$D/cards/manifest.json"; mv "$D/cards/3.mp4" "$W/3.mp4.keep"
+  L="$(tl_line 3)"
+  [ "$L" = "$M187 $(pyval '187/30 + 0.5')" ] && pass "時間割(4): 素材のファイルが無ければ steps から" || fail "時間割(4) 素材なし: $L"
+  printf 'mp4-other' > "$D/cards/3.mp4"
+  L="$(tl_line 3)"
+  [ "$L" = "$M187 $(pyval '187/30 + 0.5')" ] && pass "時間割(4): 素材の中身の sha が記録と違えば steps から" || fail "時間割(4) 中身違い: $L"
+  mv "$W/3.mp4.keep" "$D/cards/3.mp4"
+  H mut "$D/cards/manifest.json" 'del d["3"]["duration"]'
+  L="$(tl_line 3)"
+  [ "$L" = "$M187 $(pyval '187/30 + 0.5')" ] && pass "時間割(4): 記録に duration が無ければ steps から" || fail "時間割(4) duration なし: $L"
+  # (5) 声が映像より長い → 声 + gap
+  cp "$W/man-ok.json" "$D/cards/manifest.json"
+  mkdir -p "$D/audio"; printf '{"3": {"duration": 9.0}}' > "$D/audio/manifest.json"
+  L="$(tl_line 3)"
+  [ "$L" = "6.0 9.5" ] && pass "時間割(5): 声（9.0）が映像（6.0）より長ければ声 + gap" || fail "時間割(5): $L"
+  rm -f "$D/audio/manifest.json"
+  # (6) 無音で seconds（8）が映像より長い → seconds + gap。値の意味の契約の反例（seconds 3・映像 6.0）は映像 + gap
+  H mut "$D/scenes.json" 'd["scenes"][1]["narr"] = ""'
+  sc render.py card --dir "$D"; "$PY" "$HELPER" cardent "$S" "$D" 3 3.mp4 6.0
+  L="$(tl_line 3)"
+  [ "$L" = "6.0 8.5" ] && pass "時間割(6): 無音で seconds（8）が映像（6.0）より長ければ seconds + gap（8.5）" || fail "時間割(6): $L"
+  H mut "$D/scenes.json" 'd["scenes"][1]["seconds"] = 3'
+  sc render.py card --dir "$D"; "$PY" "$HELPER" cardent "$S" "$D" 3 3.mp4 6.0
+  L="$(tl_line 3)"
+  [ "$L" = "6.0 6.5" ] && pass "時間割: 値の意味の契約の反例（無音・seconds 3・記録 6.0）は映像 6.0・長さ 6.5" || fail "時間割: 反例 $L"
+  # (7) 静止の図（steps 無し・nodes あり）は映像 0（記録があっても今の静止カードと同じ）
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  H mut "$D/scenes.json" 'del d["scenes"][1]["card"]["steps"]'
+  L="$(tl_line 3)"
+  [ "$L" = "0.0 $(pyval '14/6 + 0.5')" ] && pass "時間割(7): 静止の図は映像 0" || fail "時間割(7): 静止の図 $L"
+  # 素材の名前: 動くカードは <id>.mp4、静止カード・静止の図は <id>.png（mark の「素材が無い」の文言で見る）
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  sc render.py card --dir "$D"
+  sc scenes.py begin --dir "$D" --stage cards --id 3
+  sc scenes.py mark --dir "$D" --stage cards --id 3
+  grep -qF 'cards/3.mp4' "$W/err" && pass "名前: 動くカードの素材は cards/<id>.mp4" || fail "名前: 動くカード $(head -c 200 "$W/err")"
+  sc scenes.py begin --dir "$D" --stage cards --id 1
+  sc scenes.py mark --dir "$D" --stage cards --id 1
+  grep -qF 'cards/1.png' "$W/err" && pass "名前: 今の静止カードの素材は cards/<id>.png のまま" || fail "名前: 静止カード $(head -c 200 "$W/err")"
+}
+
+# ================================================================ 動くカードの素材（encode・begin・mark）
+mk_frames() { # 枚数 → cards/3.frames/00000.jpg … を偽のコマで作る
+  mkdir -p "$D/cards/3.frames"
+  "$HPY" -c 'import sys; [open("%s/%05d.jpg" % (sys.argv[1], i), "w").write("f") for i in range(int(sys.argv[2]))]' "$D/cards/3.frames" "$1"
+}
+suite_motion_stage() {
+  local LOG L
+  # --- encode: 187 枚 → ffmpeg に 30fps・連番 0 始まり・yuv420p で渡し、.part.mp4 から cards/3.mp4 へ。成功したらコマを消す
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  sc render.py card --dir "$D"
+  mk_frames 187
+  : > "$FAKE_DIR/ffmpeg.log"
+  sc render.py encode --dir "$D" --id 3
+  LOG="$(grep . "$FAKE_DIR/ffmpeg.log" | tail -n 1)"
+  has() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
+  if [ "$rc" -eq 0 ] && has "$LOG" "-framerate 30" && has "$LOG" "-start_number 0" && has "$LOG" "-pix_fmt yuv420p" \
+     && has "$LOG" "-i $D/cards/3.frames/%05d.jpg" && case "$LOG" in *" $D/cards/3.part.mp4") true ;; *) false ;; esac; then
+    pass "encode: コマを 30fps・連番 0 始まり・yuv420p で ffmpeg に渡し、出力は cards/3.part.mp4"
+  else
+    fail "encode: rc=${rc} $(head -c 200 "$W/err") log=$LOG"
+  fi
+  [ -f "$D/cards/3.mp4" ] && [ ! -e "$D/cards/3.part.mp4" ] && [ ! -e "$D/cards/3.frames" ] && pass "encode: cards/3.mp4 ができ、.part.mp4 とコマが残らない" || fail "encode: $(ls "$D/cards" | tr '\n' ' ')"
+  # 数が合わない（186 枚）・番号の抜け（00050 が無く 00187 がある）→ exit 1・mp4 を作らずコマを残す
+  for c in "186 枚" "番号の抜け"; do
+    rm -rf "$D/cards/3.frames" "$D/cards/3.mp4"
+    mk_frames 187
+    if [ "$c" = "186 枚" ]; then rm "$D/cards/3.frames/00186.jpg"; else mv "$D/cards/3.frames/00050.jpg" "$D/cards/3.frames/00187.jpg"; fi
+    : > "$FAKE_DIR/ffmpeg.log"
+    sc render.py encode --dir "$D" --id 3
+    if [ "$rc" -eq 1 ] && grep -q '187' "$W/err" && [ ! -e "$D/cards/3.mp4" ] && [ "$(ls "$D/cards/3.frames" | wc -l | tr -d ' ')" -ge 186 ] && [ ! -s "$FAKE_DIR/ffmpeg.log" ]; then
+      pass "encode: コマの${c}は exit 1（期待の 187 枚を示す）・ffmpeg を呼ばず mp4 を作らない・コマを残す"
+    else
+      fail "encode: ${c} rc=${rc} $(head -c 200 "$W/err") $(ls "$D/cards" | tr '\n' ' ')"
+    fi
+  done
+  # コマのディレクトリが無い → exit 1
+  rm -rf "$D/cards/3.frames"
+  sc render.py encode --dir "$D" --id 3
+  assert_rc "encode: コマが無ければ exit 1" 1 "$rc" "$(head -c 200 "$W/err")"
+  # ffmpeg の失敗 → exit 3・.part.mp4 を消し、mp4 を作らずコマを残す
+  mk_frames 187
+  ENVP=(FAKE_FFMPEG_FAIL=all)
+  sc render.py encode --dir "$D" --id 3
+  ENVP=()
+  if [ "$rc" -eq 3 ] && [ ! -e "$D/cards/3.part.mp4" ] && [ ! -e "$D/cards/3.mp4" ] && [ "$(ls "$D/cards/3.frames" | wc -l | tr -d ' ')" = 187 ]; then pass "encode: ffmpeg の失敗は exit 3・.part.mp4 を消し、コマを残す"; else fail "encode: ffmpeg 失敗 rc=${rc} $(ls "$D/cards" | tr '\n' ' ')"; fi
+  sc render.py encode --dir "$D" --id 1
+  if [ "$rc" -eq 1 ] && grep -q '動くカード' "$W/err"; then pass "encode: 動くカードでない id は exit 1"; else fail "encode: 静止カード rc=${rc} $(head -c 200 "$W/err")"; fi
+  sc render.py encode --dir "$D" --id nosuch
+  if [ "$rc" -eq 1 ] && grep -qF "'nosuch' が scenes.json に無い" "$W/err"; then pass "encode: 無い id は exit 1"; else fail "encode: 無い id rc=${rc} $(head -c 200 "$W/err")"; fi
+  mkdir -p "$BASE/emptybin"
+  env FAKE_DIR="$FAKE_DIR" PATH="$BASE/emptybin" "$PY" "$S/render.py" encode --dir "$D" --id 3 > "$W/out" 2> "$W/err"; rc=$?
+  if [ "$rc" -eq 3 ] && grep -qF 'ffmpeg が PATH に無い' "$W/err" && [ ! -e "$D/cards/3.mp4" ] && [ "$(ls "$D/cards/3.frames" | wc -l | tr -d ' ')" = 187 ]; then pass "encode: ffmpeg が PATH に無ければ exit 3・コマを残す"; else fail "encode: ffmpeg 無し rc=${rc} $(head -c 200 "$W/err")"; fi
+
+  # --- begin: 古い mp4・png・コマ・撮影の JS を消し、manifest の項目は残す
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  sc render.py card --dir "$D"
+  mk_frames 3
+  printf 'old' > "$D/cards/3.mp4"; printf 'old' > "$D/cards/3.png"; printf 'old' > "$D/cards/3.shoot.js"
+  printf '{"3": {"sha": "x", "file": "3.mp4", "content": "y", "duration": 6.0}}' > "$D/cards/manifest.json"
+  sc scenes.py begin --dir "$D" --stage cards --id 3
+  if [ "$rc" -eq 0 ] && [ ! -e "$D/cards/3.mp4" ] && [ ! -e "$D/cards/3.png" ] && [ ! -e "$D/cards/3.frames" ] && [ ! -e "$D/cards/3.shoot.js" ] && [ -f "$D/cards/3.meta" ]; then
+    pass "begin(動く): 古い mp4・png・コマ・撮影の JS を消して控えを書く"
+  else
+    fail "begin(動く): rc=${rc} $(ls -A "$D/cards" | tr '\n' ' ')"
+  fi
+  [ "$(H get "$D/cards/manifest.json" 'd["3"]["file"]')" = "3.mp4" ] && pass "begin(動く): manifest の項目は消さない" || fail "begin(動く): manifest $(cat "$D/cards/manifest.json")"
+
+  # --- mark: 動くカードの mp4 → file: 3.mp4・duration（ffprobe）。1920x1080 でなければ exit 1。png だけなら素材が無い
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  sc render.py card --dir "$D"
+  printf '3.mp4 6.25\n' > "$FAKE_DIR/durations"; rm -f "$FAKE_DIR/sizes"
+  sc scenes.py begin --dir "$D" --stage cards --id 3
+  printf 'png' > "$D/cards/3.png"
+  sc scenes.py mark --dir "$D" --stage cards --id 3
+  if [ "$rc" -eq 1 ] && grep -qF '素材が無い' "$W/err" && grep -qF 'cards/3.mp4' "$W/err"; then pass "mark(動く): png だけがあれば「素材が無い」（cards/3.mp4）で exit 1"; else fail "mark(動く): png だけ rc=${rc} $(head -c 200 "$W/err")"; fi
+  printf 'mp4-3' > "$D/cards/3.mp4"
+  printf '3.mp4 x\n' > "$FAKE_DIR/sizes"
+  sc scenes.py mark --dir "$D" --stage cards --id 3
+  if [ "$rc" -eq 3 ] && grep -qF '大きさが読めない' "$W/err" && [ ! -e "$D/cards/manifest.json" ]; then pass "mark(動く): ffprobe で大きさが読めなければ exit 3・記録しない"; else fail "mark(動く): 大きさが読めない rc=${rc} $(head -c 200 "$W/err")"; fi
+  env FAKE_DIR="$FAKE_DIR" PATH="$BASE/emptybin" "$PY" "$S/scenes.py" mark --dir "$D" --stage cards --id 3 > "$W/out" 2> "$W/err"; rc=$?
+  if [ "$rc" -eq 3 ] && grep -qF 'ffprobe を起動できない' "$W/err" && [ ! -e "$D/cards/manifest.json" ]; then pass "mark(動く): ffprobe が PATH に無ければ exit 3・記録しない"; else fail "mark(動く): ffprobe 無し rc=${rc} $(head -c 200 "$W/err")"; fi
+  printf '3.mp4 1280,720\n' > "$FAKE_DIR/sizes"
+  sc scenes.py mark --dir "$D" --stage cards --id 3
+  if [ "$rc" -eq 1 ] && grep -qF '1280x720' "$W/err" && [ ! -e "$D/cards/manifest.json" ]; then pass "mark(動く): mp4 が 1280x720 なら exit 1・記録しない"; else fail "mark(動く): 大きさ rc=${rc} $(head -c 200 "$W/err")"; fi
+  rm -f "$FAKE_DIR/sizes"
+  sc scenes.py mark --dir "$D" --stage cards --id 3
+  if [ "$rc" -eq 0 ] && [ "$(H get "$D/cards/manifest.json" 'd["3"]["file"], d["3"]["duration"], len(d["3"]["content"])')" = "('3.mp4', 6.25, 64)" ] && [ ! -e "$D/cards/3.meta" ]; then
+    pass "mark(動く): manifest に file: 3.mp4・duration（ffprobe の 6.25）・content を書き、控えを消す"
+  else
+    fail "mark(動く): rc=${rc} $(head -c 200 "$W/err") $(cat "$D/cards/manifest.json" 2>/dev/null)"
+  fi
+  sc scenes.py begin --dir "$D" --stage cards --id 1
+  H png "$D/cards/1.png" 1920 1080 png-1
+  sc scenes.py mark --dir "$D" --stage cards --id 1
+  sc scenes.py status --dir "$D"
+  stage_line cards | grep -q done && pass "mark(動く): 動くカードと静止カードを mark すると status の cards が done" || fail "mark(動く): status $(stage_line cards)"
+
+  # --- 撮り直しの流れ（値の意味の契約の反例の値: 終了 6.0 秒・無音・seconds 3・gap 0.5）
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  H mut "$D/scenes.json" 's = d["scenes"][1]; s["narr"] = ""; s["seconds"] = 3; s["card"]["steps"][-1]["dur"] = 0.4'
+  sc render.py card --dir "$D"
+  printf '3.mp4 6.0\n' > "$FAKE_DIR/durations"
+  sc scenes.py begin --dir "$D" --stage cards --id 3
+  printf 'mp4-a' > "$D/cards/3.mp4"
+  sc scenes.py mark --dir "$D" --stage cards --id 3
+  L="$(tl_line 3)"
+  [ "$L" = "6.0 6.5" ] && pass "撮り直し(AC-4): mark した動くカード（ffprobe 6.0）は映像 6.0・長さ 6.5" || fail "撮り直し(AC-4): $L $(head -c 200 "$W/err")"
+  sc scenes.py begin --dir "$D" --stage cards --id 3
+  L="$(tl_line 3)"
+  [ "$L" = "$(pyval '181/30') $(pyval '181/30 + 0.5')" ] && pass "撮り直し(AC-10): begin の後（mark の前）は映像が steps の長さ（181/30）に戻る" || fail "撮り直し(AC-10): begin の後 $L"
+  printf 'mp4-b' > "$D/cards/3.mp4"
+  sc scenes.py mark --dir "$D" --stage cards --id 3
+  L="$(tl_line 3)"
+  [ "$L" = "6.0 6.5" ] && pass "撮り直し(AC-10): mark し直すと記録の長さ（6.0）になる" || fail "撮り直し(AC-10): 再 mark $L"
+  printf '%s' "$FAKE_DURS" > "$FAKE_DIR/durations"
+}
+
 suite_compose() {
   # --- 前提の拒否: 前の段が done でなければ ffmpeg を 1 回も呼ばない（AC-9）
   refuse_compose() { # 名前 期待する段
@@ -1500,6 +2002,66 @@ suite_compose() {
   sc scenes.py mark --dir "$D" --stage record --id 2-1
   sc scenes.py status --dir "$D"
   stage_line compose | grep -q stale && pass "compose(AC-17): 合成の後に撮り直して mark すると compose が stale" || fail "compose(AC-17): $(stage_line compose)"
+
+  # --- 動くカード: 録画と同じ「-i <mp4> + tpad」の枝。静止カードは -loop 1 のまま（AC-5）
+  mk_motion_prereq() { # [scenes.json に当てる python の文]
+    new_dir; cp "$FIX_MOTION" "$D/scenes.json"; cp "$FIX_VOICE" "$D/voice.json"; cp "$FIX_SCRIPT" "$D/script.md"
+    [ -n "${1:-}" ] && H mut "$D/scenes.json" "$1"
+    printf '1.aiff 3.0\n3.aiff 2.0\n2-1.aiff 4.0\n2-1.webm 8.0\n3.mp4 6.0\n' > "$FAKE_DIR/durations"
+    sc scenes.py table --dir "$D"; sc scenes.py approve --dir "$D"
+    sc voice.py synth --dir "$D"
+    sc render.py overlay --dir "$D"; sc scenes.py session --dir "$D"
+    sc scenes.py begin --dir "$D" --stage record --id 2-1
+    mkdir -p "$D/clips"; printf 'webm' > "$D/clips/2-1.webm"
+    sc scenes.py mark --dir "$D" --stage record --id 2-1
+    sc render.py card --dir "$D"
+    sc scenes.py begin --dir "$D" --stage cards --id 1; H png "$D/cards/1.png" 1920 1080 png-1
+    sc scenes.py mark --dir "$D" --stage cards --id 1
+    sc scenes.py begin --dir "$D" --stage cards --id 3; printf 'mp4-3' > "$D/cards/3.mp4"
+    sc scenes.py mark --dir "$D" --stage cards --id 3
+    [ "$rc" -eq 0 ] || echo "mk_motion_prereq: mark 失敗 $(cat "$W/err")" >&2
+  }
+  scene_line() { awk -v h="# シーン $1" 'p{print; exit} $0==h{p=1}' "$W/out"; }
+  first_input() { "$HPY" -c 'import shlex, sys; w = shlex.split(sys.argv[1]); print(w[w.index("-i") + 1])' "$1"; }
+  mk_motion_prereq
+  sc compose.py --dir "$D" --dry-run
+  L3="$(scene_line 3)"; L1="$(scene_line 1)"
+  if [ "$rc" -eq 0 ] && [ "$(first_input "$L3")" = "$D/cards/3.mp4" ] && has "$L3" "tpad=stop_mode=clone:stop_duration=0.500" && has "$L3" "-t 6.500" && ! has "$L3" "-loop"; then
+    pass "compose(動く): 動くカードは -i cards/3.mp4 と tpad（max(声 2.0, 映像 6.0) + gap − 映像 = 0.500）・-t 6.500・-loop なし"
+  else
+    fail "compose(動く): rc=${rc} $(head -c 200 "$W/err") L3=$L3"
+  fi
+  has "$L1" "-loop 1" && [ "$(first_input "$L1")" = "$D/cards/1.png" ] && ! has "$L1" "tpad" && pass "compose(動く): 同じ台本の静止カードは -loop 1 の png のまま" || fail "compose(動く): 静止カード L1=$L1"
+  mk_motion_prereq 'd["scenes"][1]["narr"] = ""'
+  sc compose.py --dir "$D" --dry-run
+  L3="$(scene_line 3)"
+  if [ "$rc" -eq 0 ] && has "$L3" "tpad=stop_mode=clone:stop_duration=2.500" && has "$L3" "-t 8.500" && has "$L3" "anullsrc"; then
+    pass "compose(動く): 無音で seconds（8）が映像（6.0）より長ければ stop_duration は seconds + gap − 映像（2.500）"
+  else
+    fail "compose(動く): 無音 rc=${rc} $(head -c 200 "$W/err") L3=$L3"
+  fi
+  printf '%s' "$FAKE_DURS" > "$FAKE_DIR/durations"
+
+  # --- steps を直した後の再開（AC-10）: next が script → 再承認で cards → 撮り直して mark で compose。時間割はずっと新しい steps
+  mk_motion_prereq
+  sc scenes.py status --dir "$D"
+  [ "$(last_line "$W/out")" = "next: compose" ] && pass "再開(動く): 前の段が揃うと next: compose" || fail "再開(動く): 初め $(tr '\n' ' ' < "$W/out")"
+  H mut "$D/scenes.json" 'd["scenes"][1]["card"]["steps"][-1]["dur"] = 1.0'
+  sc scenes.py status --dir "$D"
+  [ "$(last_line "$W/out")" = "next: script" ] && stage_line script | grep -q stale && pass "再開(動く): mark の後に steps を直すと script が stale・next: script" || fail "再開(動く): 直した後 $(tr '\n' ' ' < "$W/out")"
+  L="$(tl_line 3)"; [ "${L%% *}" = "$(pyval '199/30')" ] && pass "再開(動く): 再承認の前から時間割は新しい steps の長さ（終了 6.6 秒 → 199/30）" || fail "再開(動く): 時間割 $L"
+  sc scenes.py table --dir "$D"; sc scenes.py approve --dir "$D"
+  sc scenes.py status --dir "$D"
+  if [ "$(last_line "$W/out")" = "next: cards" ] && stage_line cards | grep -q 'stale.*3' && stage_line voice | grep -q done; then pass "再開(動く): table → approve の後は next: cards（3 が stale・voice は done）"; else fail "再開(動く): 再承認の後 $(tr '\n' ' ' < "$W/out")"; fi
+  L="$(tl_line 3)"; [ "${L%% *}" = "$(pyval '199/30')" ] && pass "再開(動く): 撮り直すまで時間割は新しい steps の長さ（古い記録の 6.0 を使わない）" || fail "再開(動く): 撮り直す前 $L"
+  printf '1.aiff 3.0\n3.aiff 2.0\n2-1.aiff 4.0\n2-1.webm 8.0\n3.mp4 6.6\n' > "$FAKE_DIR/durations"
+  sc render.py card --dir "$D"
+  sc scenes.py begin --dir "$D" --stage cards --id 3; printf 'mp4-3b' > "$D/cards/3.mp4"
+  sc scenes.py mark --dir "$D" --stage cards --id 3
+  sc scenes.py status --dir "$D"
+  L="$(tl_line 3)"
+  [ "$(last_line "$W/out")" = "next: compose" ] && [ "${L%% *}" = "6.6" ] && pass "再開(動く): 撮り直して mark すると next: compose・時間割は記録の長さ（6.6）" || fail "再開(動く): 撮り直した後 $(last_line "$W/out") $L"
+  printf '%s' "$FAKE_DURS" > "$FAKE_DIR/durations"
 
   # --- --out と --dry-run
   mk_prereq; rm -f "$FAKE_DIR/ffmpeg.log"
@@ -1586,6 +2148,254 @@ PY
   local dur
   dur="$("$RP" -v error -show_entries format=duration -of default=nw=1:nk=1 "$D/release-video.mp4")"
   if awk -v d="$dur" 'BEGIN {exit !(d > 6.0 && d < 7.0)}'; then pass "compose(実物): 長さ（${dur} 秒）が時間割の合計（2.5 + 2.5 + 1.5 = 6.5）に近い"; else fail "compose(実物): 長さ ${dur}（期待 6.5 前後）"; fi
+
+  # --- 動くカード: 実物の ffmpeg で encode → mark → compose（コマは ffmpeg の testsrc で作る。毎コマ絵が違う）
+  # 無音・seconds 2・動き 1.0 秒（31 コマ）→ 長さ max(2, 31/30) + 0.5 = 2.5。最後のコマが tpad で 2.5 秒の終わりまで延びる
+  new_dir
+  "$HPY" - "$D/scenes.json" <<'PY'
+import json, sys
+d = {"version": 1, "title": "t", "max_seconds": 60, "gap_seconds": 0.5, "scenes": [
+    {"id": "4", "section": "demo", "kind": "card", "seconds": 2, "screen": "s", "telop": "t", "narr": "",
+     "card": {"lines": ["y"], "steps": [{"do": "show", "id": "lines.1", "at": 0, "dur": 1.0}]}},
+]}
+json.dump(d, open(sys.argv[1], "w", encoding="utf-8"), ensure_ascii=False)
+PY
+  cp "$VOICE_VV" "$D/voice.json"; cp "$FIX_SCRIPT" "$D/script.md"
+  R=0
+  real scenes.py table --dir "$D"; real scenes.py approve --dir "$D"
+  real voice.py synth --dir "$D" --engine-url "http://127.0.0.1:$PORT"; [ "$rc" -eq 0 ] || R=1
+  real render.py card --dir "$D"; [ "$rc" -eq 0 ] || R=1
+  real scenes.py begin --dir "$D" --stage cards --id 4; [ "$rc" -eq 0 ] || R=1
+  mkdir -p "$D/cards/4.frames"
+  "$RF" -v error -y -f lavfi -i testsrc=size=1920x1080:rate=30 -frames:v 31 -start_number 0 "$D/cards/4.frames/%05d.jpg"
+  real render.py encode --dir "$D" --id 4; [ "$rc" -eq 0 ] || R=1
+  real scenes.py mark --dir "$D" --stage cards --id 4; [ "$rc" -eq 0 ] || R=1
+  if [ "$R" -ne 0 ]; then fail "compose(実物・動く): 準備に失敗 $(head -c 200 "$W/err")"; stop_servers; return; fi
+  local nb
+  nb="$("$RP" -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$D/cards/4.mp4")"
+  [ "$nb" = 31 ] && pass "compose(実物・動く): encode した mp4 は 31 コマ（動き 1.0 秒）" || fail "compose(実物・動く): コマ数 $nb"
+  real compose.py --dir "$D"
+  if [ "$rc" -ne 0 ]; then fail "compose(実物・動く): 合成に失敗 rc=${rc} $(head -c 300 "$W/err")"; stop_servers; return; fi
+  dur="$("$RP" -v error -show_entries format=duration -of default=nw=1:nk=1 "$D/release-video.mp4")"
+  if awk -v d="$dur" 'BEGIN {exit !(d > 2.4 && d < 2.6)}'; then pass "compose(実物・動く): 長さ（${dur} 秒）が時間割（max(seconds 2, 映像 31/30) + 0.5 = 2.5）と ±0.1 で合う"; else fail "compose(実物・動く): 長さ ${dur}（期待 2.5）"; fi
+  # tpad で延びた区間（t=2.3）のコマは最後のコマ（t=1.0）と同じ絵、最初のコマ（t=0）とは違う絵
+  psnr() { "$RF" -hide_banner -ss "$1" -i "$D/release-video.mp4" -ss "$2" -i "$D/release-video.mp4" -frames:v 1 -lavfi psnr -f null - 2>&1 | sed -nE 's/.*average:([0-9.inf]+).*/\1/p' | head -n 1; }
+  local same diff
+  same="$(psnr 2.3 1.0)"; diff="$(psnr 2.3 0.0)"
+  if awk -v a="$same" -v b="$diff" 'BEGIN {exit !((a == "inf" || a + 0 >= 40) && b != "inf" && b + 0 < 40)}'; then
+    pass "compose(実物・動く): 延びた区間（t=2.3）は最後のコマと同じ絵（PSNR ${same}）で、最初のコマとは違う（PSNR ${diff}）"
+  else
+    fail "compose(実物・動く): tpad の延び same=${same} diff=${diff}"
+  fi
+  stop_servers
+}
+
+# ================================================================ 実物のブラウザ（playwright-cli・headless）で撮る
+# 描画エンジンの振る舞い（6 語・最後のコマ・決定論・ラベル・取り違えの検査）はブラウザの無い層では見られないので、ここだけが持つ。
+# 状態は描画そのもの（style・transform・textContent・SVG の属性）を page.evaluate で読む（テスト専用の口は足さない）
+BR_PROBE="$BASE/br_probe.py"
+cat > "$BR_PROBE" <<'PY'
+import json, sys
+# br_probe.py <url> <out.js> <[[t, 式], …] の JSON>: ページを開き、各 t で RV.render(t) の後に式（ページの中で評価）の値を文字列で返す JS を書く
+url, out, qs = sys.argv[1], sys.argv[2], sys.argv[3]
+js = """async page => {
+  await page.setViewportSize({width: 1920, height: 1080});
+  await page.goto(%s);
+  await page.waitForFunction(() => window.RV && window.RV.ready, null, {timeout: 30000});
+  const out = [];
+  for (const q of %s) out.push(await page.evaluate(([t, ex]) => { window.RV.render(t); return String(eval(ex)); }, q));
+  return JSON.stringify(out);
+}
+""" % (json.dumps(url, ensure_ascii=True), json.dumps(json.loads(qs), ensure_ascii=True))
+open(out, "w", encoding="utf-8").write(js)
+PY
+BR_RESULT="$BASE/br_result.py"
+cat > "$BR_RESULT" <<'PY'
+import json, sys
+# br_result.py <run-code の出力>: 「### Result」の次の行（JSON 文字列）を読み、中の JSON を 1 行で出す。無ければ exit 1
+lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+for i, l in enumerate(lines):
+    if l.strip() == "### Result" and i + 1 < len(lines):
+        print(json.dumps(json.loads(json.loads(lines[i + 1])), ensure_ascii=False))
+        sys.exit(0)
+sys.exit(1)
+PY
+
+real_browser_suite() {
+  if ! command -v playwright-cli >/dev/null 2>&1; then
+    skip "ブラウザ(実物): playwright-cli が無いので描画エンジンを確かめていない"
+    return
+  fi
+  local SES PORT PORT2 r
+  SES="rvtest-$(basename "$REPO_ROOT")-$$"
+  new_dir; cp "$FIX_MOTION" "$D/scenes.json"
+  "$HPY" - "$D/scenes.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+base = {"section": "value", "kind": "card", "seconds": 3, "screen": "s", "telop": "t", "narr": ""}
+def card(sid, **c):
+    d["scenes"].append(dict(base, id=sid, card=dict({"lines": ["本文"]}, **c)))
+g = {"cols": 4, "rows": 2}
+# 6: hide と move（矢印の端点が追従する）
+card("6", grid=g, nodes=[{"id": "a", "label": "A", "at": [0, 0]}, {"id": "b", "label": "B", "at": [2, 0]}],
+     edges=[{"id": "ab", "from": "a", "to": "b"}],
+     steps=[{"do": "move", "id": "b", "to": [3, 1], "at": 0, "dur": 1}, {"do": "hide", "id": "a", "at": 1, "dur": 0.5}])
+# 7: 終了が 30fps の境目に乗らない（0.01 + 1.0）
+card("7", grid=g, nodes=[{"id": "a", "label": "A", "at": [0, 0]}],
+     steps=[{"do": "hide", "id": "a", "at": 0.01, "dur": 1.0}])
+long = "あ" * 30
+# 8・9: 下限 24px・2 行でも入らないラベル（動くカードと静止の図）
+card("8", grid=g, nodes=[{"id": "x", "label": long, "at": [1, 1]}], steps=[{"do": "show", "id": "x", "at": 0, "dur": 0.2}])
+card("9", grid=g, nodes=[{"id": "x", "label": long, "at": [1, 1]}])
+# 10: script を抜けようとするラベル（静止の図）
+card("10", grid=g, nodes=[{"id": "x", "label": "</script><b>&", "at": [1, 1]}])
+json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+  sc scenes.py validate --dir "$D"
+  [ "$rc" -eq 0 ] || { fail "ブラウザ(実物): fixture が validate を通らない $(head -c 200 "$W/err")"; return; }
+  sc render.py card --dir "$D"
+  PORT="$(closed_port)"
+  "$HPY" -m http.server --bind 127.0.0.1 --directory "$D/cards" "$PORT" > /dev/null 2>&1 &
+  SERVER_PIDS="$SERVER_PIDS $!"
+  # 取り違えの検査用: 別の作業ディレクトリ（同じ id 3 で中身が違う html）を配るサーバー
+  local D2="$W/other-cards"
+  mkdir -p "$D2"; cp "$FIX_MOTION" "$D2/scenes.json"
+  H mut "$D2/scenes.json" 'd["scenes"][1]["card"]["kicker"] = "別の作業ディレクトリ"'
+  sc render.py card --dir "$D2"
+  PORT2="$(closed_port)"
+  "$HPY" -m http.server --bind 127.0.0.1 --directory "$D2/cards" "$PORT2" > /dev/null 2>&1 &
+  SERVER_PIDS="$SERVER_PIDS $!"
+  "$HPY" - "$PORT" "$PORT2" <<'PY'
+import sys, time, urllib.request
+for port in sys.argv[1:]:
+    for _ in range(100):
+        try:
+            urllib.request.urlopen("http://127.0.0.1:%s/1.html" % port, timeout=1).read()
+            break
+        except Exception:
+            time.sleep(0.1)
+PY
+  # playwright-cli は cwd に .playwright-cli/ を作るので、作業用のディレクトリで回す。headless（--headed を付けない）
+  pc() { (cd "$W" && playwright-cli "-s=$SES" "$@") > "$W/pc.out" 2>&1; r=$?; }
+  BR_SES="$SES"
+  pc open
+  if [ "$r" -ne 0 ]; then fail "ブラウザ(実物): playwright-cli open に失敗 $(head -c 200 "$W/pc.out")"; close_browser; stop_servers; return; fi
+  shoot_run() { # id [port] → $W/pc.out・r・$W/res（Result の JSON）
+    sc scenes.py begin --dir "$D" --stage cards --id "$1"
+    sc render.py shoot --dir "$D" --id "$1" --port "${2:-$PORT}"
+    [ "$rc" -eq 0 ] || { r=99; echo "shoot rc=$rc $(cat "$W/err")" > "$W/pc.out"; return; }
+    pc run-code --filename "$(cat "$W/out")"
+    "$HPY" "$BR_RESULT" "$W/pc.out" > "$W/res" 2>/dev/null || : > "$W/res"
+  }
+  ok_shot() { [ "$r" -eq 0 ] && ! grep -q '^### Error' "$W/pc.out" && [ -s "$W/res" ]; }
+  frame_shas() { (cd "$D/cards/3.frames" && ls | LC_ALL=C sort | xargs shasum -a 256); }
+
+  # (1)(2) 例のカード: 187 枚・警告 0 件。begin から 2 回撮ると全コマの sha が一致し、先頭と最後は違う
+  shoot_run 3
+  if ok_shot && [ "$(H get "$W/res" 'd["frames"], d["warnings"]')" = "(187, [])" ] && [ "$(ls "$D/cards/3.frames" | wc -l | tr -d ' ')" = 187 ]; then
+    pass "ブラウザ(実物): 例のカードを shoot → run-code で撮ると 187 枚・警告 0 件"
+  else
+    fail "ブラウザ(実物): 例のカード r=${r} res=$(cat "$W/res") $(grep -A2 '### Error' "$W/pc.out" | head -c 300)"
+  fi
+  frame_shas > "$W/shas1"
+  shoot_run 3
+  frame_shas > "$W/shas2"
+  if [ "$(grep -c . "$W/shas1")" = 187 ] && cmp -s "$W/shas1" "$W/shas2" && [ "$(head -n 1 "$W/shas1" | cut -d' ' -f1)" != "$(tail -n 1 "$W/shas1" | cut -d' ' -f1)" ]; then
+    pass "ブラウザ(実物): begin から 2 回撮ると全 187 コマの sha が一致し（決定論）、先頭と最後のコマは違う"
+  else
+    fail "ブラウザ(実物): 決定論 $(grep -c . "$W/shas1") 枚 $(diff "$W/shas1" "$W/shas2" | head -n 4 | tr '\n' ' ')"
+  fi
+  # (8 の前半) 実物の ffmpeg で encode → mark（187 コマ・1920x1080 の mp4・manifest に duration）
+  if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+    env PATH="$PATH" "$PY" "$S/render.py" encode --dir "$D" --id 3 > "$W/out" 2> "$W/err"; rc=$?
+    local nb wh
+    nb="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$D/cards/3.mp4" 2>&1)"
+    wh="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "$D/cards/3.mp4" 2>&1)"
+    env PATH="$PATH" "$PY" "$S/scenes.py" mark --dir "$D" --stage cards --id 3 > "$W/out" 2> "$W/err"
+    if [ "$rc" -eq 0 ] && [ "$nb" = 187 ] && [ "$wh" = "1920,1080" ] && [ "$(H get "$D/cards/manifest.json" 'd["3"]["file"]')" = "3.mp4" ] \
+       && "$HPY" -c 'import json,sys; d=json.load(open(sys.argv[1]))["3"]["duration"]; sys.exit(0 if abs(d - 187/30) < 0.05 else 1)' "$D/cards/manifest.json"; then
+      pass "ブラウザ(実物): 実物の ffmpeg で encode → mark すると cards/3.mp4 は 1920x1080・187 コマで、manifest に file: 3.mp4 と duration（約 187/30 秒）"
+    else
+      fail "ブラウザ(実物): encode → mark rc=${rc} nb=$nb wh=$wh $(head -c 200 "$W/err")"
+    fi
+  else
+    skip "ブラウザ(実物): ffmpeg が無いので撮ったコマの encode を確かめていない"
+  fi
+
+  # (3)(4) 6 語の状態と最後のコマ（期待値は台本と配置の仕様から: 格子 4×2・領域 x 160〜1760・y 440〜980・箱 240×120）
+  probe() { # id '[[t, 式], …]' → $W/res に値の配列
+    "$HPY" "$BR_PROBE" "http://127.0.0.1:$PORT/$1.html" "$W/probe.js" "$2"
+    pc run-code --filename "$W/probe.js"
+    "$HPY" "$BR_RESULT" "$W/pc.out" > "$W/res" 2>/dev/null || : > "$W/res"
+  }
+  q_op="document.querySelector('[data-rv=form]').style.opacity"
+  probe 3 "[[1.1, \"$q_op\"], [1.6, \"$q_op\"],
+    [5.3, \"document.querySelector('[data-rv=team]').style.borderColor\"], [5.9, \"document.querySelector('[data-rv=team]').style.borderColor\"],
+    [5.0, \"document.querySelector('[data-rv=route] .rv-l').textContent\"], [6.2, \"document.querySelector('[data-rv=route] .rv-l').textContent\"],
+    [3.4, \"(() => { const c = document.querySelectorAll('circle')[0], l = document.querySelector('[data-rv=e1] line'); return [c.getAttribute('cx') - l.getAttribute('x1'), c.getAttribute('cy') - l.getAttribute('y1')].map(v => Math.round(v)).join(',') + ':' + c.parentNode.style.opacity; })()\"],
+    [5.4, \"(() => { const c = document.querySelectorAll('circle')[0], tip = document.querySelector('[data-rv=e2] polygon').getAttribute('points').split(' ')[0].split(','); return [c.getAttribute('cx') - tip[0], c.getAttribute('cy') - tip[1]].map(v => Math.round(v)).join(',') + ':' + c.parentNode.style.opacity; })()\"],
+    [5.5, \"document.querySelectorAll('circle')[0].parentNode.style.opacity\"]]"
+  if [ "$(cat "$W/res")" = '["0", "1", "rgb(95, 211, 230)", "rgb(255, 209, 102)", "振り分け", "振り分け済み", "0,0:1", "0,0:1", "0"]' ]; then
+    pass "ブラウザ(実物): show（form が t=1.1 で 0・1.6 で 1）・emph（team の枠が 5.9 で強調色）・text（route が 6.2 で「振り分け済み」）・flow（点が 3.4 で e1 の始点・5.4 で e2 の終点、終わった後は消える）"
+  else
+    fail "ブラウザ(実物): 6 語(例のカード) $(cat "$W/res") $(grep -A2 '### Error' "$W/pc.out" | head -c 300)"
+  fi
+  # move: b は [2,0] の中心 (1160, 575) から [3,1] の中心 (1560, 845) へ。矢印の先は b の縁 (1040, 575) → (1440, 818)
+  q_b="document.querySelector('[data-rv=b]').style.transform"
+  q_tip="document.querySelector('[data-rv=ab] polygon').getAttribute('points').split(' ')[0].split(',').map(v => Math.round(v)).join(',')"
+  q_a="document.querySelector('[data-rv=a]').style.opacity"
+  probe 6 "[[0, \"$q_b\"], [1, \"$q_b\"], [0, \"$q_tip\"], [1, \"$q_tip\"], [0.9, \"$q_a\"], [1.5, \"$q_a\"]]"
+  if [ "$(cat "$W/res")" = '["translate(1040px, 515px) scale(1)", "translate(1440px, 785px) scale(1)", "1040,575", "1440,818", "1", "0"]' ]; then
+    pass "ブラウザ(実物): move（b が [2,0] から [3,1] へ移り、矢印の先が b の縁に追従）・hide（a が 1.5 で 0）"
+  else
+    fail "ブラウザ(実物): move・hide $(cat "$W/res") $(grep -A2 '### Error' "$W/pc.out" | head -c 300)"
+  fi
+  # 終了 0.01 + 1.0 秒の hide: 最後のコマの時刻（at + dur そのもの）で不透明度 0（完了した絵）
+  probe 7 "[[$("$HPY" -c 'print(repr(0.01 + 1.0))'), \"document.querySelector('[data-rv=a]').style.opacity\"]]"
+  [ "$(cat "$W/res")" = '["0"]' ] && pass "ブラウザ(実物): 終了が 30fps の境目に乗らない（1.01 秒）hide も、最後のコマの時刻で完了した絵（不透明度 0）" || fail "ブラウザ(実物): 最後のコマ $(cat "$W/res")"
+
+  # (5) 長いラベル: 動くカード・静止の図のどちらも、D-7 の文言の警告が 1 件ずつ出て撮影は成功する
+  for id in 8 9; do
+    shoot_run "$id"
+    if ok_shot && "$HPY" - "$W/res" "$id" <<'PY'
+import json, re, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+w = d["warnings"]
+pat = r"^%s/x: ラベル「あ{30}」を (\d+) 字で切った（下限 24px・2 行）$" % sys.argv[2]
+sys.exit(0 if len(w) == 1 and re.match(pat, w[0]) and 0 < int(re.match(pat, w[0]).group(1)) < 30 else 1)
+PY
+    then pass "ブラウザ(実物): 全角 30 字のラベル（id ${id}）は撮影が成功し、警告に「<id>/x: ラベル「…」を N 字で切った（下限 24px・2 行）」が 1 件"; else fail "ブラウザ(実物): 長いラベル（id ${id}）r=${r} res=$(cat "$W/res" | head -c 300)"; fi
+  done
+  probe 9 "[[0, \"document.querySelector('[data-rv=x] .rv-l').textContent\"]]"
+  "$HPY" -c 'import json,re,sys; v=json.load(open(sys.argv[1]))[0]; sys.exit(0 if re.match("^あ+…$", v) and len(v) < 31 else 1)' "$W/res" 2>/dev/null && pass "ブラウザ(実物): 切ったラベルは元の文字の先頭と「…」で描かれる" || fail "ブラウザ(実物): 切ったラベル $(cat "$W/res")"
+  probe 10 "[[0, \"document.querySelector('[data-rv=x] .rv-l').textContent\"]]"
+  [ "$(cat "$W/res")" = '["</script><b>&"]' ] && pass "ブラウザ(実物): </script><b>& のラベルは元の文字のまま描かれる（script を抜けない）" || fail "ブラウザ(実物): 他人の文字列 $(cat "$W/res") $(grep -A2 '### Error' "$W/pc.out" | head -c 300)"
+
+  # (6) 別の作業ディレクトリを配るサーバーの port を渡すと、run-code が ### Error で失敗し、コマを 1 枚も撮らない
+  shoot_run 3 "$PORT2"
+  if grep -q '^### Error' "$W/pc.out" && [ -z "$(ls -A "$D/cards/3.frames" 2>/dev/null)" ]; then
+    pass "ブラウザ(実物): 開いたページが対象の html でなければ（別の作業ディレクトリのサーバー）### Error で止まり、コマを撮らない"
+  else
+    fail "ブラウザ(実物): 取り違え r=${r} $(head -c 300 "$W/pc.out") frames=$(ls "$D/cards/3.frames" 2>/dev/null | wc -l)"
+  fi
+  # (7) 静止の図の png は 1920x1080 で、mark が通る
+  shoot_run 9
+  if ok_shot && [ "$(H get "$W/res" 'd["frames"]')" = 1 ] && "$HPY" -c 'import struct,sys; h=open(sys.argv[1],"rb").read(24); sys.exit(0 if h[:8]==b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", h[16:24])==(1920,1080) else 1)' "$D/cards/9.png"; then
+    sc scenes.py mark --dir "$D" --stage cards --id 9
+    assert_rc "ブラウザ(実物): 静止の図の png は 1920x1080 で、mark が通る" 0 "$rc" "$(head -c 200 "$W/err")"
+  else
+    fail "ブラウザ(実物): 静止の図の png r=${r} res=$(cat "$W/res")"
+  fi
+  # 今の静止カードも同じ手順（shoot → run-code）で png 1 枚
+  shoot_run 1
+  if ok_shot && [ "$(H get "$W/res" 'd["frames"], d["warnings"]')" = "(1, [])" ] && [ -s "$D/cards/1.png" ]; then
+    sc scenes.py mark --dir "$D" --stage cards --id 1
+    assert_rc "ブラウザ(実物): 今の静止カードも shoot → run-code で png 1 枚に撮れ、mark が通る" 0 "$rc" "$(head -c 200 "$W/err")"
+  else
+    fail "ブラウザ(実物): 静止カード r=${r} res=$(cat "$W/res")"
+  fi
+  close_browser
   stop_servers
 }
 
@@ -1598,8 +2408,11 @@ run_suite() {
   LABEL="[$PY] "
   suite_scenes
   suite_render
+  suite_timeline
+  suite_motion_stage
   suite_voice
   suite_compose
+  real_browser_suite
 }
 
 # ================================================================ 実行

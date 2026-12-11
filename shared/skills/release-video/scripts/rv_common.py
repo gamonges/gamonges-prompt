@@ -4,6 +4,7 @@
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import subprocess
@@ -301,6 +302,145 @@ SCENE_KEYS = ("id", "section", "kind", "seconds", "screen", "telop", "narr", "na
 TOP_KEYS = ("version", "title", "max_seconds", "gap_seconds", "scenes")
 
 
+CARD_KEYS = ("kicker", "lines", "sub", "steps", "grid", "nodes", "edges")
+# 動作の語ごとに許すキー（id・at・dur は共通）
+STEP_KEYS = {
+    "show": (), "hide": (), "emph": (),
+    "move": ("to",), "text": ("set",), "flow": ("label",),
+}
+TEXT_TARGETS = ("kicker", "sub", "lines")
+FPS = 30
+
+
+def _finite(v):
+    return _num(v) and math.isfinite(v)
+
+
+def _cell_pos(v):
+    """[列, 行] の番地（有限の数 2 つ）か。"""
+    return isinstance(v, list) and len(v) == 2 and all(_finite(x) for x in v)
+
+
+def _validate_card(card, w):
+    """カードの検証。steps・図の解釈の正本はここだけ（描画エンジンは検証済みの入力を受ける）。"""
+    _unknown(card, CARD_KEYS, w)
+    _str_field(card, "kicker", w)
+    _str_field(card, "sub", w)
+    lines = card.get("lines")
+    if not isinstance(lines, list) or not lines or not all(isinstance(x, str) for x in lines):
+        raise RvError("%s.lines: 文字列の配列でない" % w)
+    if "grid" in card:
+        g = card["grid"]
+        if not isinstance(g, dict):
+            raise RvError("%s.grid: オブジェクトでない" % w)
+        _unknown(g, ["cols", "rows"], w + ".grid")
+        for k in ("cols", "rows"):
+            v = g.get(k)
+            if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+                raise RvError("%s.grid.%s: 正の整数でない" % (w, k))
+    nodes, edges = {}, {}
+    if "nodes" in card:
+        if "grid" not in card:
+            raise RvError("%s.grid: nodes があるとき必須" % w)
+        ns = card["nodes"]
+        if not isinstance(ns, list) or not ns:
+            raise RvError("%s.nodes: 空でない配列でない" % w)
+        for i, n in enumerate(ns):
+            nw = "%s.nodes[%d]" % (w, i)
+            if not isinstance(n, dict):
+                raise RvError("%s: オブジェクトでない" % nw)
+            _unknown(n, ["id", "label", "at"], nw)
+            nid = _diagram_id(n.get("id"), nw, nodes)
+            if not isinstance(n.get("label"), str):
+                raise RvError("%s.label: 文字列でない" % nw)
+            if not _cell_pos(n.get("at")):
+                raise RvError("%s.at: 番地（有限の数 2 つの配列 [列, 行]）でない" % nw)
+            nodes[nid] = n
+    if "edges" in card:
+        if not nodes:
+            raise RvError("%s.edges: nodes があるときだけ持てる" % w)
+        es = card["edges"]
+        if not isinstance(es, list):
+            raise RvError("%s.edges: 配列でない" % w)
+        for i, e in enumerate(es):
+            ew = "%s.edges[%d]" % (w, i)
+            if not isinstance(e, dict):
+                raise RvError("%s: オブジェクトでない" % ew)
+            _unknown(e, ["id", "from", "to"], ew)
+            eid = _diagram_id(e.get("id"), ew, nodes, edges)
+            for k in ("from", "to"):
+                if e.get(k) not in nodes:
+                    raise RvError("%s.%s: 端点の箱が無い（%r）" % (ew, k, e.get(k)))
+            if e["from"] == e["to"]:
+                raise RvError("%s.to: from と同じ箱を指している" % ew)
+            edges[eid] = e
+    if "steps" in card:
+        _validate_steps(card, w, nodes, edges)
+
+
+def _diagram_id(v, where, *taken):
+    if not isinstance(v, str) or not ID_RE.match(v):
+        raise RvError("%s.id: 不正な id（英数字・_・- の 32 字以内）" % where)
+    if v in TEXT_TARGETS:
+        raise RvError("%s.id: '%s' は本文の部品の予約の名前" % (where, v))
+    for t in taken:
+        if v in t:
+            raise RvError("%s.id: '%s' が箱・矢印の id と重複" % (where, v))
+    return v
+
+
+def _text_targets(card):
+    out = {"lines"}
+    for k in ("kicker", "sub"):
+        if isinstance(card.get(k), str) and card[k]:
+            out.add(k)
+    for n in range(1, len(card["lines"]) + 1):
+        out.add("lines.%d" % n)
+    return out
+
+
+def _validate_steps(card, w, nodes, edges):
+    steps = card["steps"]
+    if not isinstance(steps, list) or not steps:
+        raise RvError("%s.steps: 空でない配列でない" % w)
+    texts = _text_targets(card)
+    for j, st in enumerate(steps):
+        sw = "%s.steps[%d]" % (w, j)
+        if not isinstance(st, dict):
+            raise RvError("%s: オブジェクトでない" % sw)
+        do = st.get("do")
+        if do not in STEP_KEYS:
+            raise RvError("%s.do: 未知の語 %r（%s のどれか）" % (sw, do, "・".join(sorted(STEP_KEYS))))
+        _unknown(st, ("do", "id", "at", "dur") + STEP_KEYS[do], sw)
+        at, dur = st.get("at"), st.get("dur")
+        if not _num(at) or at < 0:
+            raise RvError("%s.at: 0 以上の数でない" % sw)
+        if not math.isfinite(at):
+            raise RvError("%s.at: 有限の数でない" % sw)
+        if not _num(dur) or not dur > 0:
+            if _num(dur) and math.isnan(dur):
+                raise RvError("%s.dur: 有限の数でない" % sw)
+            raise RvError("%s.dur: 正の数でない" % sw)
+        if not math.isfinite(dur) or not math.isfinite((at + dur) * FPS):
+            raise RvError("%s.dur: 終わり（at + dur）のコマ数が有限の数でない" % sw)
+        tid = st.get("id")
+        if do == "flow":
+            ids = tid if isinstance(tid, list) else [tid]
+            if not ids or not all(isinstance(x, str) and x in edges for x in ids):
+                raise RvError("%s.id: flow の対象は矢印だけ（矢印の id かその空でない配列）" % sw)
+            _str_field(st, "label", sw)
+            continue
+        if do in ("move", "text"):
+            if tid not in nodes:
+                raise RvError("%s.id: %s の対象は箱だけ（%r）" % (sw, do, tid))
+        elif not (isinstance(tid, str) and (tid in texts or tid in nodes or tid in edges)):
+            raise RvError("%s.id: 対象が無い（%r）" % (sw, tid))
+        if do == "move" and not _cell_pos(st.get("to")):
+            raise RvError("%s.to: 番地（有限の数 2 つの配列 [列, 行]）でない" % sw)
+        if do == "text" and not isinstance(st.get("set"), str):
+            raise RvError("%s.set: 文字列でない" % sw)
+
+
 def validate_scenes(obj, eff):
     if not isinstance(obj, dict):
         raise RvError("scenes.json: 最上位がオブジェクトでない")
@@ -348,12 +488,7 @@ def validate_scenes(obj, eff):
             card = sc.get("card")
             if not isinstance(card, dict):
                 raise RvError("%s.card: kind が card のとき必須" % w)
-            _unknown(card, ["kicker", "lines", "sub"], w + ".card")
-            _str_field(card, "kicker", w + ".card")
-            _str_field(card, "sub", w + ".card")
-            lines = card.get("lines")
-            if not isinstance(lines, list) or not lines or not all(isinstance(x, str) for x in lines):
-                raise RvError("%s.card.lines: 文字列の配列でない" % w)
+            _validate_card(card, w + ".card")
         elif "card" in sc:
             raise RvError("%s.card: kind が card のときだけ持てる" % w)
 
@@ -467,15 +602,59 @@ def _css_vars(brand):
         brand["font_family"]))
 
 
-def card_html(ctx, scene):
-    """今の台本と設定から期待される cards/<id>.html の中身。クレジットは最後のカードにだけ載る。"""
+# 図のあるカードの配置（本文を上寄せにし、格子の領域 x 160〜1760・y 440〜980 は card-engine.js が使う）と箱の見た目
+DIAGRAM_CSS = (
+    "body{justify-content:flex-start;padding-top:120px}.m{font-size:56px}"
+    "#rv-d{position:absolute;left:0;top:0;width:1920px;height:1080px}"
+    "#rv-d svg{position:absolute;left:0;top:0}"
+    "#rv-d text{font-family:var(--font);fill:var(--text)}"
+    ".rv-n{position:absolute;left:0;top:0;width:240px;height:120px;box-sizing:border-box;"
+    "border:4px solid var(--accent);border-radius:16px;background:rgba(255,255,255,.08);"
+    "display:flex;align-items:center;justify-content:center;text-align:center;font-weight:600;transform-origin:center}"
+    ".rv-l{width:216px;line-height:1.25;color:var(--text)}.rv-l span{display:block;white-space:pre}"
+)
+
+
+def _json_for_script(obj):
+    """<script> の中に置く JSON。< > & を JSON のエスケープ列にする（</script> で閉じない・JS も JSON も元の文字として読む）。
+    U+2028・U+2029 は ensure_ascii で同じ形になる。置換先は chr(92) で組む（ソースのエスケープ列が文字に化けないため）"""
+    s = json.dumps(obj, ensure_ascii=True, sort_keys=True)
+    for ch, code in (("<", "u003c"), (">", "u003e"), ("&", "u0026")):
+        s = s.replace(ch, chr(92) + code)
+    return s
+
+
+def _engine_block(ctx, scene):
     card = scene["card"]
+    colors = ctx.eff["brand"]["colors"]
+    cfg = {"id": scene["id"], "colors": {"accent": colors["accent"], "emphasis": colors["emphasis"]}}
+    for k in ("grid", "nodes", "edges", "steps"):
+        if k in card:
+            cfg[k] = card[k]
+    engine = read_ref("card-engine.js")
+    if "</script" in engine.lower():
+        raise RvError("reference/card-engine.js に </script がある（雛形が壊れている）")
+    style = "<style>%s</style>" % DIAGRAM_CSS if has_diagram(scene) else ""
+    return "%s<script>window.__rvCard = %s;</script><script>%s</script>" % (style, _json_for_script(cfg), engine)
+
+
+def card_html(ctx, scene):
+    """今の台本と設定から期待される cards/<id>.html の中身。クレジットは最後のカードにだけ載る。
+    steps も nodes も無いカードは、描画エンジンを持たない今の html のまま（雛形の印は空文字になる）。"""
+    card = scene["card"]
+    engine = is_motion(scene) or has_diagram(scene)
+    # 描画エンジンが不透明度を変える対象の印（今の静止カードには付けない）
+    rv = (lambda name: ' data-rv="%s"' % name) if engine else (lambda name: "")
     parts = []
     if card.get("kicker"):
-        parts.append('<div class="k">%s</div>' % _esc(card["kicker"]))
-    parts.append('<div class="m">%s</div>' % "<br>".join(_emph(x) for x in card["lines"]))
+        parts.append('<div class="k"%s>%s</div>' % (rv("kicker"), _esc(card["kicker"])))
+    if engine:
+        body = "<br>".join('<span data-rv="lines.%d">%s</span>' % (i, _emph(x)) for i, x in enumerate(card["lines"], 1))
+    else:
+        body = "<br>".join(_emph(x) for x in card["lines"])
+    parts.append('<div class="m"%s>%s</div>' % (rv("lines"), body))
     if card.get("sub"):
-        parts.append('<div class="s">%s</div>' % _esc(card["sub"]))
+        parts.append('<div class="s"%s>%s</div>' % (rv("sub"), _esc(card["sub"])))
     logo = ctx.eff["brand"]["logo_text"]
     if logo:
         parts.append('<div class="logo">%s</div>' % _esc(logo))
@@ -483,7 +662,8 @@ def card_html(ctx, scene):
     if credit and scene["id"] == last_card_id(ctx):
         parts.append('<div class="credit">%s</div>' % _esc(credit))
     out = read_ref("card-template.html").replace("/*VARS*/", _css_vars(ctx.eff["brand"]))
-    return out.replace("<!--CARD-->", "".join(parts))
+    out = out.replace("<!--ENGINE-->", _engine_block(ctx, scene) if engine else "", 1)
+    return out.replace("<!--CARD-->", "".join(parts), 1)
 
 
 def _text_sha(text):
@@ -564,8 +744,44 @@ def clip_name(sid):
     return sid + ".webm"
 
 
-def card_name(sid):
-    return sid + ".png"
+def is_motion(scene):
+    """動くカード（steps のあるカード。素材は mp4）か。"""
+    return scene.get("kind") == "card" and "steps" in scene.get("card", {})
+
+
+def has_diagram(scene):
+    """図（nodes）のあるカードか。steps が無ければ静止の図（エンジンで t=0 を png 1 枚）。"""
+    return scene.get("kind") == "card" and "nodes" in scene.get("card", {})
+
+
+def card_name(scene):
+    return scene["id"] + (".mp4" if is_motion(scene) else ".png")
+
+
+# 動きの長さとコマの時刻はここだけが持つ（描画エンジン・encode は受け取るだけ）
+def motion_seconds(card):
+    return max(st["at"] + st["dur"] for st in card["steps"])
+
+
+def motion_frames(card):
+    # round は 6.2 * 30 = 186.00000000000003 のような端数で 1 コマ増えるのを防ぐ
+    return math.ceil(round(motion_seconds(card) * FPS, 6)) + 1
+
+
+def frame_times(card):
+    """コマごとの時刻。最後のコマは動きの長さちょうど（30fps の境目に乗らなくても完了した絵を描く）。"""
+    n = motion_frames(card)
+    return [i / float(FPS) for i in range(n - 1)] + [motion_seconds(card)]
+
+
+def _material_ok(ctx, stage, sc, ent):
+    """記録が今の入力と素材に一致するか（status の done と時間割の記録の使用が共有する照合）。"""
+    if not ent or ent.get("sha") != input_sha(ctx, stage, sc):
+        return False
+    if not ent.get("file"):
+        return False
+    path = os.path.join(ctx.dir, STAGE_DIRS[stage], ent["file"])
+    return os.path.isfile(path) and file_sha(path) == ent.get("content")
 
 
 def compose_sha(ctx, out_name):
@@ -597,6 +813,7 @@ def timeline(ctx, trial=False):
     """kind が omit 以外のシーンごとの長さと合計。measure と compose だけがこれを使う。"""
     amap = read_manifest(manifest_path(ctx, "voice")) or {}
     cmap = read_manifest(manifest_path(ctx, "record")) or {}
+    kmap = read_manifest(manifest_path(ctx, "cards")) or {}
     tmap = read_manifest(os.path.join(ctx.dir, "trial", "durations.json")) or {}
     items = []
     total = 0.0
@@ -620,6 +837,14 @@ def timeline(ctx, trial=False):
         if sc["kind"] == "record":
             ent = cmap.get(sid)
             video = float(ent["duration"]) if ent and "duration" in ent else secs
+        elif is_motion(sc):
+            # 録画と違い、記録が今の steps と素材に一致するときだけ使う（mark の前・撮り直しの途中・
+            # steps を直した後は、steps から求めた長さ）
+            ent = kmap.get(sid)
+            if _material_ok(ctx, "cards", sc, ent) and "duration" in ent:
+                video = float(ent["duration"])
+            else:
+                video = motion_frames(sc["card"]) / float(FPS)
         if narr:
             length = max(audio, video) + ctx.gap
         else:
@@ -819,8 +1044,7 @@ def stage_states(ctx_or_dir, profile_arg=None):
                 continue
             if st == "voice" and not sc.get("narr"):
                 continue
-            path = os.path.join(d, STAGE_DIRS[st], ent.get("file", ""))
-            if not ent.get("file") or not os.path.isfile(path) or file_sha(path) != ent.get("content"):
+            if not _material_ok(ctx, st, sc, ent):
                 stale.append(sid)
         if stale:
             out.append((st, _res("stale", "入力か素材が変わった id: " + ", ".join(stale))))
@@ -853,6 +1077,33 @@ def next_stage(states):
         if r["state"] != "done":
             return st
     return "none"
+
+
+def run_ffmpeg(cmd, what):
+    """ffmpeg を 1 回流す。失敗は exit 3 の誤り（stderr の最後の行を添える）。"""
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        raise fail_ext("ffmpeg を起動できない（%s）" % e)
+    if r.returncode != 0:
+        tail = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        raise fail_ext("ffmpeg が失敗した（%s）%s" % (what, (": " + tail[-1]) if tail else ""))
+
+
+def probe_size(path):
+    """ffprobe で映像の (幅, 高さ) を読む。読めなければ exit 3 の誤り。"""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+             "-of", "csv=p=0", path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    except OSError:
+        raise fail_ext("ffprobe を起動できない（PATH に無い）")
+    txt = (r.stdout or "").strip().splitlines()
+    m = re.match(r"^(\d+),(\d+)$", txt[0].strip()) if txt else None
+    if r.returncode != 0 or not m:
+        raise fail_ext("ffprobe で大きさが読めない: %s" % os.path.basename(path))
+    return int(m.group(1)), int(m.group(2))
 
 
 def probe_duration(path):
