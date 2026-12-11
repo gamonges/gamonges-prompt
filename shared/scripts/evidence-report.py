@@ -398,7 +398,7 @@ def ci_delegated(cmd, workdir):
 
 
 def delegated_of(sec):
-    """verify の節の「CI に委ねた」の項目（コマンドの文字列）"""
+    """verify の節の「CI に委ねた」の項目（コマンドの文字列）。未確認の欄は読まない"""
     out = []
     for item in sec["fields"].get(DELEGATED_FIELD, {}).get("items", []):
         m = re.match(r"^`(.*)`$", item)
@@ -468,6 +468,9 @@ def validate_append(a, root):
     for u in a.unverified:
         if not clean(u):
             die(2, "引数: --unverified が空（無ければ「なし」）")
+        # 委ねた記録は専用の欄だけに置く。未確認にも書くと記録が 2 か所になり、どちらが正か読み手が迷う
+        if skill == "verify" and clean(u).startswith(DELEGATED_FIELD):
+            die(2, "引数: 委ねた記録は --delegated だけに書く（未確認に二重に書かない）（{}）".format(clean(u)))
     for p in a.artifact + ([a.plan] if a.plan else []):
         if re.search(r"[`\r\n\t]", p):
             die(2, "引数: パスにバッククォート・改行・タブがある（節の形が壊れる）（{!r}）".format(p))

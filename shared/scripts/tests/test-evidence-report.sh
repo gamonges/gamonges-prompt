@@ -1366,6 +1366,7 @@ ci_delegated_wiring() {
         "evidence-report.py ci-delegated --file {報告ファイルの絶対パス} --range <k> --range-hash <控えた hash>"
     assert_has "依頼文の append が --delegated を書く" "$fence" "--delegated \"<委ねたコマンド>\""
     assert_has "依頼文が委ねたものを回さない" "$fence" "ci-delegated\` が出したコマンドをローカルで回さない"
+    assert_not_has "依頼文が未確認に委ねた記録を書かせない" "$fence" "--unverified \"CI に委ねた"
     assert_not_has "依頼文に旧文「すべて回した」が残っていない" "$fence" "ですべて回した（回せないものは FAIL"
     assert_has "依頼文の PASS は回したコマンドだけ" "$fence" "PASS は、回したすべてのコマンドの終了コード"
     # 段 P の依頼文の見分け（worker-spec.py の VERIFY_HEAD）は ## 目標 の 1 文目の接頭部で行う。置換子を埋めた依頼文に当てる
@@ -1385,6 +1386,7 @@ PYEOF
     assert_has "正典の CLI の一覧に ci-delegated" "$rp" "evidence-report.py ci-delegated --range <k> --range-hash <h>"
     assert_has "正典の verify の append に --delegated" "$rp" "--verdict PASS|FAIL [--delegated <コマンド>]…"
     assert_has "正典の段 P の手順 4 が委ねるコマンドを回さない" "$rp" "**CI に委ねるコマンドは回さない**"
+    assert_not_has "正典が未確認に委ねた記録を書かせない" "$rp" "--unverified \"CI に委ねた"
     assert_has "正典の段 P の手順 5 が注記を書く" "$rp" "注記: CI に委ねて段 P で回していない"
 }
 
@@ -1410,7 +1412,7 @@ run_ci_delegated() {
     be_repo "$BE_URL" || return
     be_impl
     er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 \
-        --delegated "$TC" --claim "[Read] x" --unverified "CI に委ねた: $TC"
+        --delegated "$TC" --claim "[Read] x" --unverified なし
     assert_rc "委ねる (a) verify --delegated rc=0" 0
     assert_has "委ねる (a) 節に欄" "$(cat tmp/report.md)" "- CI に委ねた:"
     assert_has "委ねる (a) 節に項目" "$(cat tmp/report.md)" "  - \`$TC\`"
@@ -1425,10 +1427,35 @@ run_ci_delegated() {
     er append --skill implement --artifact a.txt --cmd "$TC" --rc 0 --claim "[Read] x" --unverified なし
     HD="$(git rev-parse HEAD)"; rng tmp/report.md
     er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --no-cmd --delegated "$TC" \
-        --claim "[Read] x" --unverified "CI に委ねた: $TC"
+        --claim "[Read] x" --unverified なし
     assert_rc "委ねる (c) --no-cmd --delegated rc=0" 0
     er check --verify; assert_rc "委ねる (c) check --verify rc=0" 0
     er check --verify-pr; assert_rc "委ねる (c) check --verify-pr rc=0" 0
+    # (c2) 委ねた記録は欄だけ。未確認に「CI に委ねた」で始まる文を書く verify は、--delegated の有無によらず拒む
+    local before
+    be_repo "$BE_URL" || return
+    be_impl
+    before="$(cat tmp/report.md)"
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 \
+        --delegated "$TC" --claim "[Read] x" --unverified "CI に委ねた: $TC"
+    assert_rc "委ねる (c2) 二重記載 rc=2" 2
+    assert_has "委ねる (c2) 二重記載 引数" "$ERR" "引数:"
+    assert_has "委ねる (c2) 二重記載 --delegated" "$ERR" "--delegated"
+    assert_has "委ねる (c2) 二重記載 理由の語" "$ERR" "二重に書かない"
+    assert_has "委ねる (c2) 二重記載 ファイル不変" "$([[ "$(cat tmp/report.md)" == "$before" ]] && echo same)" "same"
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 \
+        --claim "[Read] x" --unverified "CI に委ねた: $TC"
+    assert_rc "委ねる (c2) 欄の代わりに未確認 rc=2" 2
+    assert_has "委ねる (c2) 欄の代わりに未確認 --delegated" "$ERR" "--delegated"
+    assert_has "委ねる (c2) 欄の代わりに未確認 理由の語" "$ERR" "二重に書かない"
+    assert_has "委ねる (c2) 欄の代わりに未確認 ファイル不変" "$([[ "$(cat tmp/report.md)" == "$before" ]] && echo same)" "same"
+    # 境目: implement の未確認・「CI に委ねた」で始まらない verify の未確認は書ける
+    er append --skill implement --artifact a.txt --cmd "bash t.sh" --rc 0 --claim "[Read] x" --unverified "CI に委ねた: $TC"
+    assert_rc "委ねる (c2) implement の未確認 rc=0" 0
+    HD="$(git rev-parse HEAD)"; rng tmp/report.md
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 \
+        --delegated "$TC" --claim "[Read] x" --unverified "型検査は CI に委ねた"
+    assert_rc "委ねる (c2) 文中の語の未確認 rc=0" 0
     # (d) origin の URL の変種
     for u in "https://github.com/standandforce/dresscode-backend" "https://github.com/StandAndForce/Dresscode-Backend.git/" \
         "ssh://git@github.com/standandforce/dresscode-backend.git"; do

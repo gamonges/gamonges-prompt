@@ -8,7 +8,7 @@
 
 ## 完了条件
 - 最初に `python3 ~/.claude/scripts/evidence-report.py range --file {報告ファイルの絶対パス}` を回し、出た節の数 k と hash を控えた（読む前に取る。読んだ後に報告ファイルが差し替わったら、CLI が書くときに拒む）
-- 続けて `python3 ~/.claude/scripts/evidence-report.py ci-delegated --file {報告ファイルの絶対パス} --range <k> --range-hash <控えた hash>` を回した。rc=0 で出たコマンドは回さず、append の `--delegated "<コマンド>"` と `--unverified "CI に委ねた: <コマンド>"` に 1 件ずつ書いた（出力が空なら委ねるものは無い）。rc≠0 なら何も回さず止めて報告した（rc=2 で `ci-delegated` を知らないと言われたら、スクリプトが古いので `./setup.sh install` が要ると報告する）
+- 続けて `python3 ~/.claude/scripts/evidence-report.py ci-delegated --file {報告ファイルの絶対パス} --range <k> --range-hash <控えた hash>` を回した。rc=0 で出たコマンドは回さず、append の `--delegated "<コマンド>"` に 1 件ずつ書いた（未確認には書かない。委ねた記録は節の「CI に委ねた」欄だけ。出力が空なら委ねるものは無い）。rc≠0 なら何も回さず止めて報告した（rc=2 で `ci-delegated` を知らないと言われたら、スクリプトが古いので `./setup.sh install` が要ると報告する）
 - `ci-delegated` が出したものを除く、節 1〜k の implement と fix-lgtm-implement の節の「コマンド」を、書いてあるとおりの文字列で、この worktree で回した（回せないものは FAIL にし、理由を未確認に書いた。1 つも回せないときは verify の節を書かず、止めて報告する。回すものが 0 件で委ねたものだけなら、`--cmd` の代わりに `--no-cmd` と `--delegated` で書く）
 - 結果を次のコマンドで報告ファイルに書いた（rc=0）:
   python3 ~/.claude/scripts/evidence-report.py append --file {報告ファイルの絶対パス} --skill verify --head {HEAD の SHA} --range <k> --range-hash <控えた hash> --verdict PASS|FAIL --cmd "<回したコマンド>" --rc <終了コード> … --delegated "<委ねたコマンド>" … --claim "<照合度ラベル> <確かめたこと>" --unverified "<回せなかったこと>"
