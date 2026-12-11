@@ -3552,6 +3552,10 @@ printf '# 計画\n' >"$WS_A/tmp/plan.md"
 python3 "$WS_CLI" spec --worktree "$WS_A" --out "$WS_W/specs/pre.md" --goal g --done d --steps plan-lgtm \
     --rules-dir "$WS_W/rules" --repo demo --templates-dir "$WS_TPL" >/dev/null
 WS_PRE="$WS_W/specs/pre.md"
+# Codex 向けの指示書（印に agent=codex。同じ worktree）
+python3 "$WS_CLI" spec --worktree "$WS_A" --out "$WS_W/specs/pre-codex.md" --goal g --done d --steps plan-lgtm \
+    --rules-dir "$WS_W/rules" --repo demo --templates-dir "$WS_TPL" --agent codex >/dev/null
+WS_CODEX="$WS_W/specs/pre-codex.md"
 # 手書き（印を消した写し）。$ を含む名前の写しも置く（CLI の出力名は $ を含みうる）
 grep -v '^<!-- worker-spec:' "$WS_PRE" >"$WS_W/specs/hand.md"
 WS_HAND="$WS_W/specs/hand.md"
@@ -3570,7 +3574,7 @@ WS_P="$WS_W/p"; ws_repo "$WS_P"
 python3 "$WS_CLI" spec --worktree "$WS_P" --out "$WS_W/specs/post.md" --goal g --done d --steps review --pr 61 --pr-branch feat/x \
     --pr-head "$(git -C "$WS_P" rev-parse HEAD)" --rules-dir "$WS_W/rules" --repo demo --templates-dir "$WS_TPL" >/dev/null
 WS_POST="$WS_W/specs/post.md"
-for f in "$WS_PRE" "$WS_HAND" "$WS_VER" "$WS_POST"; do
+for f in "$WS_PRE" "$WS_CODEX" "$WS_HAND" "$WS_VER" "$WS_POST"; do
     [[ -f "$f" ]] || fail "WS の fixture が作れなかった: $f"
 done
 ws_run() {  # $1=command, $2=cwd（既定 WS_W）, $3=追加の jq, $4=hook（既定 WS_HOOK）, $5=PATH の先頭に足すディレクトリ
@@ -3622,7 +3626,17 @@ start --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "$codex"
     # --spec の値（今の実装でも期待どおり。解析の書き直しの回帰）
     ws "WS-25a --spec の後の本物の --spec-file（手書き） → deny$tag" deny "$WS_START --spec 'x' --spec-file $WS_HAND --worktree path:$WS_A --agent claude" "" "$codex"
     ws "WS-25b --spec の値がちょうど --spec-file → 通す$tag" pass "$WS_START --spec '--spec-file' --worktree path:$WS_A --agent claude" "" "$codex"
+    # agent の取り違え（Codex 向けの指示書にだけ規約の一覧がある）
+    ws "WS-26a Codex の指示書を --agent claude で → deny$tag" deny "$WS_START --spec-file $WS_CODEX --worktree path:$WS_A --agent claude" "" "$codex"
+    ws "WS-26b Codex の指示書を --agent codex で → 通す$tag" pass "$WS_START --spec-file $WS_CODEX --worktree path:$WS_A --agent codex" "" "$codex"
+    ws "WS-26c Codex の指示書を --agent=codex で → 通す$tag" pass "$WS_START --spec-file $WS_CODEX --worktree path:$WS_A --agent=codex" "" "$codex"
+    ws "WS-26d Codex の指示書を --agent なしで → deny$tag" deny "$WS_START --spec-file $WS_CODEX --worktree path:$WS_A" "" "$codex"
+    ws "WS-26e Claude の指示書を --agent codex で → deny$tag" deny "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent codex" "" "$codex"
+    ws "WS-26f Claude の指示書を --agent なしで → 通す$tag" pass "$WS_START --spec-file $WS_PRE --worktree path:$WS_A" "" "$codex"
+    ws "WS-26g agent だけ違う 2 本（2 本目が取り違え） → deny$tag" deny "$WS_START --spec-file $WS_CODEX --worktree path:$WS_A --agent codex; $WS_START --spec-file $WS_CODEX --worktree path:$WS_A --agent claude" "" "$codex"
 done
+out="$(ws_run "$WS_START --spec-file $WS_CODEX --worktree path:$WS_A --agent claude")"
+assert_hook_contains "WS-26h 理由に正しい agent" "$out" "--agent codex で起こす"
 out="$(ws_run "$WS_START --spec-file $WS_HAND --worktree path:$WS_A --agent claude")"
 assert_hook_contains "WS-4b 理由に CLI の手順" "$out" "worker-spec.py context"
 assert_hook_contains "WS-4c 理由に手順書" "$out" "worker-launch.md"
@@ -3657,6 +3671,18 @@ WS_LONE="$WORK/ws-lone"; mkdir -p "$WS_LONE"; cp "$WS_HOOK" "$WS_LONE/"
 out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "$WS_LONE/hook-require-worker-spec.sh")"
 assert_hook_contains "WS-12 worker-spec.py が無い → deny" "$out" '"permissionDecision": "deny"'
 assert_hook_contains "WS-12b 理由に install" "$out" "setup.sh install"
+# regression: install 前の古い CLI（--launch-agent を知らず argparse が rc=2）。deny の理由に install の案内を出す
+WS_OLDCLI="$WORK/ws-oldcli"; mkdir -p "$WS_OLDCLI"; cp "$WS_HOOK" "$WS_OLDCLI/"
+printf 'import argparse\np = argparse.ArgumentParser()\np.add_argument("cmd")\np.add_argument("--spec-file")\np.add_argument("--launch-worktree")\np.parse_args()\n' >"$WS_OLDCLI/worker-spec.py"
+out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "$WS_OLDCLI/hook-require-worker-spec.sh")"
+assert_hook_contains "WS-12c 古い CLI → deny" "$out" '"permissionDecision": "deny"'
+assert_hook_contains "WS-12d 古い CLI の理由に install" "$out" "setup.sh install"
+# 陰性: rc=2 でも印の壊れ（unrecognized arguments ではない）には install の案内を付けない
+WS_BADMARK="$WORK/ws-badmark"; mkdir -p "$WS_BADMARK"; cp "$WS_HOOK" "$WS_BADMARK/"
+printf 'import sys\nsys.stderr.write("印の行が壊れている\\n")\nsys.exit(2)\n' >"$WS_BADMARK/worker-spec.py"
+out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "$WS_BADMARK/hook-require-worker-spec.sh")"
+assert_hook_contains "WS-12e 印の壊れ（rc=2）→ deny" "$out" "印の行が壊れている"
+if [[ "$out" != *"setup.sh install"* ]]; then pass "WS-12f 印の壊れの理由に install を付けない"; else fail "WS-12f 印の壊れの理由に install を付けない"; fi
 ws "WS-13 インラインの本文に --spec-file → 通す" pass "$WS_START --spec '本文に --spec-file /x.md と書いた依頼' --worktree path:$WS_A --agent claude"
 ws "WS-14 検索の引数 → 通す" pass "rg -n \"worker-start --spec-file\" README.md"
 ws "WS-15a 印と違う起動先 → deny" deny "$WS_START --spec-file $WS_PRE --worktree path:$WS_V --agent claude"

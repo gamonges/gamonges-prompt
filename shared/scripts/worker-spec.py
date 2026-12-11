@@ -60,8 +60,9 @@ STEP_ARG = {
 # knowledge.py の NEEDS_QUOTE（shared/scripts/knowledge.py:L175）と同じ規則。食い違いは
 # test-worker-spec.sh が書いた context.md を knowledge.py check に通して捕まえる
 NEEDS_QUOTE = re.compile(r"""^$|^[\s\-?:,\[\]{}#&*!|>'"%@`]|: | #|[:\s]$""")
+# agent 欄は Claude 以外の指示書だけが持つ（Claude 向けの指示書は欄を書かず、欄の無い指示書は claude と読む）
 MARK = re.compile(r"^<!-- worker-spec: steps=(\S*) phase=(\S*) since=(\S*) since_hash=(\S*) started=(\S*) "
-                  r"branch=(\S*) worktree=(\S*) -->$", re.M)
+                  r"branch=(\S*) worktree=(\S*)(?: agent=(\S+))? -->$", re.M)
 SHA64 = re.compile(r"[0-9a-f]{64}")
 # 禁止事項のファイルで、箇条書きに見えるのに「- 」で始まらず、1 項目として取り込めない行
 ODD_BULLET = re.compile(r"^(?:[*+]\s|\d+[.)]\s|-\t|\s+[-*+]\s)")
@@ -566,6 +567,409 @@ def cmd_context(a):
     return 0
 
 
+# ------------------------------------------------------------ 規約（.claude/rules）
+# Claude Code は触るファイルに paths: が当たる規約を自動で読み込むが、Codex は読まない。Codex 向けの指示書にだけ、
+# 読むべき規約を並べる。読み方は公開の文書（https://code.claude.com/docs/en/memory#path-specific-rules）に合わせる
+
+AGENTS = ("claude", "codex")
+RULE_HEAD_BYTES = 64 * 1024  # frontmatter しか使わないので、先頭だけを読む
+RULE_SHORT = 120  # description と当てたファイルの例の上限。パスと glob は切らない（切ると開けない・照らす条件が変わる）
+# 計画の本文から拾う、拡張子を持つパスらしい語
+PATH_WORD = re.compile(r"[A-Za-z0-9_.@\[\]()/-]*[A-Za-z0-9_]\.[A-Za-z0-9]{1,6}\b")
+
+
+def split_top(s):
+    """波括弧・角括弧の外のカンマで割る（`src/*.{ts,tsx}` を 1 つの glob のまま残す）"""
+    parts, depth, cur = [], 0, ""
+    for c in s:
+        if c in "{[":
+            depth += 1
+        elif c in "}]" and depth:
+            depth -= 1
+        if c == "," and not depth:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += c
+    parts.append(cur)
+    return parts
+
+
+def expand_braces(pat):
+    """{a,b} を展開した glob の並び（入れ子も）。閉じない { はそのまま（文字として当てる）"""
+    i = pat.find("{")
+    while i >= 0:
+        depth = 0
+        for j in range(i, len(pat)):
+            if pat[j] == "{":
+                depth += 1
+            elif pat[j] == "}":
+                depth -= 1
+                if not depth:
+                    break
+        else:
+            i = pat.find("{", i + 1)
+            continue
+        out = []
+        for alt in split_top(pat[i + 1:j]):
+            out += expand_braces(pat[:i] + alt + pat[j + 1:])
+        return out
+    return [pat]
+
+
+def glob_regex(pat):
+    """paths: の glob を正規表現にする。波括弧は先に展開する（`{src/**,lib/**}` の中の / も効かせる）。
+    読めない glob（閉じない [）は None（何にも当たらない。文書の挙動）"""
+    parts = [x for x in (glob_body(g) for g in expand_braces(pat)) if x is not None]
+    if not parts:
+        return None
+    try:
+        return re.compile("(?:" + "|".join(parts) + r")\Z")
+    except re.error:
+        return None
+
+
+def glob_body(pat):
+    """展開済みの 1 つの glob の正規表現の本体。閉じない [ は None"""
+    if pat.startswith("/"):
+        body, prefix = pat[1:], ""
+    elif "/" not in pat:
+        # / を含まない glob はどのディレクトリの下にも当たる（文書の「*.md — anywhere under the base directory」）
+        body, prefix = pat, "(?:.*/)?"
+    else:
+        body, prefix = pat, ""
+    out, i = [prefix], 0
+    while i < len(body):
+        c = body[i]
+        if body.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+            continue
+        if body.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        if c == "\\" and i + 1 < len(body):
+            out.append(re.escape(body[i + 1]))
+            i += 2
+            continue
+        if c == "*":
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "[":
+            j = body.find("]", i + 2 if body[i + 1:i + 2] in ("!", "^") else i + 1)
+            if j < 0:
+                return None
+            inner = body[i + 1:j]
+            neg = inner[:1] in ("!", "^")
+            if neg:
+                inner = inner[1:]
+            out.append("[" + ("^/" if neg else "") + inner.replace("\\", "\\\\") + "]")
+            i = j + 1
+            continue
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return "".join(out)
+
+
+def one_line_value(text, limit=None):
+    """対象 repo の文字列を指示書の 1 行に入れる形にする（改行・制御文字を空白に）"""
+    s = "".join(" " if unicodedata.category(ch)[0] == "C" else ch for ch in text).strip()
+    if limit is not None and len(s) > limit:
+        s = s[:limit] + "…"
+    return s
+
+
+def unquote_yaml(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1]
+    return v
+
+
+def strip_yaml_comment(v):
+    """引用の外で、行頭か空白の直後に来る # 以降を除く（YAML のコメント。引用の中の # は値のまま）"""
+    quote = None
+    for i, c in enumerate(v):
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "\"'" and (i == 0 or v[i - 1] in " \t,[{"):
+            quote = c
+        elif c == "#" and (i == 0 or v[i - 1] in " \t"):
+            return v[:i].rstrip()
+    return v.rstrip()
+
+
+class Unreadable(Exception):
+    """簡易解析が扱う YAML の範囲の外（Claude Code の parser でも読めないか、paths が文字列・リストにならない）"""
+
+
+def strip_anchor(v):
+    """&<名前> のアンカーを除いた残り（YAML の値はアンカーの後ろ）"""
+    m = re.match(r"^&[^\s\[\]{},]+\s*(.*)$", v)
+    return m.group(1) if m else v
+
+
+def yaml_scalar(v):
+    """コメントとアンカーを除いた 1 つの値を検査し、引用を外して返す。読めない値は Unreadable"""
+    if not v:
+        return v
+    if v[0] in "\"'":
+        if len(v) < 2 or v[-1] != v[0]:
+            raise Unreadable("閉じない引用")
+        return v[1:-1]
+    # エイリアス・予約・指示子・タグ・フロー形式の mapping は、読めないか paths が文字列にならない
+    if v[0] in "*@`%!{":
+        raise Unreadable("先頭が " + v[0])
+    # 引用しない値の中の ': '・末尾の ':' は mapping の始まりになり、YAML として読めないか文字列にならない
+    if ": " in v or v.endswith(":"):
+        raise Unreadable("引用しない値の中の ':'")
+    return v
+
+
+def flow_items(v):
+    """フロー形式のリスト（[a, b,]）の要素。閉じない・空要素（末尾の 1 つを除く）は Unreadable"""
+    if not v.endswith("]"):
+        raise Unreadable("閉じないフロー")
+    items = [x.strip() for x in split_top(v[1:-1])]
+    if items and not items[-1]:
+        items.pop()  # 末尾のカンマは正しい YAML
+    if any(not x for x in items):
+        raise Unreadable("フローの空要素")
+    return [yaml_scalar(x) for x in items]
+
+
+def parse_rule_head(text):
+    """(paths または None, description)。paths: の無い・frontmatter の読めない規約は None（常に効く）。
+    Claude Code は YAML が読めない frontmatter を無視して常に読む（公開文書）。PyYAML を使わないので扱う範囲を決め、
+    範囲の外（クォートしない * @ ` % ! { で始まる値・クォートしない値の中の ': ' と末尾の ':'・閉じない引用やフロー・
+    フローの空要素・paths とその項目のブロックスカラー）は
+    読めない側（常に効く）に倒す。コメントとアンカーは除き、description のブロックスカラーは説明を空にして読み飛ばす"""
+    lines = text.split("\n")
+    if not lines or lines[0].rstrip() != "---":
+        return None, ""
+    end = next((k for k in range(1, len(lines)) if lines[k].rstrip() == "---"), None)
+    if end is None:
+        # 閉じない frontmatter は、Claude Code が paths の無い規約として読む
+        return None, ""
+    paths, desc, in_paths, in_block = None, "", False, False
+    try:
+        for line in lines[1:end]:
+            if in_block and (not line.strip() or line[:1] in " \t"):
+                continue  # ブロックスカラーの続き
+            in_block = False
+            if line.lstrip().startswith("#") or not line.strip():
+                continue  # コメント行・空行はリストを切らない
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$", line)
+            if m:
+                in_paths = False
+                key, val = m.group(1), strip_anchor(strip_yaml_comment((m.group(2) or "").strip()))
+                if val and val[0] in "|>":
+                    if key == "paths":
+                        raise Unreadable("paths のブロックスカラー")
+                    in_block = True
+                    if key == "description":
+                        desc = ""
+                    continue
+                if key == "paths":
+                    if val.startswith("["):
+                        paths = [p for p in flow_items(val) if p.strip()]
+                    elif val:
+                        paths = [p.strip() for p in split_top(yaml_scalar(val)) if p.strip()]
+                    else:
+                        paths, in_paths = [], True
+                else:
+                    v = yaml_scalar(val) if not val.startswith("[") else ", ".join(flow_items(val))
+                    if key == "description":
+                        desc = v
+                continue
+            item = re.match(r"^\s*-\s+(.*)$", line)
+            if item:
+                v = strip_anchor(strip_yaml_comment(item.group(1).strip()))
+                if in_paths and v[:1] in ("|", ">"):
+                    raise Unreadable("paths の項目のブロックスカラー")
+                v = ", ".join(flow_items(v)) if v.startswith("[") else yaml_scalar(v)
+                if in_paths:
+                    paths.append(v)
+            elif line.strip():
+                in_paths = False
+    except Unreadable:
+        return None, ""
+    if paths is not None and not paths:
+        paths = None
+    return paths, desc
+
+
+def inside(path, wt_real):
+    """path の実パスが wt_real（realpath 済み）の中か"""
+    real = os.path.realpath(path)
+    return os.path.commonpath([real, wt_real]) == wt_real
+
+
+def read_rule_files(wt):
+    """(規約, 読まないもの)。規約は <wt>/.claude/rules の下の .md を再帰で読んだもの（パスの順）。無ければ None。
+    Claude Code は .claude/rules の symlink を辿るが、worktree の外を指すものは承認が無ければ読まない（公開文書）。
+    Codex には承認の手段が無いので、外を指すもの・指す先が無いもの・一覧できないものは載せずに「読まない」に入れる。
+    外のディレクトリは一覧する前に dirs から外す（中にアクセスしない）"""
+    root = os.path.join(wt, ".claude", "rules")
+    if not os.path.lexists(root):
+        return None
+    wt_real = os.path.realpath(wt)
+    if not os.path.exists(root) or not inside(root, wt_real):
+        # .claude/rules 自体か .claude が、外を指すか壊れた symlink
+        return [], [root]
+    if not os.path.isdir(root):
+        return None
+    found, skipped, seen = [], [], {os.path.realpath(root)}
+    for d, dirs, files in os.walk(root, followlinks=True, onerror=lambda e: skipped.append(e.filename)):
+        keep = []
+        for x in sorted(dirs):
+            sub = os.path.join(d, x)
+            if not os.path.exists(sub) or not inside(sub, wt_real):
+                skipped.append(sub)
+            elif os.path.realpath(sub) not in seen:
+                # 訪問済み（循環・同じ所を指す 2 本目）は黙って外す
+                seen.add(os.path.realpath(sub))
+                keep.append(x)
+        dirs[:] = keep
+        for name in sorted(files):
+            path = os.path.join(d, name)
+            if not name.endswith(".md"):
+                # 壊れた symlink は os.walk が files に入れる。拡張子の無いものはディレクトリを指していたかもしれないので出す
+                if "." not in name and os.path.islink(path) and not os.path.exists(path):
+                    skipped.append(path)
+                continue
+            if not os.path.exists(path) or not inside(path, wt_real) or not os.path.isfile(path):
+                skipped.append(path)
+                continue
+            try:
+                with open(path, "rb") as f:
+                    raw = f.read(RULE_HEAD_BYTES)
+                try:
+                    head = raw.decode("utf-8")
+                except UnicodeDecodeError as e:
+                    # 頭だけ読んだせいで末尾の文字が切れたときだけ、その手前までで読む（ほかは読めない規約）
+                    if len(raw) < RULE_HEAD_BYTES or e.start < len(raw) - 3:
+                        raise
+                    head = raw[:e.start].decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                found.append((path, None, ""))
+                continue
+            paths, desc = parse_rule_head(head)
+            found.append((path, paths, desc))
+    return sorted(found), sorted(skipped)
+
+
+def plan_files(wt, plans):
+    """計画の本文の語を、git ls-files のファイル（解けた語）と、解けなかった語に分ける。
+    / を含まない語（basename だけ）は 1 件に解けたときだけ使う（多数に当たる名前はディレクトリの根拠にならない）"""
+    rc, out, err = git(wt, "ls-files")
+    if rc != 0:
+        die(4, "前提: git ls-files が失敗した（{}）".format(one_line(err)))
+    tracked = [f for f in out.split("\n") if f]
+    words = set()
+    for plan in plans:
+        with open(plan, encoding="utf-8", errors="replace") as f:
+            words.update(PATH_WORD.findall(f.read()))
+    files, loose = set(), set()
+    for w in sorted(words):
+        while w.startswith("./"):
+            w = w[2:]
+        if not w or w.startswith("tmp/"):
+            # worker の作業ファイル（tmp/plan.md など）は規約の対象にしない
+            continue
+        hit = [f for f in tracked if f == w or f.endswith("/" + w)]
+        if hit and ("/" in w or len(hit) == 1):
+            files.update(hit)
+        elif "/" in w or not prose_word(w):
+            loose.add(w)
+    return files, loose
+
+
+def prose_word(w):
+    """/ を含まない解けない語のうち、散文に出るライブラリ名・版・略語（Next.js・20.5・v1.2.3・React.FC・e.g）。
+    新規ファイルの名前と取り違えない。大文字始まりの新規の .js（Button.js）も落ちるが、取りこぼしは照らし直しの文で受ける"""
+    stem, _, ext = w.rpartition(".")
+    return (not re.fullmatch(r"[a-z]+", ext) or (len(stem) == 1 and len(ext) == 1)
+            or re.fullmatch(r"[A-Z][A-Za-z0-9]*\.js", w) is not None)
+
+
+def select_rules(rules, files, loose):
+    """(今読む, 索引)。今読む = 常に効く規約と、paths: のどれかが計画のファイル・語に当たる規約（当てた例つき）"""
+    now, index = [], []
+    for path, paths, desc in rules:
+        if paths is None:
+            now.append((path, None, None))
+            continue
+        hit = None
+        for p in paths:
+            rx = glob_regex(p)
+            if rx is None:
+                continue
+            for f in sorted(files) + sorted(loose):
+                if rx.match(f):
+                    hit = (p, f)
+                    break
+            if hit:
+                break
+        if hit:
+            now.append((path, hit[0], hit[1]))
+        else:
+            index.append((path, paths, desc))
+    return now, index
+
+
+def rules_lines(wt, steps):
+    """Codex 向けの指示書の工程の節に足す規約の行"""
+    got = read_rule_files(wt)
+    if got is None:
+        return ["- 規約: この repo に `.claude/rules` は無い（読む規約なし）"]
+    rules, skipped = got
+    plans = []
+    if steps[0] not in ("ask", "grill", "design"):
+        plans = [p for p in ("tmp/plan.md", "tmp/fix-plan.md") if os.path.isfile(os.path.join(wt, p))]
+    if plans:
+        files, loose = plan_files(wt, [os.path.join(wt, p) for p in plans])
+    else:
+        files, loose = set(), set()
+    now, index = select_rules(rules, files, loose)
+    head = ("- 規約（.claude/rules。Claude Code は触るファイルに `paths:` が当たる規約を自動で読むが、"
+            "Codex は読まないので、ここに並べる）: ")
+    if plans:
+        head += ("工程の始めに「今読む」の規約の全文を読む（計画（{}）に書かれたファイルに当たったものと、"
+                 "`paths:` の無い常に効くもの）。計画を書き換えた後（revise・fix-plan.md）と、"
+                 "ファイルを作る・変える前に（計画にあるファイルも含めて）、そのファイルの repo のルートからのパスを"
+                 "「索引」の `paths:` と照らし、当たる規約の全文を読む"
+                 "（計画のファイル名だけの新規ファイルは計画からは当てられない）").format("・".join(plans))
+    else:
+        head += ("工程の始めに「今読む」（常に効く規約）の全文を読む。design で tmp/plan.md を書いたら、plan-lgtm の前に、"
+                 "計画が触るファイルを「索引」の `paths:` と照らし、当たる規約の全文を読む。"
+                 "計画を書き換えた後（revise・fix-plan.md）と、ファイルを作る・変える前に（計画にあるファイルも含めて）、"
+                 "そのファイルの repo のルートからのパスでも照らす")
+    lines = [head,
+             "  - glob の読み方: `/` を含まない glob はどのディレクトリでも当たる・先頭の `/` は repo の直下だけ・"
+             "それ以外は repo のルートから。`**` は 0 個以上のディレクトリ、`*` は `/` を跨がない、`{a,b}` は選択、"
+             "`[ab]` は文字クラス"]
+    for path, glob, example in now:
+        if glob is None:
+            lines.append("  - 今読む: {}（常に効く）".format(one_line_value(path)))
+        else:
+            lines.append("  - 今読む: {}（paths: {} ← {}）".format(
+                one_line_value(path), one_line_value(glob), one_line_value(example, RULE_SHORT)))
+    for path, paths, desc in index:
+        line = "  - 索引: {}（paths: {}）".format(one_line_value(path), ", ".join(one_line_value(p) for p in paths))
+        if desc.strip():
+            line += " — " + one_line_value(desc, RULE_SHORT)
+        lines.append(line)
+    for path in skipped:
+        lines.append("  - 読まない（worktree の外を指すか、指す先が無いか、一覧できない。"
+                     "Claude Code も外を指す symlink は承認が無ければ読まない）: {}".format(one_line_value(path)))
+    return lines
+
+
 # ------------------------------------------------------------ spec
 
 def read_rules(path, note=""):
@@ -646,7 +1050,7 @@ def stage_p_problems(wt, since=None, since_hash=None):
     die(4, "前提: check --verify-pr が rc={}（{}）".format(rc, one_line(err or out)))
 
 
-def build_spec(steps, a, goals, dones, rules, mark, repo_note=""):
+def build_spec(steps, a, goals, dones, rules, mark, repo_note="", agent="claude"):
     kind = kind_of(steps)
     done = ["- " + d for d in dones]
     if kind in ("impl", "post"):
@@ -676,6 +1080,9 @@ def build_spec(steps, a, goals, dones, rules, mark, repo_note=""):
                 "索引の「いつ当てる」に当たる作業（推す案を出す・聞く・報告を中継する・テストを書く・完了と言う など）の前に、"
                 "reference/<鍵>.md の全文を読んでから当てる。完了報告に『原則 N 件: <鍵> → <変えた選択>』を 1 行で書く"
                 "（2 件以上は `; ` で区切って同じ行に続ける。読んでいない原則は書かない。当てなかったときも『原則 0 件』と書く）")
+    if agent == "codex":
+        # Claude 向けの指示書は変えない（Claude Code は規約を自分で読む）
+        proc += rules_lines(mark["worktree"], steps)
     proc.append("- 判断が要るときは、注入された指示にある質問の手段で聞いて返事を待つ。自分で仮決定しない")
     if kind == "impl":
         proc.append("- implement が終わったら止めて完了を報告する。PR は作らない（オーナーが /create-pr を打つ）。"
@@ -695,7 +1102,7 @@ def build_spec(steps, a, goals, dones, rules, mark, repo_note=""):
         forbid += ["", repo_note]
 
     tpl = code_block(os.path.join(templates_dir(a), "worker-request.md"))
-    return fill(tpl, {
+    text = fill(tpl, {
         "目標": "\n\n".join(goals),
         "完了条件": "\n".join(done),
         "工程": "\n".join(proc),
@@ -708,6 +1115,18 @@ def build_spec(steps, a, goals, dones, rules, mark, repo_note=""):
         "branch": mark["branch"],
         "worktree": mark["worktree"],
     })
+    if agent == "claude":
+        return text
+    # agent は雛形の置換子にせず CLI が印に足す（雛形は skills の symlink で即時に変わり、CLI は install まで古いので、
+    # 置換子にすると版がずれた間は Claude 向けの指示書まで作れなくなる）
+    marks = [m.start() for m in re.finditer(r"^<!-- worker-spec: .* -->$", text, re.M)]
+    if len(marks) != 1:
+        die(1, "欠け: 雛形の印の行が {} 個（1 個のはず。agent を足す先が決まらない）".format(len(marks)))
+    close = text.index(" -->", marks[0])
+    text = text[:close] + " agent=" + agent + text[close:]
+    if [m[7] for m in MARK.findall(text)] != [agent]:
+        die(1, "欠け: 印の行に agent を足せなかった（雛形の印の行の形が違う）")
+    return text
 
 
 def check_outside(out, wt, what, why):
@@ -727,6 +1146,8 @@ def cmd_spec(a):
         die(2, "引数: --goal が無い")
     if not a.done:
         die(2, "引数: --done が無い")
+    if a.agent not in AGENTS:
+        die(2, "引数: --agent は claude か codex（{}）".format(a.agent))
     goals = [text_value("--goal", g) for g in a.goal]
     dones = [text_value("--done", d) for d in a.done]
     given = [n for n, v in (("--pr", a.pr), ("--pr-branch", a.pr_branch), ("--pr-head", a.pr_head)) if v is not None]
@@ -781,21 +1202,24 @@ def cmd_spec(a):
     mark = {"since": int(tok[0]), "since_hash": tok[1], "branch": branch, "worktree": wt,
             "started": datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()}
 
-    write_new(out, build_spec(steps, a, goals, dones, common + repo_rules, mark, repo_note))
+    write_new(out, build_spec(steps, a, goals, dones, common + repo_rules, mark, repo_note, a.agent))
     print(out)
-    print("起動: orca orchestration worker-start --spec-file {} --worktree path:{} --agent <agent>".format(
-        shlex.quote(out), shlex.quote(wt)))
+    print("起動: orca orchestration worker-start --spec-file {} --worktree path:{} --agent {}".format(
+        shlex.quote(out), shlex.quote(wt), a.agent))
     return 0
 
 
 # ------------------------------------------------------------ gate
 
 def parse_mark(marks):
-    """指示書の印の行（MARK.findall の結果）を検査し、(steps, phase, since, since_hash, started, branch, worktree) を返す。
+    """指示書の印の行（MARK.findall の結果）を検査し、(steps, phase, since, since_hash, started, branch, worktree, agent) を返す。
     印の書式の正本はここだけ（gate と launch-check が共有する）"""
     if len(marks) != 1:
         die(2, "引数: 指示書の印の行が {} 個（1 個のはず。worker-spec.py spec が書いた指示書を渡す）".format(len(marks)))
-    steps_text, phase, since, since_hash, started, branch, wt = marks[0]
+    steps_text, phase, since, since_hash, started, branch, wt, agent = marks[0]
+    agent = agent or "claude"
+    if agent not in AGENTS:
+        die(2, "引数: 印の agent が claude か codex でない（{}）".format(agent))
     steps = check_steps(steps_text)
     if phase != phase_of(steps):
         die(2, "引数: 印の phase（{}）が工程（{}）と合わない".format(phase, steps_text))
@@ -811,7 +1235,7 @@ def parse_mark(marks):
         die(2, "引数: 印の started に時差が無い（{}）".format(started))
     if not branch:
         die(2, "引数: 印の branch が空")
-    return steps, phase, since, since_hash, started, branch, wt
+    return steps, phase, since, since_hash, started, branch, wt, agent
 
 
 def later_marks(spec, since, started, branch, wt):
@@ -843,7 +1267,7 @@ def later_marks(spec, since, started, branch, wt):
         if not marks:
             continue
         try:
-            _s, _p, k, h, t, b, w = parse_mark(marks)
+            _s, _p, k, h, t, b, w, _a = parse_mark(marks)
         except Stop:
             continue
         if w == wt and b == branch and int(k) > int(since) and datetime.datetime.fromisoformat(t) >= me_started:
@@ -856,7 +1280,7 @@ def cmd_gate(a):
         die(4, "前提: 指示書が無い（{}）".format(a.spec))
     with open(a.spec, encoding="utf-8") as f:
         marks = MARK.findall(f.read())
-    steps, _phase, since, since_hash, started, branch, wt = parse_mark(marks)
+    steps, _phase, since, since_hash, started, branch, wt, _agent = parse_mark(marks)
     if not os.path.isabs(wt) or not os.path.isdir(wt):
         die(4, "前提: 印の worktree が無い（{}）".format(wt))
 
@@ -968,13 +1392,20 @@ def cmd_launch_check(a):
     marks = MARK.findall(text)
     problems = []
     if marks:
-        steps, phase, since, since_hash, started, branch, wt = parse_mark(marks)
+        steps, phase, since, since_hash, started, branch, wt, agent = parse_mark(marks)
         if a.launch_worktree is not None:
             where = "" if a.launch_worktree == "-" else os.path.realpath(a.launch_worktree)
             if where != os.path.realpath(wt):
                 # gate と段 P は印の worktree を見る。worker が動く worktree と揃えないと、見ていない worktree で工程が進む
                 problems.append("欠け: 起動先の worktree（{}）が指示書の worktree と違う。--worktree path:{} で起こす".format(
                     a.launch_worktree if a.launch_worktree != "-" else "path: で渡されていない", wt))
+        if a.launch_agent is not None:
+            # 指示書の中身は agent で違う（Codex 向けにだけ規約の一覧がある）。起動に --agent が無い（-）のは、
+            # 今の Claude の起動（--terminal の使い回しなど）を変えないため、Claude 向けの指示書だけ通す
+            launched = None if a.launch_agent == "-" else a.launch_agent
+            if launched != agent and not (launched is None and agent == "claude"):
+                problems.append("欠け: 起動の agent（{}）が指示書の agent（{}）と違う。--agent {} で起こす（指示書の中身が agent で違う）".format(
+                    launched or "--agent が無い", agent, agent))
         if phase == "post-pr":
             if not os.path.isdir(wt):
                 die(4, "前提: 印の worktree が無い（{}）".format(wt))
@@ -1032,6 +1463,7 @@ def main(argv):
     sp.add_argument("--pr")
     sp.add_argument("--pr-branch")
     sp.add_argument("--pr-head")
+    sp.add_argument("--agent", default="claude")
 
     gp = sub.add_parser("gate")
     common(gp)
@@ -1046,6 +1478,7 @@ def main(argv):
     common(lp)
     lp.add_argument("--spec-file")
     lp.add_argument("--launch-worktree")
+    lp.add_argument("--launch-agent")
 
     if argv[:1] == ["context"]:
         check_argv_secrets(argv)
