@@ -87,7 +87,7 @@ def _target(ctx, stage, sid):
 
 
 def _material(ctx, stage, sc):
-    name = rv.clip_name(sc["id"]) if stage == "record" else rv.card_name(sc["id"])
+    name = rv.clip_name(sc["id"]) if stage == "record" else rv.card_name(sc)
     return name, os.path.join(ctx.dir, rv.STAGE_DIRS[stage], name)
 
 
@@ -124,6 +124,16 @@ def cmd_begin(args):
     olds = [path]
     if stage == "record":
         olds.append(os.path.join(ctx.dir, "clips", sc["id"] + ".events"))
+    else:
+        # 種類が変わった後の別の形の素材・撮影の JS も消す（コマは撮り直しの途中のものが encode に混ざらないよう消す）
+        base = os.path.join(ctx.dir, "cards", sc["id"])
+        olds += [base + ".png", base + ".mp4", base + ".shoot.js"]
+        frames = base + ".frames"
+        if os.path.isdir(frames):
+            try:
+                shutil.rmtree(frames)
+            except OSError as e:
+                raise rv.RvError("古いコマを消せない: %s（%s）" % (frames, e.strerror or e))
     for p in olds:
         if os.path.exists(p):
             os.unlink(p)
@@ -152,14 +162,18 @@ def cmd_mark(args):
         raise rv.RvError(bad)
     if os.path.getsize(path) == 0:
         raise rv.RvError("素材が 0 バイト: %s" % name)
+    motion = stage == "cards" and rv.is_motion(sc)
     if stage == "cards":
-        size = rv.png_size(path)
-        if size is None:
-            raise rv.RvError("PNG でない: %s" % name)
+        if motion:
+            size = rv.probe_size(path)  # 読めなければ probe_size が exit 3 にする
+        else:
+            size = rv.png_size(path)
+            if size is None:
+                raise rv.RvError("PNG でない: %s" % name)
         if size != (1920, 1080):
             raise rv.RvError("大きさが %dx%d（1920x1080 でない）: %s" % (size[0], size[1], name))
     entry = {"sha": sha, "file": name, "content": rv.file_sha(path)}
-    if stage == "record":
+    if stage == "record" or motion:
         entry["duration"] = rv.probe_duration(path)
     mpath = rv.manifest_path(ctx, stage)
     man = rv.read_manifest(mpath) or {}
