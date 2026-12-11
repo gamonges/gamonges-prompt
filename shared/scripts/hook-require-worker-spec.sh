@@ -4,7 +4,7 @@
 # 公式: https://code.claude.com/docs/en/hooks
 # matcher: "Bash" 限定で settings.json から登録
 #
-# 背景: worker の手順（worker-spec.py の context・spec・gate・verify-spec。手順書は brief/reference/worker-launch.md）が
+# 背景: worker の手順（worker-spec.py の context・spec・gate・verify-spec・verify-cleanup。手順書は brief/reference/worker-launch.md）が
 #   注意書きのままで守られず、手書きの指示書での起動と、段 P を飛ばした PR の後の工程が起きた。
 #
 # 判定:

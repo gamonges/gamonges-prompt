@@ -4,10 +4,10 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 
 使う CLI は 2 つ。
 
-- `~/.claude/scripts/worker-spec.py`: 指示書・context.md・段 P の依頼文を書き、指示書の工程で証拠を検査する（`gate`）。起動の前の hook が呼ぶ `launch-check` もある（下の「起動の検査」）
+- `~/.claude/scripts/worker-spec.py`: 指示書・context.md・段 P の依頼文を書き、指示書の工程で証拠を検査する（`gate`）。段 P の検証役の worktree を片付ける `verify-cleanup`（下の 5 節）と、起動の前の hook が呼ぶ `launch-check` もある（下の「起動の検査」）
 - `~/.claude/scripts/evidence-report.py`: 報告ファイル（`tmp/report.md`）の CLI。正典は `./report.md`
 
-どちらも orca・gh を叩かない。stdout に出たコマンドを Kaka が回す。
+どちらも orca・gh を叩かない。stdout に出たコマンドを Kaka が回す。`verify-cleanup` だけは、検証役の worktree の `tmp/*.md` を退避し、その worktree の下のプロセスを止める（worktree を消す `orca worktree rm` は stdout に出し、呼び手が回す）。
 
 ## 0. 呼ぶ前に
 
@@ -22,10 +22,10 @@ Kaka（Orca の bot）が開発の worker を 1 本起こし、報告を受け�
 | rc | 意味 | 理由の先頭の語 | 呼び出し元の扱い |
 |---|---|---|---|
 | 0 | 成功 | — | stdout の次のコマンド・次の一手に進む |
-| 1 | 欠け（必須欄が空・common.md が 0 項目・gate で工程の節が無い・plan-lgtm／fix-lgtm-implement の判定が LGTM でない・対象の計画が違う・未コミット・未 push） | `欠け:` | gate なら欠けを添えて worker に戻す。spec・context なら値を足して回し直す |
-| 2 | 引数不正（工程の並び・push の行・空白を含むパス・短い SHA・印の壊れた指示書・外部の情報の書式／host／秘密／置き場など） | `引数:` | 止めて理由を読む。並びを変えて通すときは、オーナーの工程の規則（`memory/dev-cycle.md`）に合うかを先に確かめる |
+| 1 | 欠け（必須欄が空・common.md が 0 項目・gate で工程の節が無い・plan-lgtm／fix-lgtm-implement の判定が LGTM でない・対象の計画が違う・未コミット・未 push・verify-cleanup で止まらないプロセスが残った） | `欠け:` | gate なら欠けを添えて worker に戻す。spec・context なら値を足して回し直す。verify-cleanup なら残った PID をオーナーに報告し、worktree を消さない |
+| 2 | 引数不正（工程の並び・push の行・空白を含むパス・短い SHA・印の壊れた指示書・外部の情報の書式／host／秘密／置き場・verify-cleanup の退避先が worktree の下など） | `引数:` | 止めて理由を読む。並びを変えて通すときは、オーナーの工程の規則（`memory/dev-cycle.md`）に合うかを先に確かめる |
 | 3 | 書き出し先が既にある（起動時に固定する。上書きしない） | `既にある:` | spec・verify-spec は新しい `--out` で書く（前の指示書は消さない。gate が読む）。context は既にある `tmp/context.md` を読んで足りるか確かめ、足りなければ worktree を作り直す（書き先が固定なので、別のパスには書けない） |
-| 4 | 前提が成り立たない（雛形・共通の禁止事項（`common.md`）が無い・雛形に `既知の前提` が無いのに外部の情報を渡した・起動先の前提・PR の後の並びで段 P の PASS が無い・段 P の版が固まっていない） | `前提:` | 止めて理由を読む。起動先を選び直すか、worker に戻す |
+| 4 | 前提が成り立たない（雛形・共通の禁止事項（`common.md`）が無い・雛形に `既知の前提` が無いのに外部の情報を渡した・起動先の前提・PR の後の並びで段 P の PASS が無い・段 P の版が固まっていない・verify-cleanup の歯止め（名前・同じ repo の linked worktree・未コミット・今回の verify の節・lsof の失敗）） | `前提:` | 止めて理由を読む。起動先を選び直すか、worker に戻す |
 | 5 | 想定外 | `想定外:` | 止めて報告する |
 
 **gate だけは例外**: 中で回す `evidence-report.py check` の rc が 0・1 以外なら、その rc をそのまま返す。gate の rc=3 は「別のブランチの報告ファイル」（前の作業の残骸。`./report.md` の「題材の鍵」の手順で退避かキャンセルを確かめる）、rc=4 は evidence-report.py の前提（`--since` が節の数より大きい＝報告ファイルが退避・差し替えされた・`git ls-remote` の失敗など。止めて報告する）。上の表の「既にある」と取り違えない
@@ -154,7 +154,17 @@ python3 ~/.claude/scripts/worker-spec.py verify-spec --worktree <書いた側の
 - 検証役の報告の後に `python3 ~/.claude/scripts/evidence-report.py check --verify --file <書いた側の worktree>/tmp/report.md`。rc=0（PASS）ならオーナーに /create-pr を頼む（ローカル検査の設定が `READY_ON_PASS=1` の repo では、依頼に「draft にしない」を書かない。Ready は hook が出す）。FAIL・欠けなら書いた側に戻す（段 P の中身は `./report.md` の「段 P」）
 - 段 P を飛ばして PR の後へ進めない: PR の後の並びの `spec` は段 P の PASS が無ければ rc=4 で書かず、起動の検査も同じ指示書を止める。段 P の後に直したら段 P をやり直す（PR の後の巡は review から始まるので、段 P の直後が review でない節は「PR の前の工程」とみなして止まる。段 P の直後の review は記録した HEAD が段 P の HEAD と同じことを求めるので、段 P の後・PR の後の review の前のコミットや、HEAD を記録する前の review も止まる）
 - 既存の PR の戻し方（PR の後の指示書が段 P で止まったとき）: 今の HEAD で段 P を通す（verify-spec → 検証役）→ `check --verify-pr --file <worktree>/tmp/report.md` が rc=0 → PR の後の `spec` を作り直す。PR は作成済みなので /create-pr は回し直さない。報告ファイルが無いと verify-spec も rc=4 で止まるので、退避した報告ファイル（`tmp/report-<日時>.md`）を `tmp/report.md` に戻すか、implement の節から書き直してから段 P を通す
-- 検証役の worktree は、検証が終わったら消す
+- 検証役の worktree は、検証役の報告を受けたら（PASS・FAIL・節を書かずに止まったのどれでも）、`check --verify` の前後を問わず、その場でプロセスごと消す。verify-spec の stdout の 4 にも同じコマンドが出る（Kaka 以外が起こした検証役にも届くようにするため）:
+
+  ```
+  python3 ~/.claude/scripts/worker-spec.py verify-cleanup --worktree <検証役の worktree> --report <書いた側の報告ファイル>
+  ```
+
+  - 歯止めをすべて確かめてから動く: 名前が `verify-<HEAD の先頭 8 桁>`（Orca の `-2` などの接尾辞は通す）・linked worktree（`--report` のときは報告ファイルと同じ repo も）・未コミットと未追跡の変更が無い・この worktree を作った後に書かれた同じ HEAD の verify の節がある。そのうえで `tmp/*.md` を `~/orca/worktree-tmp-backup/<日付>/<worktree 名>/`（あれば `-2`…）に退避し、cwd がその worktree の下のプロセスを TERM → 猶予 → KILL で止める（検証役の Claude と端末のシェルも止まる）。自分と祖先のプロセスは止めない
+  - rc=0: stdout の `orca worktree rm … --delete-branch --json` を worktree の外から回し、応答の `removed` とディレクトリが消えたことを確かめる。消えなければ応答を読んで報告する。スロットの DB コンテナを使う repo では、その repo の決まりで返す
+  - rc=4: 理由を読む。今回の verify の節が無いのは、検証役がまだ動いているか、節を書かずに終わった（1 つも回せない・append が拒まれた）。後者を検証役の報告で確かめたら、検証を取り直すか、試行を打ち切って `--report` の代わりに `--no-verify-section` で片付ける。未コミットの変更は消さずにオーナーに報告する（検証役はコードを変えない）。退避の前の lsof の失敗なら何もしていない（停止の途中で lsof が失敗したら、退避とプロセスの状態を見てから回し直す）
+  - rc=1: 止まらないプロセスが残った。残った PID を報告し、worktree を消さない
+  - 段 P の FAIL で取り直すときも、古い検証役の worktree を先に片付けてから、新しい HEAD で作り直す
 
 ## 6. 効果の測定で数えるもの
 

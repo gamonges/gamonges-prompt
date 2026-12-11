@@ -333,7 +333,7 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 
 ### worker の起動の検査（手書きの指示書・段 P を飛ばした PR の後）
 
-Kaka の worker の手順（`worker-spec.py` の context・spec・gate・verify-spec。手順書は `shared/skills/brief/reference/worker-launch.md`）を、注意書きでなく仕組みで守らせる。`hook-require-worker-spec.sh`（PreToolUse・matcher `Bash`）が `orchestration worker-start` の `--spec-file` を `worker-spec.py launch-check` に通し、通らなければ deny して、回すべき手順を理由に出す。
+Kaka の worker の手順（`worker-spec.py` の context・spec・gate・verify-spec・verify-cleanup。手順書は `shared/skills/brief/reference/worker-launch.md`）を、注意書きでなく仕組みで守らせる。`hook-require-worker-spec.sh`（PreToolUse・matcher `Bash`）が `orchestration worker-start` の `--spec-file` を `worker-spec.py launch-check` に通し、通らなければ deny して、回すべき手順を理由に出す。
 
 - **止めるもの**: 印の行（`<!-- worker-spec: … -->`）も段 P の依頼文の形（雛形の 1 文目）も無い指示書（手書き）／印の worktree と違う起動先（`--worktree` が `path:<印の worktree>` でない）／段 P の PASS が今の HEAD に届いていない PR の後の指示書（`evidence-report.py check --verify-pr`）／作った後に報告ファイルが差し替わった PR の後の指示書（印の `since`・`since_hash` を、段 P と同じ 1 回の `check` で照合する）／印の agent（`agent=codex`。無ければ claude）と違う `--agent` での起動（Codex の指示書にだけ `.claude/rules` の一覧が載るので、取り違えると規約が届かないか余計に載る。照らすのは起動コマンドの `--agent` だけで、`--terminal` の端末の agent は見ない）。PR の後の指示書は `worker-spec.py spec` も同じ前提で作らない
 - **通すもの**: CLI が書いた指示書・段 P の依頼文（印が無くても形で見分ける。起動先は照合しない）・インラインの `--spec`（series-run・短い依頼）・`--task`・`--retry-of`
