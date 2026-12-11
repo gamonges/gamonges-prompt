@@ -324,14 +324,21 @@ def norm_cmd(c):
 CMD_ITEM = re.compile(r"^`(.*)` → 終了コード (-?\d+)$")
 
 # 段 P が回さず CI に委ねる型検査: origin の owner/repo（小文字）→ 型検査を回すディレクトリ。
-# backend は CI の PR の検査（pull-request-check-v2.yaml の typecheck）と create-pr 後の hook（hook-pr-local-checks の
-# TYPECHECK）が v2 の `pnpm run typecheck` を回し、worker-rules はローカルで型検査を流さないと決めている（メモリ不足）。
+# backend は CI の PR の検査（pull-request-check-v2.yaml の typecheck）と hook-pr-local-checks の TYPECHECK が v2 の
+# `pnpm run typecheck` を回し、worker-rules はローカルで型検査を流さないと決めている（メモリ不足）。hook は Claude Code の
+# create-pr の後と、hook を経る gh pr ready の gate（今の head の検査記録を求める）で走る。Codex（hook が走らない）で作った
+# PR・GitHub の画面から Ready にした PR では、Ready の後の CI まで型検査が走らないことがある（残るリスク）。
 # 形を広げるときは、委ねる先が同じ形を回すことを確かめる（引数・置換・別のディレクトリは委ねる先が回していない）。
 # 外から変える口（設定ファイル・環境変数）は置かない（段 P の照合を弱める口を増やさない）
 CI_DELEGATED = {"standandforce/dresscode-backend": "v2"}
 DELEGATED_FIELD = "CI に委ねた"
-LOCK_WRAPPERS = ("heavy-lock.sh", "heavy-task-lock.sh")
-ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# 許す語は委ねる先（CI・hook）が回すときの語に限る。同名の別スクリプト・委ねる先が付けない環境変数は、委ねる先と
+# 違うものを回しうる。heavy-task-lock.sh は backend の v2 の script なので、cd v2 の後だけ
+HEAVY_LOCK = "~/.claude/scripts/heavy-lock.sh"
+LOCK_WRAPPERS = (HEAVY_LOCK, os.path.expanduser(HEAVY_LOCK))
+CD_LOCK_WRAPPERS = ("scripts/heavy-task-lock.sh",)
+# CI は CI=true の環境で、hook は設定の TYPECHECK=DRESSCODE_HEAVY_LOCK=0 pnpm run typecheck で回す
+DELEGATED_ENV = ("CI=true", "DRESSCODE_HEAVY_LOCK=0")
 
 
 def origin_slug(root):
@@ -359,6 +366,8 @@ def ci_delegated(cmd, workdir):
     try:
         lx = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
         lx.whitespace_split = True
+        # シェルの '#' は語の頭でだけコメントで、typecheck#x は別の script 名。捨てずに語に残し、形の照合で弾く
+        lx.commenters = ""
         words = list(lx)
     except ValueError:
         return False
@@ -376,9 +385,10 @@ def ci_delegated(cmd, workdir):
     if cd and parts[0] != ["cd", workdir]:
         return False
     last = parts[-1]
-    while last and ASSIGN.match(last[0]):
+    while last and last[0] in DELEGATED_ENV:
         last = last[1:]
-    if len(last) >= 2 and last[0] == "bash" and os.path.basename(last[1]) in LOCK_WRAPPERS:
+    wrappers = LOCK_WRAPPERS + (CD_LOCK_WRAPPERS if cd else ())
+    if len(last) >= 2 and last[0] == "bash" and last[1] in wrappers:
         last = last[2:]
         if last and last[0].startswith("-"):
             return False
@@ -442,6 +452,11 @@ def validate_append(a, root):
     for c in a.cmd:
         if not clean(c):
             die(2, "引数: --cmd が空")
+    # 節に書くときに改行は空白に潰れる。潰れて委ねる形になると、別のコマンド列が段 P で回されずに CI に委ねられる
+    workdir = delegable(root) if any(re.search(r"[\r\n]", c) for c in a.cmd + a.delegated) else None
+    for c in a.cmd + a.delegated:
+        if workdir and re.search(r"[\r\n]", c) and ci_delegated(norm_cmd(c), workdir):
+            die(2, "引数: 改行を含むコマンドは、節で空白に潰れて CI に委ねる形になる。1 行で書く（{}）".format(norm_cmd(c)))
     for c in a.claim:
         c2 = clean(c)
         if c2 == "なし":

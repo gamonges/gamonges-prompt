@@ -1500,6 +1500,57 @@ run_ci_delegated() {
     er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --no-cmd --claim "[Read] x" --unverified なし
     assert_rc "委ねない (j) --no-cmd だけ rc=2" 2
     assert_same_file "委ねない (j) ファイル不変" "$BASE/cid-i.before" tmp/report.md
+    # (k)・(l) check は委ねる repo と形を毎回判定し直す: append を通さず verify の節に「CI に委ねた」欄を差し込んでも、
+    # 委ねる repo でない（k）・委ねない形（l）なら欠けから外さない（append の拒否だけに頼らない）
+    local kl url cmdx
+    for kl in "k|git@github.com:other/dresscode-backend.git|$TC" "l|$BE_URL|cd v2 && pnpm run typecheck:watch"; do
+        IFS='|' read -r _ url cmdx <<<"$kl"
+        be_repo "$url" || return
+        er append --skill implement --artifact a.txt --cmd "$cmdx" --rc 0 --cmd "bash t.sh" --rc 0 --claim "[Read] x" --unverified なし
+        HD="$(git rev-parse HEAD)"; rng tmp/report.md
+        er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 --claim "[Read] x" --unverified なし
+        assert_rc "委ねない (${kl%%|*}) 前提 verify rc=0" 0
+        er check --verify
+        assert_has "委ねない (${kl%%|*}) 差し込む前の欠け" "$OUT" "段 P で回していないコマンドがある（${cmdx}）"
+        # 最後の節の「主張」の前に、CLI が書くのと同じ形の欄を差し込む（範囲の hash は節 1〜k だけなので崩れない）
+        "$PY" - tmp/report.md "$cmdx" <<'PYEOF'
+import sys
+p, c = sys.argv[1], sys.argv[2]
+t = open(p, encoding="utf-8").read()
+i = t.rindex("- 主張:")
+open(p, "w", encoding="utf-8").write(t[:i] + "- CI に委ねた:\n  - `" + c + "`\n" + t[i:])
+PYEOF
+        assert_has "委ねない (${kl%%|*}) 欄を差し込んだ" "$(cat tmp/report.md)" "- CI に委ねた:"
+        local flag
+        for flag in --verify --verify-pr; do
+            er check "$flag"
+            assert_rc "委ねない (${kl%%|*}) 差し込んだ欄 check $flag rc=1" 1
+            assert_has "委ねない (${kl%%|*}) 差し込んだ欄 check $flag の欠け" "$OUT" "段 P で回していないコマンドがある（${cmdx}）"
+            assert_not_has "委ねない (${kl%%|*}) 差し込んだ欄 check $flag 注記なし" "$ERR" "注記:"
+        done
+    done
+    # (m) 改行は保存で空白に潰れる。潰れて委ねる形になる改行入りの --cmd・--delegated は書かない（別のコマンド列が委ねる形に化けるため）
+    be_repo "$BE_URL" || return
+    be_impl
+    cp tmp/report.md "$BASE/cid-m.before"
+    local nl
+    for nl in $'cd v2 && pnpm run\ntypecheck' $'cd v2 && pnpm run\rtypecheck'; do
+        er append --skill implement --artifact a.txt --cmd "$nl" --rc 0 --claim "[Read] x" --unverified なし
+        assert_rc "委ねない (m) 改行で委ねる形に潰れる --cmd rc=2" 2
+        assert_has "委ねない (m) --cmd 理由の語" "$ERR" "引数: 改行"
+        assert_same_file "委ねない (m) --cmd ファイル不変" "$BASE/cid-m.before" tmp/report.md
+    done
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 \
+        --delegated $'cd v2 && pnpm run\ntypecheck' --claim "[Read] x" --unverified なし
+    assert_rc "委ねない (m) 改行で委ねる形に潰れる --delegated rc=2" 2
+    assert_has "委ねない (m) --delegated 理由の語" "$ERR" "引数: 改行"
+    assert_same_file "委ねない (m) --delegated ファイル不変" "$BASE/cid-m.before" tmp/report.md
+    # 潰れても委ねる形にならない改行入り・委ねない repo の改行入りは、今までどおり書ける
+    er append --skill implement --artifact a.txt --cmd $'bash t.sh\nbash u.sh' --rc 0 --claim "[Read] x" --unverified なし
+    assert_rc "委ねる形にならない改行入りは書ける rc=0" 0
+    be_repo "git@github.com:other/dresscode-backend.git" || return
+    er append --skill implement --artifact a.txt --cmd $'cd v2 && pnpm run\ntypecheck' --rc 0 --claim "[Read] x" --unverified なし
+    assert_rc "委ねない repo の改行入りは書ける rc=0" 0
 
     # ---------------------------------------------------- ci-delegated
     # implement・fix-lgtm-implement の委ねる形だけを、重複を除いて出す。review の節と範囲の外は出さない
@@ -1520,13 +1571,24 @@ run_ci_delegated() {
     # 形の境目: 委ねる形は 1 行ずつ出る。委ねない形は出ない
     local -a yes=('cd v2 && pnpm run typecheck' 'cd v2 && pnpm typecheck' 'pnpm --dir v2 run typecheck' 'pnpm -C v2 run typecheck'
         'cd v2 && DRESSCODE_HEAVY_LOCK=0 pnpm run typecheck' 'bash ~/.claude/scripts/heavy-lock.sh pnpm --dir v2 run typecheck'
-        'cd v2 && bash ~/.claude/scripts/heavy-lock.sh pnpm run typecheck' 'cd v2 && bash scripts/heavy-task-lock.sh pnpm run typecheck')
+        'cd v2 && bash ~/.claude/scripts/heavy-lock.sh pnpm run typecheck' 'cd v2 && bash scripts/heavy-task-lock.sh pnpm run typecheck'
+        'cd v2 && CI=true pnpm run typecheck' 'cd v2&&pnpm run typecheck' "cd v2 && bash $HOME/.claude/scripts/heavy-lock.sh pnpm run typecheck")
     local -a no=('pnpm run typecheck' 'cd v1 && pnpm run typecheck' 'pnpm --dir /x run typecheck' 'cd v2 && pnpm run typecheck:watch'
         'cd v2 && pnpm run typecheck:src' 'cd v2 && pnpm run typecheck --noEmit' 'cd v2 && pnpm run typecheck $(bash t.sh)'
         'cd v2 && pnpm run typecheck `bash t.sh`' 'cd v2 && X=$(bash t.sh) pnpm run typecheck' 'cd v2 && pnpm run typecheck && bash t.sh'
         'cd v2 && pnpm run typecheck | tail' 'cd v2 && pnpm run typecheck || true' 'cd v2 && cd v2 && pnpm run typecheck'
         'cd v2 && pnpm exec tsrs --noEmit -p tsconfig.typecheck.json' 'cd v2 && tsc --noEmit' 'cd v2 && pnpm exec vitest run src/typecheck.spec.ts'
-        'bash scripts/heavy-task-lock.sh --if-env X pnpm run typecheck' "cd 'v2 && pnpm run typecheck")
+        'bash scripts/heavy-task-lock.sh --if-env X pnpm run typecheck' "cd 'v2 && pnpm run typecheck"
+        'cd v2 && bash ~/.claude/scripts/heavy-lock.sh --if-env X pnpm run typecheck'
+        # 委ねる先が回す語だけ: '#' はコメントでなく語の一部・同名の別スクリプト・委ねる先が付けない環境変数
+        'cd v2 && pnpm run typecheck#x' 'cd v2 && pnpm run typecheck # c'
+        'cd v2 && bash /tmp/x/heavy-lock.sh pnpm run typecheck' 'cd v2 && bash x/scripts/heavy-task-lock.sh pnpm run typecheck'
+        'bash scripts/heavy-task-lock.sh pnpm --dir v2 run typecheck'
+        'cd v2 && NODE_OPTIONS=--max-old-space-size=1 pnpm run typecheck' 'cd v2 && DRESSCODE_HEAVY_LOCK=1 pnpm run typecheck'
+        # 区切り・引用・エスケープ・リダイレクト・パスの別の書き方
+        'cd v2 ; pnpm run typecheck' 'cd v2 && pnpm run typecheck &' 'cd v2 &&' '&& pnpm run typecheck'
+        'cd v2 && pnpm run "typecheck"' 'cd v2 && pnpm run type\check' 'cd v2 && pnpm run typecheck > /dev/null'
+        'cd v2 && pnpm run typecheck 2>&1' 'cd v2/ && pnpm run typecheck' 'pnpm --dir=v2 run typecheck')
     local -a args=()
     local c
     be_repo "$BE_URL" || return
@@ -1541,7 +1603,10 @@ run_ci_delegated() {
         er append --skill implement --artifact a.txt --cmd "$c" --rc 0 --claim "[Read] x" --unverified なし
         rng tmp/report.md
         er ci-delegated --range "$RK" --range-hash "$RH"
-        if [[ "$RC" == 0 && -z "$OUT" ]]; then pass "ci-delegated 委ねない形 $c"; else fail "ci-delegated 委ねない形 ${c}（rc=${RC}）: ${OUT:0:300}"; fi
+        # 報告は累積するので、前の入力の誤判定に引きずられないよう、出力にこの入力の行があるかで見る
+        # pass・fail は echo -e なので、名前の \ を重ねる（type\check の \c で出力が切れる）
+        local cn="${c//\\/\\\\}"
+        if [[ "$RC" == 0 ]] && ! grep -qxF -- "$c" <<<"$OUT"; then pass "ci-delegated 委ねない形 $cn"; else fail "ci-delegated 委ねない形 ${cn}（rc=${RC}）: ${OUT:0:300}"; fi
     done
     # 委ねる repo でない報告は空
     for u in "git@github.com:other/dresscode-backend.git" "git@github.com:standandforce/other.git" ""; do
