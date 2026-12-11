@@ -29,18 +29,23 @@ def cmd_card(args):
     return 0
 
 
-# 開いたページの html の sha-256 を、配っているサーバーから取り直して求める（127.0.0.1 は secure context）。
+# 撮るページそのもの（goto の応答の本文）の sha-256 を、対象の html の sha と照合する（127.0.0.1 は secure context）。
+# 取り直して照合すると、取り直すまでに配る中身が変わったとき、撮るページの取り違えを見逃す。
 # 別の id・別の作業ディレクトリを配っているサーバーを開いたら、撮らずに例外にする
 _SHOOT_HEAD = """async page => {
   const url = %(url)s;
   const sha = %(sha)s;
   const out = %(out)s;
 %(times)s  await page.setViewportSize({width: 1920, height: 1080});
-  await page.goto(url);
-  const got = await page.evaluate(async () => {
-    const b = await (await fetch(location.href)).arrayBuffer();
-    return [...new Uint8Array(await crypto.subtle.digest("SHA-256", b))].map(x => x.toString(16).padStart(2, "0")).join("");
-  });
+  const resp = await page.goto(url);
+  if (!resp || !resp.ok()) throw new Error("shoot: 応答が取れない（" + url + "）");
+  const body = (await resp.body()).toString("base64");
+  const got = await page.evaluate(async b64 => {
+    const s = atob(b64);
+    const u = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+    return [...new Uint8Array(await crypto.subtle.digest("SHA-256", u))].map(x => x.toString(16).padStart(2, "0")).join("");
+  }, body);
   if (got !== sha) throw new Error("shoot: 開いたページが対象の html でない（" + url + "）");
 """
 # 描画エンジンの解釈の誤り（python の検証の漏れ）は撮る前に、念のため撮った後にも読み直して例外にする
@@ -107,6 +112,11 @@ def cmd_shoot(args):
     return 0
 
 
+def _frames_ok(names, n):
+    """コマの名前がちょうど 00000.jpg からの n 枚か。%05d は 100000 から 6 桁になり文字列の順が数値の順と食い違うので、集合で比べる。"""
+    return len(names) == n and set(names) == {"%05d.jpg" % i for i in range(n)}
+
+
 def cmd_encode(args):
     ctx = rv.load_ctx(args.dir, args.profile)
     sc = next((s for s in ctx.scenes if s["id"] == args.id), None)
@@ -117,12 +127,11 @@ def cmd_encode(args):
     cards = os.path.join(ctx.dir, "cards")
     frames = os.path.join(cards, sc["id"] + ".frames")
     n = rv.motion_frames(sc["card"])
-    want = ["%05d.jpg" % i for i in range(n)]
-    got = sorted(x for x in os.listdir(frames) if x.endswith(".jpg")) if os.path.isdir(frames) else []
+    got = [x for x in os.listdir(frames) if x.endswith(".jpg")] if os.path.isdir(frames) else []
     # 足りないまま mp4 にすると短い映像が黙って記録され、尺が縮む
-    if got != want:
-        raise rv.RvError("コマが %d 枚（期待 %d 枚・00000.jpg〜%s の連番）: %s。begin から撮り直す"
-                         % (len(got), n, want[-1], frames))
+    if not _frames_ok(got, n):
+        raise rv.RvError("コマが %d 枚（期待 %d 枚・00000.jpg〜%05d.jpg の連番）: %s。begin から撮り直す"
+                         % (len(got), n, n - 1, frames))
     if not shutil.which("ffmpeg"):
         raise rv.fail_ext("ffmpeg が PATH に無い（導入の案内は recording.md）")
     out = os.path.join(cards, rv.card_name(sc))

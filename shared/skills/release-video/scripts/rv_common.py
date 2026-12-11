@@ -310,10 +310,17 @@ STEP_KEYS = {
 }
 TEXT_TARGETS = ("kicker", "sub", "lines")
 FPS = 30
+# 動きの終わり（at + dur）の上限。seconds より長い動きは止めないが、桁違いの値で数千万コマを撮らない（600 秒 = 18001 コマ）
+MAX_MOTION_SECONDS = 600
 
 
 def _finite(v):
-    return _num(v) and math.isfinite(v)
+    if not _num(v):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:  # float にできない巨大な int（10**309 など）
+        return False
 
 
 def _cell_pos(v):
@@ -369,7 +376,7 @@ def _validate_card(card, w):
             _unknown(e, ["id", "from", "to"], ew)
             eid = _diagram_id(e.get("id"), ew, nodes, edges)
             for k in ("from", "to"):
-                if e.get(k) not in nodes:
+                if not isinstance(e.get(k), str) or e[k] not in nodes:
                     raise RvError("%s.%s: 端点の箱が無い（%r）" % (ew, k, e.get(k)))
             if e["from"] == e["to"]:
                 raise RvError("%s.to: from と同じ箱を指している" % ew)
@@ -409,20 +416,22 @@ def _validate_steps(card, w, nodes, edges):
         if not isinstance(st, dict):
             raise RvError("%s: オブジェクトでない" % sw)
         do = st.get("do")
-        if do not in STEP_KEYS:
+        if not isinstance(do, str) or do not in STEP_KEYS:
             raise RvError("%s.do: 未知の語 %r（%s のどれか）" % (sw, do, "・".join(sorted(STEP_KEYS))))
         _unknown(st, ("do", "id", "at", "dur") + STEP_KEYS[do], sw)
         at, dur = st.get("at"), st.get("dur")
         if not _num(at) or at < 0:
             raise RvError("%s.at: 0 以上の数でない" % sw)
-        if not math.isfinite(at):
+        if not _finite(at):
             raise RvError("%s.at: 有限の数でない" % sw)
         if not _num(dur) or not dur > 0:
-            if _num(dur) and math.isnan(dur):
+            if isinstance(dur, float) and math.isnan(dur):
                 raise RvError("%s.dur: 有限の数でない" % sw)
             raise RvError("%s.dur: 正の数でない" % sw)
-        if not math.isfinite(dur) or not math.isfinite((at + dur) * FPS):
+        if not _finite(dur) or not _finite((at + dur) * FPS):
             raise RvError("%s.dur: 終わり（at + dur）のコマ数が有限の数でない" % sw)
+        if at + dur > MAX_MOTION_SECONDS:
+            raise RvError("%s.dur: 終わり（at + dur）が上限の %d 秒を超える" % (sw, MAX_MOTION_SECONDS))
         tid = st.get("id")
         if do == "flow":
             ids = tid if isinstance(tid, list) else [tid]
@@ -431,7 +440,7 @@ def _validate_steps(card, w, nodes, edges):
             _str_field(st, "label", sw)
             continue
         if do in ("move", "text"):
-            if tid not in nodes:
+            if not isinstance(tid, str) or tid not in nodes:
                 raise RvError("%s.id: %s の対象は箱だけ（%r）" % (sw, do, tid))
         elif not (isinstance(tid, str) and (tid in texts or tid in nodes or tid in edges)):
             raise RvError("%s.id: 対象が無い（%r）" % (sw, tid))
@@ -615,6 +624,14 @@ DIAGRAM_CSS = (
 )
 
 
+# 描画エンジンが本文に当てる emph の拡大は、文字の幅の中央を起点にする（左端を起点にすると、幅いっぱい（1600px）の本文の右端が
+# 1.12 倍で画面の外へ出る。要素が行の幅いっぱいのまま中央を起点にすると、短い見出しが拡大のたびに左へずれる）。
+# align-self で幅を文字に縮めても、折り返しの位置と左端は変わらない。
+# 行の span は inline だと transform が効かないので inline-block にする（各行は <br> の直後から始まるので、折り返しは inline のときと同じ）
+TEXT_CSS = (".k,.m,.s{align-self:flex-start}"
+            ".k,.m,.s,[data-rv^=\"lines.\"]{transform-origin:center}[data-rv^=\"lines.\"]{display:inline-block}")
+
+
 def _json_for_script(obj):
     """<script> の中に置く JSON。< > & を JSON のエスケープ列にする（</script> で閉じない・JS も JSON も元の文字として読む）。
     U+2028・U+2029 は ensure_ascii で同じ形になる。置換先は chr(92) で組む（ソースのエスケープ列が文字に化けないため）"""
@@ -634,7 +651,7 @@ def _engine_block(ctx, scene):
     engine = read_ref("card-engine.js")
     if "</script" in engine.lower():
         raise RvError("reference/card-engine.js に </script がある（雛形が壊れている）")
-    style = "<style>%s</style>" % DIAGRAM_CSS if has_diagram(scene) else ""
+    style = "<style>%s%s</style>" % (TEXT_CSS, DIAGRAM_CSS if has_diagram(scene) else "")
     return "%s<script>window.__rvCard = %s;</script><script>%s</script>" % (style, _json_for_script(cfg), engine)
 
 

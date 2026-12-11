@@ -463,6 +463,17 @@ suite_scenes() {
   bad_card "矢印の両端が同じ箱" 'c["edges"][0]["to"] = "form"' 'edges[0].to' '同じ箱'
   bad_card "nodes が無いのに edges がある" 'del c["nodes"]; del c["grid"]; c["steps"] = [s for s in c["steps"] if s["id"] in ("kicker", "lines.1")]' 'card.edges' 'nodes があるときだけ'
   bad_card "カードの未知のキーは今のまま誤り" 'c["arrows"] = []' 'card' "未知のキー 'arrows'"
+  # regression: hashable でない値・float にできない巨大な int で traceback にせず、場所つきの 1 行で止める
+  bad_card "矢印の端点が配列" 'c["edges"][0]["from"] = ["form"]' 'edges[0].from' '箱が無い'
+  bad_card "text の対象が配列" 'c["steps"][9]["id"] = ["route"]' 'steps[9].id' '箱だけ'
+  bad_card "move の対象がオブジェクト" 'c["steps"].append({"do": "move", "id": {"a": 1}, "at": 0, "dur": 1, "to": [0, 0]})' 'steps[10].id' '箱だけ'
+  bad_card "do が配列" 'c["steps"][0]["do"] = ["show"]' 'steps[0].do' '未知の語'
+  bad_card "at が float にできない巨大な整数" 'c["steps"][0]["at"] = 10**309' 'steps[0].at' '有限'
+  bad_card "dur が float にできない巨大な整数" 'c["steps"][0]["dur"] = 10**309' 'steps[0].dur' '有限'
+  bad_card "終わりのコマ数だけが float にできない巨大な整数" 'c["steps"][0]["at"] = 10**308; c["steps"][0]["dur"] = 1' 'steps[0].dur' '有限'
+  bad_card "箱の at が float にできない巨大な整数" 'c["nodes"][0]["at"] = [10**309, 0]' 'nodes[0].at' '番地'
+  # 動きの終わり（at + dur）の上限 600 秒（桁違いの値で数千万コマを撮らない）
+  bad_card "動きの終わりが上限（600 秒）を超える" 'c["steps"][-1]["dur"] = 600' 'steps[9].dur' '600 秒'
   # 止めない側: 格子の外の箱・長いラベル・seconds より長い動き・図だけで steps 無し・nodes の無い grid
   ok_card() { # 名前 python の文
     new_dir; cp "$FIX_MOTION" "$D/scenes.json"
@@ -477,6 +488,8 @@ suite_scenes() {
   ok_card "nodes の無い grid（害が無い）" 'del c["nodes"]; del c["edges"]; c["steps"] = [s for s in c["steps"] if s["id"] in ("kicker", "lines.1")]'
   ok_card "flow の対象が矢印の id 1 つ（配列でない）・label なし" 'c["steps"][7]["id"] = "e1"; del c["steps"][7]["label"]'
   ok_card "lines（本文の全体）を対象にする" 'c["steps"][1]["id"] = "lines"'
+  ok_card "動きの終わりがちょうど上限の 600 秒" 'c["steps"][-1]["at"] = 0; c["steps"][-1]["dur"] = 600'
+  ok_card "箱と矢印の id が Object.prototype のキーの名前" 'c["nodes"][0]["id"] = "constructor"; c["edges"][0]["from"] = "constructor"; c["edges"][0]["id"] = "valueOf"; c["steps"][2]["id"] = "constructor"; c["steps"][3]["id"] = "valueOf"; c["steps"][7]["id"] = ["valueOf", "e2"]'
   # JSON の構文エラーと、ファイルが無い
   new_dir; printf '{"version": 1,}' > "$D/scenes.json"
   sc scenes.py validate --dir "$D"
@@ -1866,6 +1879,18 @@ suite_motion_stage() {
       fail "encode: ${c} rc=${rc} $(head -c 200 "$W/err") $(ls "$D/cards" | tr '\n' ' ')"
     fi
   done
+  # regression: 連番の検査は名前の集合で比べる（%05d は 100000 から 6 桁になり、文字列の並べ替えは数値の順と食い違う）。
+  # CLI からは動きの上限（600 秒・18001 コマ）で届かないので、検査の関数を直に呼ぶ
+  "$PY" - "$S" > "$W/frames_ok.out" 2>&1 <<'PY2'
+import sys
+sys.path.insert(0, sys.argv[1])
+import render
+n = 100001
+names = ["%05d.jpg" % i for i in range(n)]
+print(render._frames_ok(list(reversed(names)), n), render._frames_ok(names[:-1], n),
+      render._frames_ok(names + ["%05d.jpg" % n], n), render._frames_ok(names[:-1] + ["x.jpg"], n))
+PY2
+  [ "$(cat "$W/frames_ok.out")" = "True False False False" ] && pass "encode: 連番の検査は 100001 コマ（6 桁の番号）でも揃っていれば通し、欠け・余り・別の名前は通さない" || fail "encode: 6 桁の連番 $(head -c 300 "$W/frames_ok.out")"
   # コマのディレクトリが無い → exit 1
   rm -rf "$D/cards/3.frames"
   sc render.py encode --dir "$D" --id 3
@@ -1897,6 +1922,21 @@ suite_motion_stage() {
     fail "begin(動く): rc=${rc} $(ls -A "$D/cards" | tr '\n' ' ')"
   fi
   [ "$(H get "$D/cards/manifest.json" 'd["3"]["file"]')" = "3.mp4" ] && pass "begin(動く): manifest の項目は消さない" || fail "begin(動く): manifest $(cat "$D/cards/manifest.json")"
+  # regression: 古いコマを消せなければ、成功を表示せず exit 1 で止め、控えを書かない（書き込めない下位のディレクトリで削除を失敗させる）
+  rm -f "$D/cards/3.meta"
+  if [ "$(id -u)" = "0" ]; then
+    skip "begin(動く): root では書き込めないディレクトリの中も消せるので、削除の失敗を作れない"
+  else
+    mkdir -p "$D/cards/3.frames/sub"; printf 'f' > "$D/cards/3.frames/sub/00000.jpg"; chmod 555 "$D/cards/3.frames/sub"
+    sc scenes.py begin --dir "$D" --stage cards --id 3
+    chmod 755 "$D/cards/3.frames/sub"
+    if [ "$rc" -eq 1 ] && grep -qF '消せない' "$W/err" && [ "$(grep -c . "$W/err")" -eq 1 ] && [ ! -e "$D/cards/3.meta" ]; then
+      pass "begin(動く): 古いコマを消せなければ exit 1・「消せない」の 1 行で止め、控えを書かない"
+    else
+      fail "begin(動く): コマを消せない rc=${rc} $(head -c 200 "$W/err") meta=$(ls "$D/cards" | tr '\n' ' ')"
+    fi
+  fi
+  rm -rf "$D/cards/3.frames"
 
   # --- mark: 動くカードの mp4 → file: 3.mp4・duration（ffprobe）。1920x1080 でなければ exit 1。png だけなら素材が無い
   new_dir; cp "$FIX_MOTION" "$D/scenes.json"
@@ -2243,12 +2283,47 @@ for i, l in enumerate(lines):
 sys.exit(1)
 PY
 
+ONESHOT="$BASE/oneshot_server.py"
+cat > "$ONESHOT" <<'PY'
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+# oneshot_server.py <port> <1 回目の html> <2 回目以降の html> <log>: /3.html の 1 回目だけ別の html を返す。no-store でキャッシュさせない
+port, first, rest, log = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+hits = [0]
+
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/3.html":
+            hits[0] += 1
+            open(log, "a").write("GET /3.html\n")
+            body = open(first if hits[0] == 1 else rest, "rb").read()
+        elif self.path == "/ping":
+            body = b"ok"
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+
 real_browser_suite() {
   if ! command -v playwright-cli >/dev/null 2>&1; then
     skip "ブラウザ(実物): playwright-cli が無いので描画エンジンを確かめていない"
     return
   fi
-  local SES PORT PORT2 r
+  local SES PORT PORT2 PORT3 r
   SES="rvtest-$(basename "$REPO_ROOT")-$$"
   new_dir; cp "$FIX_MOTION" "$D/scenes.json"
   "$HPY" - "$D/scenes.json" <<'PY'
@@ -2272,6 +2347,19 @@ card("8", grid=g, nodes=[{"id": "x", "label": long, "at": [1, 1]}], steps=[{"do"
 card("9", grid=g, nodes=[{"id": "x", "label": long, "at": [1, 1]}])
 # 10: script を抜けようとするラベル（静止の図）
 card("10", grid=g, nodes=[{"id": "x", "label": "</script><b>&", "at": [1, 1]}])
+# 11: id が Object.prototype のキーの名前の箱・矢印（show を持たないので最初から見える）
+card("11", grid=g, nodes=[{"id": "constructor", "label": "C", "at": [0, 0]}, {"id": "toString", "label": "T", "at": [2, 0]},
+                          {"id": "x", "label": "X", "at": [1, 1]}],
+     edges=[{"id": "valueOf", "from": "constructor", "to": "toString"}],
+     steps=[{"do": "show", "id": "x", "at": 0, "dur": 0.5}])
+# 12: flow が最後の step（最後のコマは flow の終わりちょうど）
+card("12", grid=g, nodes=[{"id": "a", "label": "A", "at": [0, 0]}, {"id": "b", "label": "B", "at": [2, 0]}],
+     edges=[{"id": "ab", "from": "a", "to": "b"}],
+     steps=[{"do": "flow", "id": "ab", "at": 0, "dur": 1}])
+# 13: emph を本文（kicker・lines.1）・矢印・箱に当てる
+card("13", kicker="見出し", grid=g, nodes=[{"id": "a", "label": "A", "at": [0, 0]}, {"id": "b", "label": "B", "at": [2, 0]}],
+     edges=[{"id": "ab", "from": "a", "to": "b"}],
+     steps=[{"do": "emph", "id": i, "at": 0, "dur": 1} for i in ("kicker", "lines.1", "ab", "b")])
 json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False)
 PY
   sc scenes.py validate --dir "$D"
@@ -2286,6 +2374,7 @@ PY
   H mut "$D2/scenes.json" 'd["scenes"][1]["card"]["kicker"] = "別の作業ディレクトリ"'
   sc render.py card --dir "$D2"
   PORT2="$(closed_port)"
+  PORT3="$(closed_port)"
   "$HPY" -m http.server --bind 127.0.0.1 --directory "$D2/cards" "$PORT2" > /dev/null 2>&1 &
   echo "$!" >> "$SERVER_PIDFILE"
   "$HPY" - "$PORT" "$PORT2" <<'PY'
@@ -2389,10 +2478,11 @@ PY
     [5.3, \"document.querySelector('[data-rv=team]').style.borderColor\"], [5.9, \"document.querySelector('[data-rv=team]').style.borderColor\"],
     [5.0, \"document.querySelector('[data-rv=route] .rv-l').textContent\"], [6.2, \"document.querySelector('[data-rv=route] .rv-l').textContent\"],
     [3.4, \"(() => { const c = document.querySelectorAll('circle')[0], l = document.querySelector('[data-rv=e1] line'); return [c.getAttribute('cx') - l.getAttribute('x1'), c.getAttribute('cy') - l.getAttribute('y1')].map(v => Math.round(v)).join(',') + ':' + c.parentNode.style.opacity; })()\"],
-    [5.4, \"(() => { const c = document.querySelectorAll('circle')[0], tip = document.querySelector('[data-rv=e2] polygon').getAttribute('points').split(' ')[0].split(','); return [c.getAttribute('cx') - tip[0], c.getAttribute('cy') - tip[1]].map(v => Math.round(v)).join(',') + ':' + c.parentNode.style.opacity; })()\"],
+    [5.39, \"(() => { const c = document.querySelectorAll('circle')[0], tip = document.querySelector('[data-rv=e2] polygon').getAttribute('points').split(' ')[0].split(','); return [c.getAttribute('cx') - tip[0], c.getAttribute('cy') - tip[1]].map(v => Math.round(v)).join(',') + ':' + c.parentNode.style.opacity; })()\"],
+    [5.4, \"document.querySelectorAll('circle')[0].parentNode.style.opacity\"],
     [5.5, \"document.querySelectorAll('circle')[0].parentNode.style.opacity\"]]"
-  if [ "$(cat "$W/res")" = '["0", "1", "rgb(95, 211, 230)", "rgb(255, 209, 102)", "振り分け", "振り分け済み", "0,0:1", "0,0:1", "0"]' ]; then
-    pass "ブラウザ(実物): show（form が t=1.1 で 0・1.6 で 1）・emph（team の枠が 5.9 で強調色）・text（route が 6.2 で「振り分け済み」）・flow（点が 3.4 で e1 の始点・5.4 で e2 の終点、終わった後は消える）"
+  if [ "$(cat "$W/res")" = '["0", "1", "rgb(95, 211, 230)", "rgb(255, 209, 102)", "振り分け", "振り分け済み", "0,0:1", "0,0:1", "0", "0"]' ]; then
+    pass "ブラウザ(実物): show（form が t=1.1 で 0・1.6 で 1）・emph（team の枠が 5.9 で強調色）・text（route が 6.2 で「振り分け済み」）・flow（点が 3.4 で e1 の始点・5.39 で e2 の終点、終わりの 5.4 ちょうどとその後は消える）"
   else
     fail "ブラウザ(実物): 6 語(例のカード) $(cat "$W/res") $(grep -A2 '### Error' "$W/pc.out" | head -c 300)"
   fi
@@ -2406,6 +2496,24 @@ PY
   else
     fail "ブラウザ(実物): move・hide $(cat "$W/res") $(grep -A2 '### Error' "$W/pc.out" | head -c 300)"
   fi
+  # regression: 配列の flow は継ぎ目で飛ばない。例のカードの経路（e1 480〜840・箱 route の中・e2 1080〜1440、全長 960px）を 2 秒で進むので、
+  # easeInOutCubic の最大の傾き 3 で 1440px/秒・0.05 秒で 72px。継ぎ目で箱の幅（240px）を一度に飛ぶと 100px を超える
+  probe 3 "$("$HPY" -c 'import json; print(json.dumps([[round(3.4 + 0.05 * i, 2), "Number(document.querySelectorAll(\"circle\")[0].getAttribute(\"cx\"))"] for i in range(40)]))')"
+  if "$HPY" -c 'import json,sys; v=[float(x) for x in json.load(open(sys.argv[1]))]; d=max(abs(b-a) for a,b in zip(v,v[1:])); print(round(d, 1)); sys.exit(0 if len(v)==40 and d < 100 and v[-1] > 1400 else 1)' "$W/res" > "$W/flowd" 2>&1; then
+    pass "ブラウザ(実物): 配列の flow は継ぎ目で飛ばない（0.05 秒ごとの点の移動の最大 $(cat "$W/flowd")px < 100px）"
+  else
+    fail "ブラウザ(実物): flow の継ぎ目 最大の移動=$(head -c 200 "$W/flowd") $(head -c 300 "$W/res")"
+  fi
+  # regression: flow が最後の step のとき、最後のコマ（終わりちょうど）に点を残さない
+  probe 12 "[[0.5, \"document.querySelectorAll('circle')[0].parentNode.style.opacity\"], [1.0, \"document.querySelectorAll('circle')[0].parentNode.style.opacity\"]]"
+  [ "$(cat "$W/res")" = '["1", "0"]' ] && pass "ブラウザ(実物): flow が最後の step でも、最後のコマ（終わりちょうど）では点が消える" || fail "ブラウザ(実物): flow の最後のコマ $(cat "$W/res")"
+  # regression: id が Object.prototype のキーの名前でも、show の無い箱・矢印は最初から見える
+  probe 11 "[[0, \"document.querySelector('[data-rv=constructor]').style.opacity\"], [0, \"document.querySelector('[data-rv=toString]').style.opacity\"], [0, \"document.querySelector('g[data-rv=valueOf]').style.opacity\"], [0, \"document.querySelector('[data-rv=x]').style.opacity\"]]"
+  [ "$(cat "$W/res")" = '["1", "1", "1", "0"]' ] && pass "ブラウザ(実物): id が constructor・toString・valueOf の箱・矢印も、show が無ければ最初から見える（show のある x は 0）" || fail "ブラウザ(実物): 継承のキーの id $(cat "$W/res") $(grep -A2 '### Error' "$W/pc.out" | head -c 300)"
+  # regression: emph はすべての対象を拡大する（拡大率 1 + 0.12 × パルス。t=0.5 が頂点）。矢印の先は拡大した箱の縁（b の中心 x 1160 − 120 × 1.12 = 1025.6）
+  q13="[document.querySelector('[data-rv=kicker]').style.transform, document.querySelectorAll('.m span')[0].style.transform, Math.round(Number(document.querySelector('[data-rv=ab] line').getAttribute('stroke-width')) * 100) / 100, Math.round(Number(document.querySelector('[data-rv=ab] polygon').getAttribute('points').split(' ')[0].split(',')[0])), document.querySelector('[data-rv=b]').style.transform, document.querySelector('[data-rv=kicker]').style.color].join('|')"
+  probe 13 "[[0.5, \"$q13\"], [1, \"$q13\"]]"
+  [ "$(cat "$W/res")" = '["scale(1.12)|scale(1.12)|6.72|1026|translate(1040px, 515px) scale(1.12)|rgb(255, 209, 102)", "scale(1)|scale(1)|6|1040|translate(1040px, 515px) scale(1)|rgb(255, 209, 102)"]' ] && pass "ブラウザ(実物): emph は本文・矢印・箱を t=0.5 で 1.12 倍にし（矢印の先は拡大した箱の縁）、終わった後は 1 倍に戻って強調色のまま" || fail "ブラウザ(実物): emph の拡大 $(cat "$W/res") $(grep -A2 '### Error' "$W/pc.out" | head -c 300)"
   # 終了 0.01 + 1.0 秒の hide: 最後のコマの時刻（at + dur そのもの）で不透明度 0（完了した絵）
   probe 7 "[[$("$HPY" -c 'print(repr(0.01 + 1.0))'), \"document.querySelector('[data-rv=a]').style.opacity\"]]"
   [ "$(cat "$W/res")" = '["0"]' ] && pass "ブラウザ(実物): 終了が 30fps の境目に乗らない（1.01 秒）hide も、最後のコマの時刻で完了した絵（不透明度 0）" || fail "ブラウザ(実物): 最後のコマ $(cat "$W/res")"
@@ -2429,10 +2537,42 @@ PY
 
   # (6) 別の作業ディレクトリを配るサーバーの port を渡すと、run-code が ### Error で失敗し、コマを 1 枚も撮らない
   shoot_run 3 "$PORT2"
-  if grep -q '^### Error' "$W/pc.out" && [ -z "$(ls -A "$D/cards/3.frames" 2>/dev/null)" ]; then
-    pass "ブラウザ(実物): 開いたページが対象の html でなければ（別の作業ディレクトリのサーバー）### Error で止まり、コマを撮らない"
+  if grep -q '^### Error' "$W/pc.out" && grep -qF '対象の html でない' "$W/pc.out" && [ -z "$(ls -A "$D/cards/3.frames" 2>/dev/null)" ]; then
+    pass "ブラウザ(実物): 開いたページが対象の html でなければ（別の作業ディレクトリのサーバー）### Error（対象の html でない）で止まり、コマを撮らない"
   else
     fail "ブラウザ(実物): 取り違え r=${r} $(head -c 300 "$W/pc.out") frames=$(ls "$D/cards/3.frames" 2>/dev/null | wc -l)"
+  fi
+  # regression: 1 回目の要求だけ別の html を返すサーバー（no-store。取り直しはキャッシュでなくサーバーに届き、正しい html を受ける）。
+  # 撮るページそのもの（goto の応答）を照合しないと、取り直しが正しいので取り違えたページを撮ってしまう
+  : > "$W/oneshot.log"
+  "$HPY" "$ONESHOT" "$PORT3" "$D2/cards/3.html" "$D/cards/3.html" "$W/oneshot.log" > /dev/null 2>&1 &
+  echo "$!" >> "$SERVER_PIDFILE"
+  "$HPY" -c 'import sys, time, urllib.request
+for _ in range(100):
+    try:
+        urllib.request.urlopen("http://127.0.0.1:%s/ping" % sys.argv[1], timeout=1).read()
+        break
+    except Exception:
+        time.sleep(0.1)' "$PORT3"
+  shoot_run 3 "$PORT3"
+  if grep -q '^### Error' "$W/pc.out" && grep -qF '対象の html でない' "$W/pc.out" && [ -z "$(ls -A "$D/cards/3.frames" 2>/dev/null)" ]; then
+    pass "ブラウザ(実物): 1 回目だけ別の html を配るサーバーでも、撮るページそのものを照合して ### Error（対象の html でない）で止まり、コマを撮らない"
+  else
+    fail "ブラウザ(実物): 1 回だけの取り違え r=${r} 要求 $(grep -c . "$W/oneshot.log") 回 $(head -c 300 "$W/pc.out") frames=$(ls "$D/cards/3.frames" 2>/dev/null | wc -l)"
+  fi
+  # goto の応答が 404（撮影の JS を作った後に html が無くなった）なら、### Error（応答が取れない）で止まり、コマを撮らない
+  sc scenes.py begin --dir "$D" --stage cards --id 3
+  sc render.py shoot --dir "$D" --id 3 --port "$PORT"
+  local sr=$rc
+  if [ "$sr" -eq 0 ]; then
+    mv "$D/cards/3.html" "$W/3.html.away"
+    pc run-code --filename "$(cat "$W/out")"
+    mv "$W/3.html.away" "$D/cards/3.html"
+  fi
+  if [ "$sr" -eq 0 ] && grep -q '^### Error' "$W/pc.out" && grep -qF '応答が取れない' "$W/pc.out" && [ -z "$(ls -A "$D/cards/3.frames" 2>/dev/null)" ]; then
+    pass "ブラウザ(実物): goto の応答が 404 なら ### Error（応答が取れない）で止まり、コマを撮らない"
+  else
+    fail "ブラウザ(実物): goto の応答が取れない shoot=${sr} r=${r} $(head -c 300 "$W/pc.out") frames=$(ls "$D/cards/3.frames" 2>/dev/null | wc -l)"
   fi
   # (7) 静止の図の png は 1920x1080 で、mark が通る
   shoot_run 9

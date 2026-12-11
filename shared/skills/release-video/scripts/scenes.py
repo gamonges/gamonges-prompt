@@ -128,7 +128,12 @@ def cmd_begin(args):
         # 種類が変わった後の別の形の素材・撮影の JS も消す（コマは撮り直しの途中のものが encode に混ざらないよう消す）
         base = os.path.join(ctx.dir, "cards", sc["id"])
         olds += [base + ".png", base + ".mp4", base + ".shoot.js"]
-        _remove_tree(base + ".frames")
+        frames = base + ".frames"
+        if os.path.isdir(frames):
+            try:
+                shutil.rmtree(frames)
+            except OSError as e:
+                raise rv.RvError("古いコマを消せない: %s（%s）" % (frames, e.strerror or e))
     for p in olds:
         if os.path.exists(p):
             os.unlink(p)
@@ -159,9 +164,12 @@ def cmd_mark(args):
         raise rv.RvError("素材が 0 バイト: %s" % name)
     motion = stage == "cards" and rv.is_motion(sc)
     if stage == "cards":
-        size = rv.probe_size(path) if motion else rv.png_size(path)
-        if size is None:
-            raise rv.RvError("PNG でない: %s" % name)
+        if motion:
+            size = rv.probe_size(path)  # 読めなければ probe_size が exit 3 にする
+        else:
+            size = rv.png_size(path)
+            if size is None:
+                raise rv.RvError("PNG でない: %s" % name)
         if size != (1920, 1080):
             raise rv.RvError("大きさが %dx%d（1920x1080 でない）: %s" % (size[0], size[1], name))
     entry = {"sha": sha, "file": name, "content": rv.file_sha(path)}

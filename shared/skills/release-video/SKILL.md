@@ -63,7 +63,7 @@ disable-model-invocation: true
 
 カードは 3 種類（`reference/script-format.md` の「動くカード・図」）: 今の静止カード（png 1 枚）・静止の図（`nodes` あり・`steps` 無し。png 1 枚）・動くカード（`steps` あり。1/30 秒ごとのコマを撮って mp4）。どれも同じ手順で撮る。
 
-1. `python3 $S/render.py card --dir <dir>` で `cards/<id>.html` を作る。各カードの撮影の前に `python3 $S/scenes.py begin --dir <dir> --stage cards --id <id>` を通す（古い png・mp4・コマ・撮影の JS を消し、作る直前の入力を控える）。begin の後に `render.py card` を流し直したら、その id は begin からやり直す（mark が html の違いで止まる）
+1. `python3 $S/render.py card --dir <dir>` で `cards/<id>.html` を作る。各カードの撮影の前に `python3 $S/scenes.py begin --dir <dir> --stage cards --id <id>` を通す（古い png・mp4・コマ・撮影の JS を消し、作る直前の入力を控える。古いコマを消せなければ exit 1 で止まり、撮らない）。begin の後に `render.py card` を流し直したら、その id は begin からやり直す（mark が html の違いで止まる）
 2. `python3 -m http.server --bind 127.0.0.1 --directory <cards の絶対パス> <空いた port>` をバックグラウンドで起動する（`file:` では白紙になる）
 3. `playwright-cli -s=<cards 用の session> open`（headless。`--headed` を付けない。未起動の session への操作は拒否されるので先に開く）
 4. カードごとに、撮る JS を書いてから run-code に渡す（URL・パス・sha・コマの時刻は shoot が JSON で埋める。JS を手で書かない）:
@@ -73,11 +73,11 @@ disable-model-invocation: true
    playwright-cli -s=<cards 用の session> run-code --filename "$js"
    ```
 
-   終了コードが 0 以外か、出力に `### Error` の見出しがあれば失敗として扱い、mark せずに begin からやり直す（JS の例外は exit 0 で返る。`reference/recording.md` 節 2）。開いたページが対象の html でない（別の id・別の作業ディレクトリを配るサーバーの port を渡した）ときと、描画エンジンが台本を解釈できないときも `### Error` で止まり、撮らない
+   終了コードが 0 以外か、出力に `### Error` の見出しがあれば失敗として扱い、mark せずに begin からやり直す（JS の例外は exit 0 で返る。`reference/recording.md` 節 2）。開いたページ（goto の応答の本文）が対象の html でない（別の id・別の作業ディレクトリを配るサーバーの port を渡した）ときと、描画エンジンが台本を解釈できないときも `### Error` で止まり、撮らない
 5. 出力の `### Result` の `warnings`（ラベルを「…」で切った・点のラベルが入らない・箱の重なり・格子の外・本文と図の重なり）を、そのまま利用者に見せる。止めない（動くカード・静止の図のどちらも）
 6. 動くカード: `cards/<id>.frames/` の先頭・真ん中・最後のコマ（`00000.jpg`・中ほど・最後）を Read で確かめてから、`python3 $S/render.py encode --dir <dir> --id <id>` で `cards/<id>.mp4` にする（コマの数・番号が `steps` の長さと合わなければ exit 1 でコマを残す。成功するとコマを消す）
 7. 静止カード・静止の図: 撮った png を Read で確かめる（白紙でない・文字が切れていない）
-8. 問題が無いカードだけ `python3 $S/scenes.py mark --dir <dir> --stage cards --id <id>` で記録する（begin を通した 1920×1080 の PNG、動くカードは 1920×1080 の mp4 だけを受け付け、mp4 は長さも記録する。成功すると begin の控えを消す）
+8. 問題が無いカードだけ `python3 $S/scenes.py mark --dir <dir> --stage cards --id <id>` で記録する（begin を通した 1920×1080 の PNG、動くカードは 1920×1080 の mp4 だけを受け付け、mp4 は長さも記録する。mp4 が読めなければ exit 3。成功すると begin の控えを消す）
 9. 成功でも失敗でも、`-s=<cards 用> close` とサーバの停止を行う
 
 撮影の時間の目安: 動くカードは 1 コマ約 39ms（jpeg。試作で 1 回測った値）で、10 秒の動きなら 301 コマ・約 12 秒。長いカードも区切らず 1 回の run-code で撮る（区切ると境目で絵が変わることがある）。

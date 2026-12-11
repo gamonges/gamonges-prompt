@@ -43,12 +43,13 @@
     RV.warnings.push(C.id + msg);
   }
 
-  var nodes = {}; // id → {def, el, label}
-  var edges = {}; // id → {def, line, head}
-  var texts = {}; // id → 要素（kicker・sub・lines・lines.<n>）
+  // id を鍵にする辞書は継承なしで作る（{} だと constructor・toString などの id が継承のプロパティに当たる）
+  var nodes = Object.create(null); // id → {def, el, label}
+  var edges = Object.create(null); // id → {def, line, head}
+  var texts = Object.create(null); // id → 要素（kicker・sub・lines・lines.<n>）
   var flows = []; // {st, ids, dot, text}
   var steps = [];
-  var hasShow = {};
+  var hasShow = Object.create(null);
 
   function setup() {
     if (!C || typeof C !== "object") {
@@ -97,7 +98,7 @@
       lab.className = "rv-l";
       el.appendChild(lab);
       layer.appendChild(el);
-      nodes[n.id] = { def: n, el: el, label: lab, texts: {} };
+      nodes[n.id] = { def: n, el: el, label: lab, texts: Object.create(null) };
     });
     (C.edges || []).forEach(function (e) {
       if (!nodes[e.from] || !nodes[e.to]) {
@@ -253,15 +254,19 @@
     });
     return { text: text, alpha: alpha };
   }
-  // 箱の中心から中心への線を、両端の箱の縁で切った端点
+  // 箱の中心から中心への線を、両端の箱の縁で切った端点。縁は emph で拡大した大きさ（端ごとに拡大率が違う）
   function ends(e, t) {
     var a = posAt(e.def.from, t);
     var b = posAt(e.def.to, t);
     var dx = b[0] - a[0];
     var dy = b[1] - a[1];
-    var f = Math.min(dx ? BOX.w / 2 / Math.abs(dx) : Infinity, dy ? BOX.h / 2 / Math.abs(dy) : Infinity);
-    if (!isFinite(f) || f >= 0.5) return [a, a];
-    return [[a[0] + dx * f, a[1] + dy * f], [b[0] - dx * f, b[1] - dy * f]];
+    function cut(s) {
+      return Math.min(dx ? (BOX.w / 2) * s / Math.abs(dx) : Infinity, dy ? (BOX.h / 2) * s / Math.abs(dy) : Infinity);
+    }
+    var fa = cut(emphasis(e.def.from, t).scale);
+    var fb = cut(emphasis(e.def.to, t).scale);
+    if (!isFinite(fa) || !isFinite(fb) || fa + fb >= 1) return [a, a];
+    return [[a[0] + dx * fa, a[1] + dy * fa], [b[0] - dx * fb, b[1] - dy * fb]];
   }
   function grown(id, t) {
     var g = hasShow[id] ? 0 : 1;
@@ -287,8 +292,13 @@
       var el = texts[id];
       el.style.opacity = String(visible(id, t));
       var em = emphasis(id, t);
-      if (em.on) el.style.color = C.colors.emphasis;
-      else el.style.removeProperty("color");
+      if (em.on) {
+        el.style.color = C.colors.emphasis;
+        el.style.transform = "scale(" + em.scale + ")";
+      } else {
+        el.style.removeProperty("color");
+        el.style.removeProperty("transform");
+      }
     });
     Object.keys(nodes).forEach(function (id) {
       var n = nodes[id];
@@ -310,19 +320,21 @@
       var color = em.on ? C.colors.emphasis : C.colors.accent;
       var ux = len ? (p[1][0] - p[0][0]) / len : 0;
       var uy = len ? (p[1][1] - p[0][1]) / len : 0;
+      var head = HEAD * em.scale;
       var tip = [p[0][0] + ux * len * g, p[0][1] + uy * len * g];
-      var base = [tip[0] - ux * HEAD, tip[1] - uy * HEAD];
+      var base = [tip[0] - ux * head, tip[1] - uy * head];
       // 線は始点から矢じりの根元まで（伸びた長さが矢じりより短い間は矢じりだけ）
-      var lineEnd = len * g >= HEAD ? base : p[0];
+      var lineEnd = len * g >= head ? base : p[0];
       e.line.setAttribute("x1", p[0][0]);
       e.line.setAttribute("y1", p[0][1]);
       e.line.setAttribute("x2", lineEnd[0]);
       e.line.setAttribute("y2", lineEnd[1]);
       e.line.setAttribute("stroke", color);
+      e.line.setAttribute("stroke-width", 6 * em.scale);
       e.head.setAttribute("points", [
         tip[0] + "," + tip[1],
-        base[0] - uy * HEAD * 0.6 + "," + (base[1] + ux * HEAD * 0.6),
-        base[0] + uy * HEAD * 0.6 + "," + (base[1] - ux * HEAD * 0.6),
+        base[0] - uy * head * 0.6 + "," + (base[1] + ux * head * 0.6),
+        base[0] + uy * head * 0.6 + "," + (base[1] - ux * head * 0.6),
       ].join(" "));
       e.head.setAttribute("fill", color);
       e.head.style.opacity = String(g > 0 ? 1 : 0);
@@ -330,22 +342,29 @@
     });
     flows.forEach(function (f) {
       var st = f.st;
-      if (t < st.at || t > st.at + st.dur) {
+      // 点は動きの途中の表現なので、終わりの時刻ちょうど（最後のコマになりうる）で消す
+      if (t < st.at || t >= st.at + st.dur) {
         f.g.style.opacity = "0";
         return;
       }
-      var segs = f.ids.map(function (id) { return ends(edges[id], t); });
-      var lens = segs.map(function (s) { return Math.hypot(s[1][0] - s[0][0], s[1][1] - s[0][1]); });
+      // 矢印を続けて流すときは、前の矢印の終点から次の矢印の始点（間の箱の中）も 1 区間にした折れ線に沿って進む
+      var pts = [];
+      f.ids.forEach(function (id) {
+        var s = ends(edges[id], t);
+        pts.push(s[0], s[1]);
+      });
+      var lens = [];
+      for (var i = 1; i < pts.length; i++) lens.push(Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
       var total = lens.reduce(function (a, b) { return a + b; }, 0);
       var d = total * prog(st, t);
       var k = 0;
-      while (k < segs.length - 1 && d > lens[k]) {
+      while (k < lens.length - 1 && d > lens[k]) {
         d -= lens[k];
         k++;
       }
       var q = lens[k] ? Math.min(1, d / lens[k]) : 0;
-      var x = lerp(segs[k][0][0], segs[k][1][0], q);
-      var y = lerp(segs[k][0][1], segs[k][1][1], q);
+      var x = lerp(pts[k][0], pts[k + 1][0], q);
+      var y = lerp(pts[k][1], pts[k + 1][1], q);
       f.dot.setAttribute("cx", x);
       f.dot.setAttribute("cy", y);
       f.text.setAttribute("x", x);
@@ -369,7 +388,7 @@
     var times = [0];
     steps.forEach(function (st) { times.push(st.at, st.at + st.dur); });
     var ids = Object.keys(nodes);
-    var seen = {};
+    var seen = Object.create(null);
     times.forEach(function (t) {
       for (var i = 0; i < ids.length; i++) {
         for (var j = i + 1; j < ids.length; j++) {
