@@ -3671,6 +3671,18 @@ WS_LONE="$WORK/ws-lone"; mkdir -p "$WS_LONE"; cp "$WS_HOOK" "$WS_LONE/"
 out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "$WS_LONE/hook-require-worker-spec.sh")"
 assert_hook_contains "WS-12 worker-spec.py が無い → deny" "$out" '"permissionDecision": "deny"'
 assert_hook_contains "WS-12b 理由に install" "$out" "setup.sh install"
+# regression: install 前の古い CLI（--launch-agent を知らず argparse が rc=2）。deny の理由に install の案内を出す
+WS_OLDCLI="$WORK/ws-oldcli"; mkdir -p "$WS_OLDCLI"; cp "$WS_HOOK" "$WS_OLDCLI/"
+printf 'import argparse\np = argparse.ArgumentParser()\np.add_argument("cmd")\np.add_argument("--spec-file")\np.add_argument("--launch-worktree")\np.parse_args()\n' >"$WS_OLDCLI/worker-spec.py"
+out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "$WS_OLDCLI/hook-require-worker-spec.sh")"
+assert_hook_contains "WS-12c 古い CLI → deny" "$out" '"permissionDecision": "deny"'
+assert_hook_contains "WS-12d 古い CLI の理由に install" "$out" "setup.sh install"
+# 陰性: rc=2 でも印の壊れ（unrecognized arguments ではない）には install の案内を付けない
+WS_BADMARK="$WORK/ws-badmark"; mkdir -p "$WS_BADMARK"; cp "$WS_HOOK" "$WS_BADMARK/"
+printf 'import sys\nsys.stderr.write("印の行が壊れている\\n")\nsys.exit(2)\n' >"$WS_BADMARK/worker-spec.py"
+out="$(ws_run "$WS_START --spec-file $WS_PRE --worktree path:$WS_A --agent claude" "" "" "$WS_BADMARK/hook-require-worker-spec.sh")"
+assert_hook_contains "WS-12e 印の壊れ（rc=2）→ deny" "$out" "印の行が壊れている"
+if [[ "$out" != *"setup.sh install"* ]]; then pass "WS-12f 印の壊れの理由に install を付けない"; else fail "WS-12f 印の壊れの理由に install を付けない"; fi
 ws "WS-13 インラインの本文に --spec-file → 通す" pass "$WS_START --spec '本文に --spec-file /x.md と書いた依頼' --worktree path:$WS_A --agent claude"
 ws "WS-14 検索の引数 → 通す" pass "rg -n \"worker-start --spec-file\" README.md"
 ws "WS-15a 印と違う起動先 → deny" deny "$WS_START --spec-file $WS_PRE --worktree path:$WS_V --agent claude"

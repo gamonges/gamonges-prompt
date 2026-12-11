@@ -236,6 +236,10 @@ def main():
                 detail = "\n".join(x for x in (p.stdout.strip(), p.stderr.strip()) if x)
                 # rc=1 の欠けには CLI が正しい手順を付ける。rc=2（印の壊れ）・rc=4（前提）は 1 行の理由だけなので次の一手を足す
                 tail = "" if p.returncode == 1 else "\n" + NEXT
+                # install の前の CLI は --launch-agent を知らず argparse が rc=2 で落ちる。印の壊れと取り違えないよう直し方を足す
+                if p.returncode == 2 and "unrecognized arguments" in p.stderr:
+                    tail += ("\nCLI が古い（~/.claude/scripts/worker-spec.py）。メインのチェックアウトで "
+                             "./setup.sh install を再実行してから起こし直す")
                 return "worker-start の指示書を止めた（{}。launch-check rc={}）:\n{}{}".format(path, p.returncode, detail, tail)
     return ""
 

@@ -1291,7 +1291,7 @@ run_rules() {
     assert_has "規約 codex 計画あり 索引に paths" "$(rule_line "$T" docs.md)" "（paths: docs/**）"
     assert_has "規約 codex 計画あり 読んだ計画" "$T" "計画（tmp/plan.md）"
     assert_has "規約 codex 計画あり 書き換えた後に照らす" "$T" "計画を書き換えた後"
-    assert_has "規約 codex 計画あり 計画に無いファイルの前に照らす" "$T" "計画に無いファイルを作る・変える前"
+    assert_has "規約 codex 計画あり ファイルの前に照らす" "$T" "ファイルを作る・変える前に（計画にあるファイルも含めて）"
     assert_has "規約 codex 計画あり glob の読み方" "$T" "  - glob の読み方: "
     S1="$(printf '%s\n' "$T" | grep -n -F -e '自分で仮決定しない' | head -1 | cut -d: -f1)"
     S2="$(printf '%s\n' "$T" | grep -n -F -e '- 規約（.claude/rules' | head -1 | cut -d: -f1)"
@@ -1408,6 +1408,214 @@ run_rules() {
     assert_index "paths の字下げなしのリストは当たらない計画で索引（常に効くにしない）" "$T" g-dash.md
     assert_index "paths のカンマ区切りの中の波括弧は当たらない計画で索引" "$T" g-inline-brace.md
     assert_index "glob の / を含む波括弧は当たらない計画で索引" "$T" g-brace-slash.md
+
+    # ---------------------------------------------------- regression: YAML のコメント（Claude Code は YAML として読む）
+    new_repo || return; rules
+    mkdir -p src; echo x >src/a.ts; git add src/a.ts; git commit -q -m a
+    rule c-key.md $'paths: # c\n  - "src/**/*.ts"'
+    rule c-plain.md $'paths:\n  - src/**/*.ts  # c'
+    rule c-quoted.md $'paths:\n  - "src/**/*.ts" # c'
+    rule c-midline.md $'paths:\n  # note\n  - "src/**/*.ts"'
+    rule c-hash-in-quote.md $'paths:\n  - "docs/#x/**"'
+    rule c-desc.md $'description: 説明 # c\npaths:\n  - "docs/**"'
+    printf -- '- `src/a.ts` を直す\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    T="$(cat "$SPEC")"
+    assert_now "regression YAML のコメント paths: の行末" "$T" c-key.md
+    assert_now "regression YAML のコメント 引用なしの項目の行末" "$T" c-plain.md
+    assert_now "regression YAML のコメント 引用した項目の行末" "$T" c-quoted.md
+    assert_now "regression YAML のコメント リストの途中のコメント行" "$T" c-midline.md
+    assert_has "regression YAML のコメント 引用の中の # は切らない" "$(rule_line "$T" c-hash-in-quote.md)" "（paths: docs/#x/**）"
+    assert_not_has "regression YAML のコメント description の行末を説明に入れない" "$(rule_line "$T" c-desc.md)" "# c"
+
+    # ---------------------------------------------------- regression: YAML として読めない frontmatter は常に効く（公開文書）
+    new_repo || return; rules
+    rule y-star.md 'paths: *.ts'
+    rule y-star-item.md $'paths:\n  - **/*.ts'
+    rule y-brace.md 'paths: {a,b}/**'
+    rule y-open-flow.md 'paths: [src/**'
+    rule y-empty-mid.md 'paths: [src/**,, docs/**]'
+    rule y-empty-head.md 'paths: [,src/**]'
+    rule y-open-quote.md $'paths:\n  - "src/**'
+    rule y-at.md 'paths: @x'
+    rule y-desc-alias.md $'description: *foo\npaths:\n  - "src/**"'
+    rule y-block-paths.md $'paths: |\n  src/**'
+    rule y-colon-desc.md $'description: API rules: REST\npaths:\n  - "src/**"'
+    rule y-colon-end.md $'description: foo:\npaths: src/**'
+    rule y-item-map.md $'paths:\n  - src/**: x'
+    rule y-item-block.md $'paths:\n  - |\n    src/**'
+    rule y-bang.md 'paths: !x'
+    rule y-pct.md 'paths: %x'
+    rule y-bt.md 'paths: `x'
+    # 正しい YAML は paths を保つ（当たらない計画で索引）
+    rule y-ok-plain.md 'paths: src/**/*.ts'
+    rule y-ok-quoted.md 'paths: "*.ts"'
+    rule y-ok-item.md $'paths:\n  - "**/*.ts"'
+    rule y-ok-trailing.md 'paths: [src/**, docs/**,]'
+    rule y-ok-anchor.md 'paths: &a "src/**"'
+    rule y-ok-anchor-list.md $'paths: &a\n  - "src/**"'
+    rule y-ok-block-desc.md $'description: |-\n  一行目\n  - 二行目\npaths:\n  - "src/**"'
+    rule y-ok-colon-quoted.md $'description: "API rules: REST"\npaths: src/**'
+    rule y-ok-colon-nospace.md 'paths: src/**:x'
+    printf -- '- README を読む\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    T="$(cat "$SPEC")"
+    assert_now "regression 読めない YAML クォートしない * の値" "$T" y-star.md
+    assert_now "regression 読めない YAML クォートしない * の項目" "$T" y-star-item.md
+    assert_now "regression 読めない YAML { で始まる値" "$T" y-brace.md
+    assert_now "regression 読めない YAML 閉じないフロー" "$T" y-open-flow.md
+    assert_now "regression 読めない YAML フローの途中の空要素" "$T" y-empty-mid.md
+    assert_now "regression 読めない YAML フローの先頭の空要素" "$T" y-empty-head.md
+    assert_now "regression 読めない YAML 閉じない引用" "$T" y-open-quote.md
+    assert_now "regression 読めない YAML 予約の @" "$T" y-at.md
+    assert_now "regression 読めない YAML paths 以外のキーのエイリアス" "$T" y-desc-alias.md
+    assert_now "regression 読めない YAML paths のブロックスカラー" "$T" y-block-paths.md
+    assert_now "regression 読めない YAML 説明の値の中の ': '" "$T" y-colon-desc.md
+    assert_now "regression 読めない YAML 説明の値の末尾の ':'" "$T" y-colon-end.md
+    assert_now "regression 読めない YAML paths の項目が mapping" "$T" y-item-map.md
+    assert_now "regression 読めない YAML paths の項目のブロックスカラー" "$T" y-item-block.md
+    assert_now "regression 読めない YAML タグの !" "$T" y-bang.md
+    assert_now "regression 読めない YAML 指示子の %" "$T" y-pct.md
+    assert_now "regression 読めない YAML 予約の \`" "$T" y-bt.md
+    assert_index "regression 正しい YAML クォートなしの glob" "$T" y-ok-plain.md
+    assert_index "regression 正しい YAML 引用した * の値" "$T" y-ok-quoted.md
+    assert_index "regression 正しい YAML 引用した ** の項目" "$T" y-ok-item.md
+    assert_index "regression 正しい YAML フローの末尾のカンマ" "$T" y-ok-trailing.md
+    assert_has "regression 正しい YAML 末尾のカンマは空の glob を作らない" "$(rule_line "$T" y-ok-trailing.md)" "（paths: src/**, docs/**）"
+    assert_has "regression 正しい YAML アンカーを除いた値" "$(rule_line "$T" y-ok-anchor.md)" "（paths: src/**）"
+    assert_has "regression 正しい YAML アンカーの後のリスト" "$(rule_line "$T" y-ok-anchor-list.md)" "（paths: src/**）"
+    assert_has "regression 正しい YAML ブロックスカラーの説明でも paths を保つ" "$(rule_line "$T" y-ok-block-desc.md)" "  - 索引: $R/.claude/rules/y-ok-block-desc.md（paths: src/**）"
+    assert_has "regression 正しい YAML 引用した説明の ': '" "$(rule_line "$T" y-ok-colon-quoted.md)" "  - 索引: $R/.claude/rules/y-ok-colon-quoted.md（paths: src/**） — API rules: REST"
+    assert_has "regression 正しい YAML 空白の無い ':' は glob のまま" "$(rule_line "$T" y-ok-colon-nospace.md)" "（paths: src/**:x）"
+
+    # ---------------------------------------------------- regression: symlink（中は辿る・外と壊れたものは載せずに 1 行）
+    new_repo || return; rules
+    local OUTSIDE="$BASE/outside$N"
+    mkdir -p "$OUTSIDE/dir/locked" shared-rules docs
+    printf -- '---\npaths:\n  - "docs/**"\n---\n' >"$OUTSIDE/ext.md"
+    printf -- '---\npaths:\n  - "docs/**"\n---\n' >"$OUTSIDE/dir/x.md"
+    chmod 000 "$OUTSIDE/dir/locked"
+    printf -- '---\npaths:\n  - "lib/**"\n---\n' >shared-rules/in-dir.md
+    printf -- '---\npaths:\n  - "etc/**"\n---\n' >docs/in-file.md
+    mkdir -p .claude/rules
+    ln -s ../../shared-rules .claude/rules/shared
+    ln -s ../../docs/in-file.md .claude/rules/in-file.md
+    ln -s "$OUTSIDE/ext.md" .claude/rules/ext.md
+    ln -s "$OUTSIDE/dir" .claude/rules/extdir
+    ln -s . .claude/rules/loop
+    ln -s "$BASE/no-such$N.md" .claude/rules/gone.md
+    ln -s "$BASE/no-such-dir$N" .claude/rules/gonedir
+    ln -s "$BASE/no-such$N.txt" .claude/rules/gone.txt
+    rule plain.md $'paths:\n  - "src/**"'
+    printf -- '- `lib/x.py` を足す\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    chmod 755 "$OUTSIDE/dir/locked"
+    assert_rc "regression symlink rc=0" 0
+    T="$(cat "$SPEC")"
+    assert_now "regression symlink 中を指すディレクトリの下の規約" "$T" shared/in-dir.md
+    assert_index "regression symlink 中を指すファイル" "$T" in-file.md
+    if [[ "$T" == *"  - 読まない（"*"）: $R/.claude/rules/ext.md"* ]]; then pass "regression symlink 外を指すファイルは読まないの行"; else fail "regression symlink 外を指すファイルが読まないの行に無い"; fi
+    if [[ -z "$(rule_line "$T" ext.md)" ]]; then pass "regression symlink 外を指すファイルは一覧に載せない"; else fail "regression symlink 外を指すファイルが一覧に載る: $(rule_line "$T" ext.md)"; fi
+    if [[ "$T" == *"）: $R/.claude/rules/extdir"* ]]; then pass "regression symlink 外を指すディレクトリは読まないの行"; else fail "regression symlink 外を指すディレクトリが読まないの行に無い"; fi
+    assert_not_has "regression symlink 外を指すディレクトリの中の規約は載せない" "$T" "extdir/x.md（"
+    assert_not_has "regression symlink 外を指すディレクトリの中を一覧しない" "$T" "locked"
+    assert_not_has "regression symlink 循環を辿らない" "$T" "loop/"
+    if [[ "$T" == *"）: $R/.claude/rules/gone.md"* ]]; then pass "regression symlink 壊れた .md は読まないの行"; else fail "regression symlink 壊れた .md が読まないの行に無い"; fi
+    if [[ -z "$(rule_line "$T" gone.md)" ]]; then pass "regression symlink 壊れた .md は一覧に載せない"; else fail "regression symlink 壊れた .md が一覧に載る"; fi
+    if [[ "$T" == *"）: $R/.claude/rules/gonedir"* ]]; then pass "regression symlink 壊れたディレクトリは読まないの行"; else fail "regression symlink 壊れたディレクトリが読まないの行に無い"; fi
+    assert_not_has "regression symlink .md でない壊れたリンクは出さない" "$T" "gone.txt"
+    ln="$(printf '%s\n' "$T" | grep -c -F -e "$R/.claude/rules/shared/in-dir.md（")"
+    if [[ "$ln" == "1" ]]; then pass "regression symlink 同じ規約を 2 回載せない"; else fail "regression symlink 同じ規約が ${ln} 回"; fi
+    # .claude/rules 自体・.claude 自体が外を指す・壊れている
+    new_repo || return; rules
+    mkdir -p .claude; ln -s "$OUTSIDE" .claude/rules
+    printf 'x\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    T="$(cat "$SPEC")"
+    assert_not_has "regression symlink .claude/rules 自体が外 規約を載せない" "$T" "ext.md（"
+    if [[ "$T" == *"）: $R/.claude/rules"* ]]; then pass "regression symlink .claude/rules 自体が外 読まないの行"; else fail "regression symlink .claude/rules 自体が外 読まないの行に無い"; fi
+    new_repo || return; rules
+    mkdir -p "$OUTSIDE/cl/rules"; cp "$OUTSIDE/ext.md" "$OUTSIDE/cl/rules/ext2.md"; ln -s "$OUTSIDE/cl" .claude
+    printf 'x\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    T="$(cat "$SPEC")"
+    assert_not_has "regression symlink .claude 自体が外 規約を載せない" "$T" "ext2.md（"
+    if [[ "$T" == *"）: $R/.claude/rules"* ]]; then pass "regression symlink .claude 自体が外 読まないの行"; else fail "regression symlink .claude 自体が外 読まないの行に無い"; fi
+    new_repo || return; rules
+    mkdir -p .claude; ln -s "$BASE/no-such-rules$N" .claude/rules
+    printf 'x\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    T="$(cat "$SPEC")"
+    assert_not_has "regression symlink .claude/rules が壊れている 規約なしと言わない" "$T" "読む規約なし"
+    if [[ "$T" == *"）: $R/.claude/rules"* ]]; then pass "regression symlink .claude/rules が壊れている 読まないの行"; else fail "regression symlink .claude/rules が壊れている 読まないの行に無い"; fi
+
+    # ---------------------------------------------------- regression: 照らし直しは計画にあるファイルも（ファイル名だけの新規ファイル）
+    new_repo || return; rules
+    rule ts.md $'paths:\n  - "src/**/*.ts"'
+    printf '│   └── new-file.usecase.ts   [NEW]\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    assert_has "regression 照らし直し 計画あり 計画にあるファイルも" "$(cat "$SPEC")" "計画にあるファイルも含めて"
+    printf 'q\n' >tmp/context.md
+    spec_pre ask,design --agent codex
+    assert_has "regression 照らし直し 計画なし 計画にあるファイルも" "$(cat "$SPEC")" "計画にあるファイルも含めて"
+
+    # ---------------------------------------------------- regression: 計画の散文の語を glob に当てない
+    new_repo || return; rules
+    rule p-js.md $'paths:\n  - "*.js"'
+    rule p-num.md $'paths:\n  - "*.5"'
+    rule p-g.md $'paths:\n  - "*.g"'
+    rule p-fc.md $'paths:\n  - "*.FC"'
+    rule p-ver.md $'paths:\n  - "*.3"'
+    printf 'Next.js と Node.js 20.5 を使う。e.g. React.FC、v1.2.3\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    T="$(cat "$SPEC")"
+    assert_index "regression 散文の語 Next.js・Node.js" "$T" p-js.md
+    assert_index "regression 散文の語 20.5" "$T" p-num.md
+    assert_index "regression 散文の語 e.g" "$T" p-g.md
+    assert_index "regression 散文の語 React.FC" "$T" p-fc.md
+    assert_index "regression 散文の語 v1.2.3" "$T" p-ver.md
+    printf 'Next.js を使う。new-util.js を足す\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    assert_now "regression 散文の語 新規の basename は当てる" "$(cat "$SPEC")" p-js.md
+    printf 'Next.js を使う。src/new/Button.js を足す\n' >tmp/plan.md
+    spec_pre plan-lgtm --agent codex
+    assert_now "regression 散文の語 / を含む語は当てる" "$(cat "$SPEC")" p-js.md
+
+    # ---------------------------------------------------- regression: 雛形に {agent} が無くても通り、codex だけ CLI が印に足す
+    new_repo || return; rules
+    printf 'q\n' >tmp/context.md
+    assert_not_has "regression 雛形の印の行に {agent} が無い" "$(cat "$TPL/worker-request.md")" "{agent}"
+    local TDA="$BASE/tpl-agent$N"
+    mkdir -p "$TDA"; cp -R "$TPL/modes" "$TDA/"; cp "$TPL/verify-request.md" "$TDA/"
+    cp "$TPL/worker-request.md" "$TDA/worker-request.md"
+    for a in "" "--agent claude" "--agent codex"; do
+        next_spec
+        # shellcheck disable=SC2086
+        OUT="$("$PY" "$WS" spec --templates-dir "$TDA" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo $a 2>&1)"; RC=$?
+        assert_rc "regression 雛形に {agent} が無い ${a:-既定} rc=0" 0
+    done
+    assert_has "regression 雛形に {agent} が無い codex は印に agent" "$(tail -1 "$SPEC")" " worktree=$R agent=codex -->"
+    # 印の行が 2 つの雛形には足す先が決まらない
+    awk '{print} /^<!-- worker-spec:/{print}' "$TDA/worker-request.md" >"$TDA/w2.md" && mv "$TDA/w2.md" "$TDA/worker-request.md"
+    next_spec
+    OUT="$("$PY" "$WS" spec --templates-dir "$TDA" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo --agent codex 2>&1)"; RC=$?
+    assert_rc "regression 雛形の印が 2 つ codex rc=1" 1
+    assert_has "regression 雛形の印が 2 つ 理由" "$OUT" "雛形の印の行が 2 個"
+    assert_no_file "regression 雛形の印が 2 つ 書かない" "$SPEC"
+    # 印の行が無い雛形も足す先が決まらない（置換子は残し、行頭を崩して印の行でなくする）
+    sed -e 's/^<!-- worker-spec:/x &/' "$TPL/worker-request.md" >"$TDA/worker-request.md"
+    next_spec
+    OUT="$("$PY" "$WS" spec --templates-dir "$TDA" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo --agent codex 2>&1)"; RC=$?
+    assert_rc "regression 雛形の印が 0 個 codex rc=1" 1
+    assert_has "regression 雛形の印が 0 個 理由" "$OUT" "雛形の印の行が 0 個"
+    assert_no_file "regression 雛形の印が 0 個 書かない" "$SPEC"
+    # 印の行の形が MARK と違う（キーの名前が違う）雛形では、足した後に agent を読めない
+    sed -e 's/ branch={branch}/ br={branch}/' "$TPL/worker-request.md" >"$TDA/worker-request.md"
+    next_spec
+    OUT="$("$PY" "$WS" spec --templates-dir "$TDA" --worktree "$R" --out "$SPEC" --goal g --done d --steps ask --rules-dir "$RULES" --repo demo --agent codex 2>&1)"; RC=$?
+    assert_rc "regression 雛形の印の形が違う codex rc=1" 1
+    assert_has "regression 雛形の印の形が違う 理由" "$OUT" "印の行に agent を足せなかった"
+    assert_no_file "regression 雛形の印の形が違う 書かない" "$SPEC"
 
     # ---------------------------------------------------- 長い値（C-3。パスと glob は切らない・description は切る・改行で行を壊さない）
     new_repo || return; rules

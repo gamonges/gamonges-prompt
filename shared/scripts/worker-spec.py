@@ -689,8 +689,65 @@ def unquote_yaml(v):
     return v
 
 
+def strip_yaml_comment(v):
+    """引用の外で、行頭か空白の直後に来る # 以降を除く（YAML のコメント。引用の中の # は値のまま）"""
+    quote = None
+    for i, c in enumerate(v):
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "\"'" and (i == 0 or v[i - 1] in " \t,[{"):
+            quote = c
+        elif c == "#" and (i == 0 or v[i - 1] in " \t"):
+            return v[:i].rstrip()
+    return v.rstrip()
+
+
+class Unreadable(Exception):
+    """簡易解析が扱う YAML の範囲の外（Claude Code の parser でも読めないか、paths が文字列・リストにならない）"""
+
+
+def strip_anchor(v):
+    """&<名前> のアンカーを除いた残り（YAML の値はアンカーの後ろ）"""
+    m = re.match(r"^&[^\s\[\]{},]+\s*(.*)$", v)
+    return m.group(1) if m else v
+
+
+def yaml_scalar(v):
+    """コメントとアンカーを除いた 1 つの値を検査し、引用を外して返す。読めない値は Unreadable"""
+    if not v:
+        return v
+    if v[0] in "\"'":
+        if len(v) < 2 or v[-1] != v[0]:
+            raise Unreadable("閉じない引用")
+        return v[1:-1]
+    # エイリアス・予約・指示子・タグ・フロー形式の mapping は、読めないか paths が文字列にならない
+    if v[0] in "*@`%!{":
+        raise Unreadable("先頭が " + v[0])
+    # 引用しない値の中の ': '・末尾の ':' は mapping の始まりになり、YAML として読めないか文字列にならない
+    if ": " in v or v.endswith(":"):
+        raise Unreadable("引用しない値の中の ':'")
+    return v
+
+
+def flow_items(v):
+    """フロー形式のリスト（[a, b,]）の要素。閉じない・空要素（末尾の 1 つを除く）は Unreadable"""
+    if not v.endswith("]"):
+        raise Unreadable("閉じないフロー")
+    items = [x.strip() for x in split_top(v[1:-1])]
+    if items and not items[-1]:
+        items.pop()  # 末尾のカンマは正しい YAML
+    if any(not x for x in items):
+        raise Unreadable("フローの空要素")
+    return [yaml_scalar(x) for x in items]
+
+
 def parse_rule_head(text):
-    """(paths または None, description)。paths: の無い・frontmatter の読めない規約は None（常に効く）"""
+    """(paths または None, description)。paths: の無い・frontmatter の読めない規約は None（常に効く）。
+    Claude Code は YAML が読めない frontmatter を無視して常に読む（公開文書）。PyYAML を使わないので扱う範囲を決め、
+    範囲の外（クォートしない * @ ` % ! { で始まる値・クォートしない値の中の ': ' と末尾の ':'・閉じない引用やフロー・
+    フローの空要素・paths とその項目のブロックスカラー）は
+    読めない側（常に効く）に倒す。コメントとアンカーは除き、description のブロックスカラーは説明を空にして読み飛ばす"""
     lines = text.split("\n")
     if not lines or lines[0].rstrip() != "---":
         return None, ""
@@ -698,46 +755,96 @@ def parse_rule_head(text):
     if end is None:
         # 閉じない frontmatter は、Claude Code が paths の無い規約として読む
         return None, ""
-    paths, desc, in_paths = None, "", False
-    for line in lines[1:end]:
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", line)
-        if m:
-            in_paths = False
-            key, val = m.group(1), m.group(2).strip()
-            if key == "paths":
-                if val.startswith("[") and val.endswith("]"):
-                    # YAML のフロー形式（["a/**", "b/**"]）
-                    paths = [unquote_yaml(p) for p in split_top(val[1:-1]) if p.strip()]
-                elif val:
-                    paths = [p.strip() for p in split_top(unquote_yaml(val)) if p.strip()]
+    paths, desc, in_paths, in_block = None, "", False, False
+    try:
+        for line in lines[1:end]:
+            if in_block and (not line.strip() or line[:1] in " \t"):
+                continue  # ブロックスカラーの続き
+            in_block = False
+            if line.lstrip().startswith("#") or not line.strip():
+                continue  # コメント行・空行はリストを切らない
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$", line)
+            if m:
+                in_paths = False
+                key, val = m.group(1), strip_anchor(strip_yaml_comment((m.group(2) or "").strip()))
+                if val and val[0] in "|>":
+                    if key == "paths":
+                        raise Unreadable("paths のブロックスカラー")
+                    in_block = True
+                    if key == "description":
+                        desc = ""
+                    continue
+                if key == "paths":
+                    if val.startswith("["):
+                        paths = [p for p in flow_items(val) if p.strip()]
+                    elif val:
+                        paths = [p.strip() for p in split_top(yaml_scalar(val)) if p.strip()]
+                    else:
+                        paths, in_paths = [], True
                 else:
-                    paths, in_paths = [], True
-            elif key == "description":
-                desc = unquote_yaml(val)
-            continue
-        item = re.match(r"^\s*-\s+(.*)$", line)
-        if in_paths and item:
-            paths.append(unquote_yaml(item.group(1)))
-        elif line.strip():
-            in_paths = False
+                    v = yaml_scalar(val) if not val.startswith("[") else ", ".join(flow_items(val))
+                    if key == "description":
+                        desc = v
+                continue
+            item = re.match(r"^\s*-\s+(.*)$", line)
+            if item:
+                v = strip_anchor(strip_yaml_comment(item.group(1).strip()))
+                if in_paths and v[:1] in ("|", ">"):
+                    raise Unreadable("paths の項目のブロックスカラー")
+                v = ", ".join(flow_items(v)) if v.startswith("[") else yaml_scalar(v)
+                if in_paths:
+                    paths.append(v)
+            elif line.strip():
+                in_paths = False
+    except Unreadable:
+        return None, ""
     if paths is not None and not paths:
         paths = None
     return paths, desc
 
 
+def inside(path, wt_real):
+    """path の実パスが wt_real（realpath 済み）の中か"""
+    real = os.path.realpath(path)
+    return os.path.commonpath([real, wt_real]) == wt_real
+
+
 def read_rule_files(wt):
-    """<wt>/.claude/rules の下の .md を再帰で読む（パスの順）。無ければ None。
-    symlink のディレクトリは辿らない（外を指すものを指示書に載せない側に倒す）"""
+    """(規約, 読まないもの)。規約は <wt>/.claude/rules の下の .md を再帰で読んだもの（パスの順）。無ければ None。
+    Claude Code は .claude/rules の symlink を辿るが、worktree の外を指すものは承認が無ければ読まない（公開文書）。
+    Codex には承認の手段が無いので、外を指すもの・指す先が無いもの・一覧できないものは載せずに「読まない」に入れる。
+    外のディレクトリは一覧する前に dirs から外す（中にアクセスしない）"""
     root = os.path.join(wt, ".claude", "rules")
+    if not os.path.lexists(root):
+        return None
+    wt_real = os.path.realpath(wt)
+    if not os.path.exists(root) or not inside(root, wt_real):
+        # .claude/rules 自体か .claude が、外を指すか壊れた symlink
+        return [], [root]
     if not os.path.isdir(root):
         return None
-    found = []
-    for d, dirs, files in os.walk(root):
-        dirs.sort()
+    found, skipped, seen = [], [], {os.path.realpath(root)}
+    for d, dirs, files in os.walk(root, followlinks=True, onerror=lambda e: skipped.append(e.filename)):
+        keep = []
+        for x in sorted(dirs):
+            sub = os.path.join(d, x)
+            if not os.path.exists(sub) or not inside(sub, wt_real):
+                skipped.append(sub)
+            elif os.path.realpath(sub) not in seen:
+                # 訪問済み（循環・同じ所を指す 2 本目）は黙って外す
+                seen.add(os.path.realpath(sub))
+                keep.append(x)
+        dirs[:] = keep
         for name in sorted(files):
-            if not name.endswith(".md"):
-                continue
             path = os.path.join(d, name)
+            if not name.endswith(".md"):
+                # 壊れた symlink は os.walk が files に入れる。拡張子の無いものはディレクトリを指していたかもしれないので出す
+                if "." not in name and os.path.islink(path) and not os.path.exists(path):
+                    skipped.append(path)
+                continue
+            if not os.path.exists(path) or not inside(path, wt_real) or not os.path.isfile(path):
+                skipped.append(path)
+                continue
             try:
                 with open(path, "rb") as f:
                     raw = f.read(RULE_HEAD_BYTES)
@@ -753,7 +860,7 @@ def read_rule_files(wt):
                 continue
             paths, desc = parse_rule_head(head)
             found.append((path, paths, desc))
-    return sorted(found)
+    return sorted(found), sorted(skipped)
 
 
 def plan_files(wt, plans):
@@ -777,9 +884,17 @@ def plan_files(wt, plans):
         hit = [f for f in tracked if f == w or f.endswith("/" + w)]
         if hit and ("/" in w or len(hit) == 1):
             files.update(hit)
-        else:
+        elif "/" in w or not prose_word(w):
             loose.add(w)
     return files, loose
+
+
+def prose_word(w):
+    """/ を含まない解けない語のうち、散文に出るライブラリ名・版・略語（Next.js・20.5・v1.2.3・React.FC・e.g）。
+    新規ファイルの名前と取り違えない。大文字始まりの新規の .js（Button.js）も落ちるが、取りこぼしは照らし直しの文で受ける"""
+    stem, _, ext = w.rpartition(".")
+    return (not re.fullmatch(r"[a-z]+", ext) or (len(stem) == 1 and len(ext) == 1)
+            or re.fullmatch(r"[A-Z][A-Za-z0-9]*\.js", w) is not None)
 
 
 def select_rules(rules, files, loose):
@@ -809,9 +924,10 @@ def select_rules(rules, files, loose):
 
 def rules_lines(wt, steps):
     """Codex 向けの指示書の工程の節に足す規約の行"""
-    rules = read_rule_files(wt)
-    if rules is None:
+    got = read_rule_files(wt)
+    if got is None:
         return ["- 規約: この repo に `.claude/rules` は無い（読む規約なし）"]
+    rules, skipped = got
     plans = []
     if steps[0] not in ("ask", "grill", "design"):
         plans = [p for p in ("tmp/plan.md", "tmp/fix-plan.md") if os.path.isfile(os.path.join(wt, p))]
@@ -824,13 +940,15 @@ def rules_lines(wt, steps):
             "Codex は読まないので、ここに並べる）: ")
     if plans:
         head += ("工程の始めに「今読む」の規約の全文を読む（計画（{}）に書かれたファイルに当たったものと、"
-                 "`paths:` の無い常に効くもの）。計画を書き換えた後（revise・fix-plan.md）と、計画に無いファイルを作る・変える前に、"
-                 "そのファイルを「索引」の `paths:` と照らし、当たる規約の全文を読む"
-                 "（計画のファイル名だけの新規ファイルなどは照合で取りこぼしうる）").format("・".join(plans))
+                 "`paths:` の無い常に効くもの）。計画を書き換えた後（revise・fix-plan.md）と、"
+                 "ファイルを作る・変える前に（計画にあるファイルも含めて）、そのファイルの repo のルートからのパスを"
+                 "「索引」の `paths:` と照らし、当たる規約の全文を読む"
+                 "（計画のファイル名だけの新規ファイルは計画からは当てられない）").format("・".join(plans))
     else:
         head += ("工程の始めに「今読む」（常に効く規約）の全文を読む。design で tmp/plan.md を書いたら、plan-lgtm の前に、"
                  "計画が触るファイルを「索引」の `paths:` と照らし、当たる規約の全文を読む。"
-                 "計画を書き換えた後（revise・fix-plan.md）と、計画に無いファイルを作る・変える前にも照らす")
+                 "計画を書き換えた後（revise・fix-plan.md）と、ファイルを作る・変える前に（計画にあるファイルも含めて）、"
+                 "そのファイルの repo のルートからのパスでも照らす")
     lines = [head,
              "  - glob の読み方: `/` を含まない glob はどのディレクトリでも当たる・先頭の `/` は repo の直下だけ・"
              "それ以外は repo のルートから。`**` は 0 個以上のディレクトリ、`*` は `/` を跨がない、`{a,b}` は選択、"
@@ -846,6 +964,9 @@ def rules_lines(wt, steps):
         if desc.strip():
             line += " — " + one_line_value(desc, RULE_SHORT)
         lines.append(line)
+    for path in skipped:
+        lines.append("  - 読まない（worktree の外を指すか、指す先が無いか、一覧できない。"
+                     "Claude Code も外を指す symlink は承認が無ければ読まない）: {}".format(one_line_value(path)))
     return lines
 
 
@@ -981,7 +1102,7 @@ def build_spec(steps, a, goals, dones, rules, mark, repo_note="", agent="claude"
         forbid += ["", repo_note]
 
     tpl = code_block(os.path.join(templates_dir(a), "worker-request.md"))
-    return fill(tpl, {
+    text = fill(tpl, {
         "目標": "\n\n".join(goals),
         "完了条件": "\n".join(done),
         "工程": "\n".join(proc),
@@ -993,8 +1114,19 @@ def build_spec(steps, a, goals, dones, rules, mark, repo_note="", agent="claude"
         "started": mark["started"],
         "branch": mark["branch"],
         "worktree": mark["worktree"],
-        "agent": "" if agent == "claude" else " agent=" + agent,
     })
+    if agent == "claude":
+        return text
+    # agent は雛形の置換子にせず CLI が印に足す（雛形は skills の symlink で即時に変わり、CLI は install まで古いので、
+    # 置換子にすると版がずれた間は Claude 向けの指示書まで作れなくなる）
+    marks = [m.start() for m in re.finditer(r"^<!-- worker-spec: .* -->$", text, re.M)]
+    if len(marks) != 1:
+        die(1, "欠け: 雛形の印の行が {} 個（1 個のはず。agent を足す先が決まらない）".format(len(marks)))
+    close = text.index(" -->", marks[0])
+    text = text[:close] + " agent=" + agent + text[close:]
+    if [m[7] for m in MARK.findall(text)] != [agent]:
+        die(1, "欠け: 印の行に agent を足せなかった（雛形の印の行の形が違う）")
+    return text
 
 
 def check_outside(out, wt, what, why):
