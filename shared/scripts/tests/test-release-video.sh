@@ -1473,26 +1473,48 @@ srv = HTTPServer(("127.0.0.1", 0), H)
 open(portfile, "w").write(str(srv.server_address[1]))
 srv.serve_forever()
 PY
-SERVER_PIDS=""
+# 起こしたサーバーの PID はファイルに書く。start_server は PORT="$(start_server …)" のサブシェルで動くので、
+# 変数に足しても親に戻らない（stop_servers と EXIT の trap が 1 つも止められなかった）
+SERVER_PIDFILE="$BASE/server.pids"
+: > "$SERVER_PIDFILE"
 start_server() { # 名前 モード [リダイレクト先]  → $W/<名前>.port と $W/<名前>.log
   local name="$1" mode="$2" redirect="${3:-}"
   rm -f "$W/$name.port" "$W/$name.log"
   : > "$W/$name.log"
   "$HPY" "$FAKE_SERVER" "$mode" "$W/$name.port" "$W/$name.log" "$redirect" > /dev/null 2>&1 &
-  SERVER_PIDS="$SERVER_PIDS $!"
+  echo "$!" >> "$SERVER_PIDFILE"
   local i=0
   while [ ! -s "$W/$name.port" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
   cat "$W/$name.port" 2>/dev/null
 }
+# 止めるのは、コマンド行に $BASE を持つ PID だけ（PID が別のプロセスに再利用されていたら止めない）。
+# サブシェルで起こした PID は子でなく wait で待てないので、kill -0 で消えるまで最大 5 秒待ち、
+# 残ったものは記録に残して次の呼び出し（EXIT の trap を含む）で止め直す
 stop_servers() {
-  local p
-  for p in $SERVER_PIDS; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
-  SERVER_PIDS=""
+  [ -f "$SERVER_PIDFILE" ] || return 0
+  local p i live="" left=""
+  for p in $(cat "$SERVER_PIDFILE"); do
+    case "$(ps -p "$p" -o command= 2>/dev/null)" in
+      *"$BASE"*) kill "$p" 2>/dev/null; live="$live $p" ;;
+    esac
+  done
+  # 子（http.server）は回収しないとゾンビで kill -0 が通り続ける。子でなければ wait はすぐ失敗する
+  for p in $live; do wait "$p" 2>/dev/null; done
+  for p in $live; do
+    i=0
+    while kill -0 "$p" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    kill -0 "$p" 2>/dev/null && left="$left $p"
+  done
+  printf '%s\n' $left | grep . > "$SERVER_PIDFILE" || :
 }
 # 途中で落ちても、このテストが開いたブラウザの session だけは閉じる（real_browser_suite が名前を入れる）
 BR_SES=""
 close_browser() { [ -n "$BR_SES" ] && (cd "$BASE" && playwright-cli "-s=$BR_SES" close) > /dev/null 2>&1; BR_SES=""; }
 trap 'close_browser; stop_servers; cleanup' EXIT
+
+# 2 回撮った動くカードの、コマごとの PSNR の下限（決定論のテスト）。実測（2026-12-11・例のカード 187 コマ）: 揺れが出た 2 回撮りの最小は
+# 62.81 dB（揺れない回は全コマ inf）、箱の位置に Math.random で ±1px の揺れを混ぜた版は 30.76 dB・±20px は 24.3 dB、先頭と最後のコマは 21 dB。その間に置いた
+DETERMINISM_MIN_PSNR=50
 
 closed_port() { "$HPY" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'; }
 
@@ -2257,7 +2279,7 @@ PY
   sc render.py card --dir "$D"
   PORT="$(closed_port)"
   "$HPY" -m http.server --bind 127.0.0.1 --directory "$D/cards" "$PORT" > /dev/null 2>&1 &
-  SERVER_PIDS="$SERVER_PIDS $!"
+  echo "$!" >> "$SERVER_PIDFILE"
   # 取り違えの検査用: 別の作業ディレクトリ（同じ id 3 で中身が違う html）を配るサーバー
   local D2="$W/other-cards"
   mkdir -p "$D2"; cp "$FIX_MOTION" "$D2/scenes.json"
@@ -2265,7 +2287,7 @@ PY
   sc render.py card --dir "$D2"
   PORT2="$(closed_port)"
   "$HPY" -m http.server --bind 127.0.0.1 --directory "$D2/cards" "$PORT2" > /dev/null 2>&1 &
-  SERVER_PIDS="$SERVER_PIDS $!"
+  echo "$!" >> "$SERVER_PIDFILE"
   "$HPY" - "$PORT" "$PORT2" <<'PY'
 import sys, time, urllib.request
 for port in sys.argv[1:]:
@@ -2289,7 +2311,26 @@ PY
     "$HPY" "$BR_RESULT" "$W/pc.out" > "$W/res" 2>/dev/null || : > "$W/res"
   }
   ok_shot() { [ "$r" -eq 0 ] && ! grep -q '^### Error' "$W/pc.out" && [ -s "$W/res" ]; }
-  frame_shas() { (cd "$D/cards/3.frames" && ls | LC_ALL=C sort | xargs shasum -a 256); }
+  # psnr_min A B: ffmpeg の psnr でコマごとに比べ「<コマ数> <最小 PSNR> <そのコマの番号>」を出す（同一のコマは inf）。
+  # ffmpeg の失敗・読めない値は出力なしで exit 1（読めないのを通さない）
+  psnr_min() {
+    rm -f "$W/psnr.log"
+    ffmpeg -v error -nostdin -i "$1" -i "$2" -lavfi "[0:v][1:v]psnr=stats_file=$W/psnr.log" -f null - > /dev/null 2> "$W/psnr.err" || return 1
+    "$HPY" - "$W/psnr.log" <<'PY'
+import sys
+rows = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    if not line.strip():
+        continue
+    kv = dict(x.split(":", 1) for x in line.split())
+    v = kv["psnr_avg"]
+    rows.append((float("inf") if v == "inf" else float(v), int(kv["n"]) - 1))
+if not rows:
+    sys.exit(1)
+m = min(rows)
+print(len(rows), m[0], m[1])
+PY
+  }
 
   # (1)(2) 例のカード: 187 枚・警告 0 件。begin から 2 回撮ると全コマの sha が一致し、先頭と最後は違う
   shoot_run 3
@@ -2298,13 +2339,27 @@ PY
   else
     fail "ブラウザ(実物): 例のカード r=${r} res=$(cat "$W/res") $(grep -A2 '### Error' "$W/pc.out" | head -c 300)"
   fi
-  frame_shas > "$W/shas1"
+  # 決定論は「絵が同じ」で見る。同じ html・同じ t でも jpeg のバイトは揺れる（揺れたコマ同士の PSNR は 63〜67 dB）ので、
+  # sha の一致は求めない。同じ理由で、先頭と最後の違いも sha ではなく PSNR が閾値を下回ることで見る
+  local ok1=0 n1 n2
+  ok_shot && ok1=1
+  rm -rf "$W/frames1"; cp -R "$D/cards/3.frames" "$W/frames1"
   shoot_run 3
-  frame_shas > "$W/shas2"
-  if [ "$(grep -c . "$W/shas1")" = 187 ] && cmp -s "$W/shas1" "$W/shas2" && [ "$(head -n 1 "$W/shas1" | cut -d' ' -f1)" != "$(tail -n 1 "$W/shas1" | cut -d' ' -f1)" ]; then
-    pass "ブラウザ(実物): begin から 2 回撮ると全 187 コマの sha が一致し（決定論）、先頭と最後のコマは違う"
+  n1="$(ls "$W/frames1" | grep -c '\.jpg$')"; n2="$(ls "$D/cards/3.frames" | grep -c '\.jpg$')"
+  if ! command -v ffmpeg >/dev/null 2>&1; then
+    skip "ブラウザ(実物): ffmpeg が無いので 2 回撮りの決定論を比べていない"
+  elif [ "$ok1" = 1 ] && ok_shot && [ "$n1" = 187 ] && [ "$n2" = 187 ]; then
+    local same ends
+    same="$(psnr_min "$W/frames1/%05d.jpg" "$D/cards/3.frames/%05d.jpg")" || same=""
+    ends="$(psnr_min "$W/frames1/00000.jpg" "$W/frames1/00186.jpg")" || ends=""
+    if [ -n "$same" ] && [ -n "$ends" ] \
+       && "$HPY" -c 'import sys; n, m, _ = sys.argv[1].split(); e = float(sys.argv[2].split()[1]); t = float(sys.argv[3]); sys.exit(0 if n == "187" and float(m) >= t and e < t else 1)' "$same" "$ends" "$DETERMINISM_MIN_PSNR"; then
+      pass "ブラウザ(実物): begin から 2 回撮ると全 187 コマの PSNR の最小が ${DETERMINISM_MIN_PSNR} dB 以上（決定論。最小 $(echo "$same" | cut -d' ' -f2) dB）、先頭と最後のコマは ${DETERMINISM_MIN_PSNR} dB 未満（$(echo "$ends" | cut -d' ' -f2) dB）"
+    else
+      fail "ブラウザ(実物): 決定論 2 回撮りの比較（コマ数 最小 PSNR 番号）=[$same] 先頭と最後=[$ends] 閾値 ${DETERMINISM_MIN_PSNR} $(head -c 200 "$W/psnr.err")"
+    fi
   else
-    fail "ブラウザ(実物): 決定論 $(grep -c . "$W/shas1") 枚 $(diff "$W/shas1" "$W/shas2" | head -n 4 | tr '\n' ' ')"
+    fail "ブラウザ(実物): 決定論 2 回撮りに失敗 ok1=${ok1} r=${r} 枚数 ${n1}/${n2} $(grep -A2 '### Error' "$W/pc.out" | head -c 200)"
   fi
   # (8 の前半) 実物の ffmpeg で encode → mark（187 コマ・1920x1080 の mp4・manifest に duration）
   if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
@@ -2427,6 +2482,16 @@ if [ -x /usr/bin/python3 ] && [ "$(readlink -f "$PY1" 2>/dev/null || echo "$PY1"
   run_suite /usr/bin/python3
 fi
 suite_docs
+
+# テストが起こしたダミーサーバー（fake_server.py・http.server。コマンド行に $BASE を持つ）が残っていない
+LABEL=""
+stop_servers
+LEFT="$(ps -axo pid=,command= | grep -F -- "$BASE" | grep -E 'fake_server\.py|http\.server' || true)"
+if [ -z "$LEFT" ]; then
+  pass "後片付け: テストが起こしたダミーサーバー（fake_server.py・http.server）が残っていない"
+else
+  fail "後片付け: ダミーサーバーが残っている $(printf '%s' "$LEFT" | head -n 3 | tr '\n' ' ')"
+fi
 
 echo
 echo "pass: $pass_count / fail: $fail_count / skip: $skip_count"
