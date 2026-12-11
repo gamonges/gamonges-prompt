@@ -8,6 +8,7 @@
                                [--claim "<[Read]|[grep]|[subagent]|[推測]> <文>"]... [--unverified <文>]...
                                [--title <題名>] [--plan <p> [--plan-hash <h>]] [--run <ID>]
                                [--verdict <値>] [--head <SHA> --range <k> --range-hash <h>]（verify）
+                               [--delegated <コマンド>]...（verify。回さず CI に委ねたもの。あれば --no-cmd も書ける）
                                [--head <SHA>]（review。レビューした版。check --verify-pr が段 P の HEAD と照合する）
                                --value-contract <文書>（ask・design は必須。値の意味の契約の検査に落ちたら節を書かない）
     evidence-report.py check   [--require a,b] [--verify] [--verify-pr] [--remote]
@@ -15,6 +16,7 @@
     evidence-report.py verdict --skill plan-lgtm --plan <p> [--plan-hash <h>] [--after <ISO 8601>]
     evidence-report.py hash    --plan <p>
     evidence-report.py range                     # 今の節の数 k と節 1〜k の hash（段 P の検証役が最初に取る）
+    evidence-report.py ci-delegated --range <k> --range-hash <h>  # 節 1〜k のうち段 P が回さず CI に委ねるコマンド
     evidence-report.py run-id
     evidence-report.py rotate
 
@@ -35,6 +37,7 @@ import hashlib
 import importlib.util
 import os
 import re
+import shlex
 import subprocess
 import sys
 import uuid
@@ -320,6 +323,84 @@ def norm_cmd(c):
 
 CMD_ITEM = re.compile(r"^`(.*)` → 終了コード (-?\d+)$")
 
+# 段 P が回さず CI に委ねる型検査: origin の owner/repo（小文字）→ 型検査を回すディレクトリ。
+# backend は CI の PR の検査（pull-request-check-v2.yaml の typecheck）と create-pr 後の hook（hook-pr-local-checks の
+# TYPECHECK）が v2 の `pnpm run typecheck` を回し、worker-rules はローカルで型検査を流さないと決めている（メモリ不足）。
+# 形を広げるときは、委ねる先が同じ形を回すことを確かめる（引数・置換・別のディレクトリは委ねる先が回していない）。
+# 外から変える口（設定ファイル・環境変数）は置かない（段 P の照合を弱める口を増やさない）
+CI_DELEGATED = {"standandforce/dresscode-backend": "v2"}
+DELEGATED_FIELD = "CI に委ねた"
+LOCK_WRAPPERS = ("heavy-lock.sh", "heavy-task-lock.sh")
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def origin_slug(root):
+    """origin の URL の小文字の owner/repo。github.com の ssh・https の形でなければ None"""
+    rc, url = git(root, "remote", "get-url", "origin")
+    if rc != 0 or not url:
+        return None
+    url = url.rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+    m = re.match(r"^(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$", url)
+    return m.group(1).lower() if m else None
+
+
+def delegable(root):
+    """報告ファイルの repo が型検査を CI に委ねるなら、その型検査を回すディレクトリ。委ねないなら None"""
+    return CI_DELEGATED.get(origin_slug(root) or "")
+
+
+def ci_delegated(cmd, workdir):
+    """cmd が workdir の `pnpm run typecheck` だけを回す形か（委ねる先が回す形に限る）"""
+    # 置換・引用・エスケープは委ねない（引用の中の && を区切りと読み違えないため。節の形ではバッククォートが ' になる）
+    if workdir is None or re.search(r"[$`'\"\\]", cmd):
+        return False
+    try:
+        lx = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
+        lx.whitespace_split = True
+        words = list(lx)
+    except ValueError:
+        return False
+    parts = [[]]
+    for w in words:
+        if w == "&&":
+            parts.append([])
+        elif w and set(w) <= set(";&|"):
+            return False
+        else:
+            parts[-1].append(w)
+    if len(parts) > 2 or any(not p for p in parts):
+        return False
+    cd = len(parts) == 2
+    if cd and parts[0] != ["cd", workdir]:
+        return False
+    last = parts[-1]
+    while last and ASSIGN.match(last[0]):
+        last = last[1:]
+    if len(last) >= 2 and last[0] == "bash" and os.path.basename(last[1]) in LOCK_WRAPPERS:
+        last = last[2:]
+        if last and last[0].startswith("-"):
+            return False
+    if cd:
+        return last in (["pnpm", "run", "typecheck"], ["pnpm", "typecheck"])
+    return last in (["pnpm", "--dir", workdir, "run", "typecheck"], ["pnpm", "-C", workdir, "run", "typecheck"])
+
+
+def delegated_of(sec):
+    """verify の節の「CI に委ねた」の項目（コマンドの文字列）"""
+    out = []
+    for item in sec["fields"].get(DELEGATED_FIELD, {}).get("items", []):
+        m = re.match(r"^`(.*)`$", item)
+        if m:
+            out.append(m.group(1))
+    return out
+
+
+def stage_p_cmds(sections):
+    """段 P が回す対象の implement・fix-lgtm-implement のコマンド（重複を除いて出現順）"""
+    return list(dict.fromkeys(c for sk, c, _ in recorded_cmds(sections) if sk in ("implement", "fix-lgtm-implement")))
+
 
 def recorded_cmds(sections):
     """[(skill, コマンド, 終了コード)] を節の順に返す"""
@@ -386,9 +467,14 @@ def validate_append(a, root):
         if not os.path.exists(os.path.join(root, rel)):
             die(2, "引数: --artifact が実在しない（{}）".format(p))
         arts.append(rel)
+    if a.delegated and skill != "verify":
+        die(2, "引数: --delegated は verify の節だけが持つ")
+    for c in a.delegated:
+        if not clean(c):
+            die(2, "引数: --delegated が空")
     if skill == "verify":
-        if a.no_cmd:
-            die(2, "引数: verify は書いてあるコマンドを回した結果を書く。--no-cmd は使えない")
+        if a.no_cmd and not a.delegated:
+            die(2, "引数: verify は書いてあるコマンドを回した結果を書く。CI に委ねたもの（--delegated）が無ければ --no-cmd は使えない")
         if not a.head or not re.match(r"^[0-9a-f]{40}$", a.head):
             die(2, "引数: verify の --head は 40 桁の SHA（{}）".format(a.head))
         extra = [n for n, v in (("--artifact", a.artifact), ("--plan", a.plan), ("--plan-hash", a.plan_hash),
@@ -488,6 +574,9 @@ def build_section(a, arts, rcs, plan, sections):
         out.append("- コマンド:")
         for c, r in zip(a.cmd, rcs):
             out.append("  - `{}` → 終了コード {}".format(norm_cmd(c), r))
+    if a.delegated:
+        out.append("- {}:".format(DELEGATED_FIELD))
+        out.extend("  - `{}`".format(c) for c in dict.fromkeys(norm_cmd(c) for c in a.delegated))
     claims = [clean(c) for c in a.claim if clean(c) != "なし"]
     if claims:
         out.append("- 主張:")
@@ -542,6 +631,18 @@ def cmd_append(a):
                 die(2, "引数: --range {} が今の節の数（{}）より大きい".format(k, len(sections)))
             if range_hash(sections, k) != a.range_hash:
                 die(4, "前提: 検証役が読んだ後に、節 1〜{} の中身が変わった（差し替え・書き換え）".format(k))
+            if a.delegated:
+                # 委ねてよいのは、範囲の implement・fix-lgtm-implement の記録にあり、委ねる repo の委ねる形で、回していないものだけ
+                recorded = set(stage_p_cmds(sections[:k]))
+                ran = {norm_cmd(c) for c in a.cmd}
+                workdir = delegable(root)
+                for d in (norm_cmd(c) for c in a.delegated):
+                    if d not in recorded:
+                        die(2, "引数: --delegated が節 1〜{} の implement・fix-lgtm-implement の記録に無い（{}）".format(k, d))
+                    if not ci_delegated(d, workdir):
+                        die(2, "引数: --delegated は CI に委ねる repo の委ねる形だけ（ci-delegated が出すもの）（{}）".format(d))
+                    if d in ran:
+                        die(2, "引数: --delegated と --cmd の両方にある（回したなら --cmd だけに書く）（{}）".format(d))
             expect = {}
             for _, c, r in recorded_cmds(sections[:k]):
                 expect[c] = r  # 同じコマンドが複数回あれば最後の記録
@@ -621,9 +722,10 @@ def section_problems(i, s, root):
 
 
 def verify_problems(sections, root):
+    """段 P の検査の欠けと、CI に委ねて欠けから外したコマンド"""
     idx = [i for i, s in enumerate(sections) if s["skill"] == "verify"]
     if not idx:
-        return ["段 P の節（verify）が無い"]
+        return ["段 P の節（verify）が無い"], []
     last = sections[idx[-1]]
     out = []
     v = last["fields"].get("判定", {}).get("value")
@@ -633,27 +735,32 @@ def verify_problems(sections, root):
     now = head_of(root)
     if h != now:
         out.append("段 P の HEAD（{}）が今の HEAD（{}）と違う。段 P の後に変更がある".format((h or "")[:12], now[:12]))
-    k, problems = range_problems(sections, idx[-1])
+    k, problems, delegated = range_problems(sections, idx[-1], root)
     out += problems
     if k is not None:
         after = [s for s in sections[k:] if s["skill"] != "verify"]
         if after:
             out.append("段 P の後に証拠の節が足された（{}）。段 P をやり直す".format(", ".join(s["skill"] or "?" for s in after)))
-    return out
+    return out, delegated
 
 
-def range_problems(sections, v):
-    """最後の verify の節（位置 v）が確かめた範囲 k と、範囲の検査の欠け。範囲を読めない・中身が変わったなら k は None"""
+def range_problems(sections, v, root):
+    """最後の verify の節（位置 v）が確かめた範囲 k と、範囲の検査の欠けと、CI に委ねて欠けから外したコマンド。
+    範囲を読めない・中身が変わったなら k は None"""
     last = sections[v]
     k, rh = range_of(last)
     if k is None or k > v:
-        return None, ["段 P の確かめた範囲を読めない"]
+        return None, ["段 P の確かめた範囲を読めない"], []
     if range_hash(sections, k) != rh:
-        return None, ["段 P の確かめた範囲（節 1〜{}）の中身が、段 P の後に書き換わった".format(k)]
+        return None, ["段 P の確かめた範囲（節 1〜{}）の中身が、段 P の後に書き換わった".format(k)], []
     ran = {c for _, c, _ in recorded_cmds([last])}
-    need = [c for sk, c, _ in recorded_cmds(sections[:k]) if sk in ("implement", "fix-lgtm-implement")]
-    missing = [c for c in dict.fromkeys(need) if c not in ran]
-    return k, ["段 P で回していないコマンドがある（{}）".format("、".join(missing))] if missing else []
+    missing = [c for c in stage_p_cmds(sections[:k]) if c not in ran]
+    # 回していないもののうち、委ねる repo の委ねる形で、検証役が委ねたと記録したものだけを外す（表は毎回今のもので判定する）
+    workdir = delegable(root) if missing else None
+    recorded = set(delegated_of(last))
+    delegated = [c for c in missing if c in recorded and ci_delegated(c, workdir)]
+    missing = [c for c in missing if c not in delegated]
+    return k, ["段 P で回していないコマンドがある（{}）".format("、".join(missing))] if missing else [], delegated
 
 
 def verify_pr_problems(sections, root):
@@ -661,14 +768,14 @@ def verify_pr_problems(sections, root):
     PR の後の巡は必ず review から始まるので、段 P の直後の節で「PR の後の巡」と「段 P の後の PR の前の直し」を分ける"""
     idx = [i for i, s in enumerate(sections) if s["skill"] == "verify"]
     if not idx:
-        return ["段 P の節（verify）が無い"]
+        return ["段 P の節（verify）が無い"], []
     v = idx[-1]
     last = sections[v]
     out = []
     verdict = last["fields"].get("判定", {}).get("value")
     if verdict != "PASS":
         out.append("段 P の判定が PASS でない（{}）".format(verdict))
-    k, problems = range_problems(sections, v)
+    k, problems, delegated = range_problems(sections, v, root)
     out += problems
     if k is not None:
         # append は範囲の hash が合えば、範囲を取った後に足された節があっても書ける。その節は段 P が見ていない
@@ -699,7 +806,7 @@ def verify_pr_problems(sections, root):
                 out.append("段 P の HEAD（{}）が今の HEAD（{}）の祖先でない（または SHA が無い）".format(h[:12], now[:12]))
     else:
         out.append("段 P の後に PR の前の工程の節（{}）がある。段 P をやり直す".format(nxt[0]["skill"] or "?"))
-    return out
+    return out, delegated
 
 
 def remote_problems(root):
@@ -801,13 +908,21 @@ def cmd_check(a):
             got = plan_field(last[0])[0]
             if got != want:
                 problems.append("{} の対象の計画が {}（{} のはず）".format(st, got or "なし", want))
+        delegated = []
         if a.verify and exists:
-            problems += verify_problems(sections, root)
+            p, d = verify_problems(sections, root)
+            problems += p
+            delegated += d
         if a.verify_pr and exists:
-            problems += verify_pr_problems(sections, root)
+            p, d = verify_pr_problems(sections, root)
+            problems += p
+            delegated += d
     if a.remote:
         # ネットワーク待ちの間に append・rotate を待たせないよう、ロックの外で呼ぶ（読むのは git の refs だけ）
         problems += remote_problems(root)
+    for c in dict.fromkeys(delegated):
+        # stdout は欠けの行だけに保つ（worker-spec.py の stage_p_problems が stdout の「欠け:」と rc を読む）
+        print("注記: CI に委ねて段 P で回していない: " + c, file=sys.stderr)
     for p in problems:
         print("欠け: " + p)
     if problems:
@@ -873,6 +988,30 @@ def cmd_range(a):
     return 0
 
 
+def cmd_ci_delegated(a):
+    """節 1〜k の implement・fix-lgtm-implement のコマンドのうち、段 P が回さず CI に委ねるもの（検証役が最初に引く）"""
+    report = a.file
+    if not re.fullmatch(r"[0-9]+", a.range):
+        die(2, "引数: --range は 0 以上の整数（{}）".format(a.range))
+    if not re.fullmatch(r"[0-9a-f]{64}", a.range_hash):
+        die(2, "引数: --range-hash は 64 桁の 16 進（{}）".format(a.range_hash))
+    k = int(a.range)
+    root = repo_root(report)
+    with Lock(report, exclusive=False):
+        fm, sections = load(report, root)
+    if sections is None:
+        die(4, "前提: 報告ファイルが無い（{}）".format(report))
+    if k > len(sections):
+        die(2, "引数: --range {} が今の節の数（{}）より大きい".format(k, len(sections)))
+    if range_hash(sections, k) != a.range_hash:
+        die(4, "前提: 検証役が読んだ後に、節 1〜{} の中身が変わった（差し替え・書き換え）".format(k))
+    workdir = delegable(root)
+    for c in stage_p_cmds(sections[:k]):
+        if ci_delegated(c, workdir):
+            print(c)
+    return 0
+
+
 def cmd_run_id(a):
     print(uuid.uuid4().hex)
     return 0
@@ -930,6 +1069,7 @@ def main(argv):
     ap.add_argument("--range")
     ap.add_argument("--range-hash")
     ap.add_argument("--value-contract")
+    ap.add_argument("--delegated", action="append", default=[])
 
     cp = sub.add_parser("check")
     common(cp)
@@ -957,6 +1097,10 @@ def main(argv):
 
     gp = sub.add_parser("range")
     common(gp)
+    dp = sub.add_parser("ci-delegated")
+    common(dp)
+    dp.add_argument("--range", required=True)
+    dp.add_argument("--range-hash", required=True)
     rp = sub.add_parser("run-id")
     common(rp)
     op = sub.add_parser("rotate")
@@ -964,7 +1108,7 @@ def main(argv):
 
     a = p.parse_args(argv)
     fn = {"append": cmd_append, "check": cmd_check, "verdict": cmd_verdict, "hash": cmd_hash,
-          "range": cmd_range, "run-id": cmd_run_id, "rotate": cmd_rotate}[a.subcmd]
+          "range": cmd_range, "ci-delegated": cmd_ci_delegated, "run-id": cmd_run_id, "rotate": cmd_rotate}[a.subcmd]
     try:
         return fn(a)
     except Fail as e:

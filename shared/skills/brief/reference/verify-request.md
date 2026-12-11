@@ -4,14 +4,15 @@
 
 ```markdown
 ## 目標
-ブランチ {ブランチ} の SHA {HEAD の SHA} で、報告ファイル {報告ファイルの絶対パス} の implement と fix-lgtm-implement の節に書いてあるコマンドを、この worktree で実際に回し、書いてある終了コードと同じになるかを確かめる。
+ブランチ {ブランチ} の SHA {HEAD の SHA} で、報告ファイル {報告ファイルの絶対パス} の implement と fix-lgtm-implement の節に書いてあるコマンドのうち、CI に委ねるもの（`ci-delegated` が出すもの）を除いたすべてを、この worktree で実際に回し、書いてある終了コードと同じになるかを確かめる。CI に委ねるものは回さずに委ねたと記録する。
 
 ## 完了条件
 - 最初に `python3 ~/.claude/scripts/evidence-report.py range --file {報告ファイルの絶対パス}` を回し、出た節の数 k と hash を控えた（読む前に取る。読んだ後に報告ファイルが差し替わったら、CLI が書くときに拒む）
-- 節 1〜k の implement と fix-lgtm-implement の節の「コマンド」を、書いてあるとおりの文字列で、この worktree ですべて回した（回せないものは FAIL にし、理由を未確認に書いた。1 つも回せないときは verify の節を書かず、止めて報告する。`--cmd` が 1 つも無い節は書けない）
+- 続けて `python3 ~/.claude/scripts/evidence-report.py ci-delegated --file {報告ファイルの絶対パス} --range <k> --range-hash <控えた hash>` を回した。rc=0 で出たコマンドは回さず、append の `--delegated "<コマンド>"` と `--unverified "CI に委ねた: <コマンド>"` に 1 件ずつ書いた（出力が空なら委ねるものは無い）。rc≠0 なら何も回さず止めて報告した（rc=2 で `ci-delegated` を知らないと言われたら、スクリプトが古いので `./setup.sh install` が要ると報告する）
+- `ci-delegated` が出したものを除く、節 1〜k の implement と fix-lgtm-implement の節の「コマンド」を、書いてあるとおりの文字列で、この worktree で回した（回せないものは FAIL にし、理由を未確認に書いた。1 つも回せないときは verify の節を書かず、止めて報告する。回すものが 0 件で委ねたものだけなら、`--cmd` の代わりに `--no-cmd` と `--delegated` で書く）
 - 結果を次のコマンドで報告ファイルに書いた（rc=0）:
-  python3 ~/.claude/scripts/evidence-report.py append --file {報告ファイルの絶対パス} --skill verify --head {HEAD の SHA} --range <k> --range-hash <控えた hash> --verdict PASS|FAIL --cmd "<回したコマンド>" --rc <終了コード> … --claim "<照合度ラベル> <確かめたこと>" --unverified "<回せなかったこと>"
-- PASS は、すべてのコマンドの終了コードが、報告ファイルに記録された終了コード（同じコマンドが複数あれば最後の記録）と同じときだけ。1 つでも違えば FAIL
+  python3 ~/.claude/scripts/evidence-report.py append --file {報告ファイルの絶対パス} --skill verify --head {HEAD の SHA} --range <k> --range-hash <控えた hash> --verdict PASS|FAIL --cmd "<回したコマンド>" --rc <終了コード> … --delegated "<委ねたコマンド>" … --claim "<照合度ラベル> <確かめたこと>" --unverified "<回せなかったこと>"
+- PASS は、回したすべてのコマンドの終了コードが、報告ファイルに記録された終了コード（同じコマンドが複数あれば最後の記録）と同じときだけ。1 つでも違えば FAIL（委ねたものは PASS・FAIL の対象外）
 
 ## 見る証拠
 - 回したコマンドの終了コードと、出力の要点
@@ -24,7 +25,8 @@
 ## 制約
 - コードを直さない。コミットしない。push しない
 - 元の報告ファイルには verify の節を CLI で追記するだけ。Edit・Write で書かない
-- 書いてあるコマンドを 1 つも回さずに PASS を書かない
+- 書いてあるコマンドを 1 つも回さずに PASS を書かない（回すものが無く、すべて `ci-delegated` が出したものだったときを除く）
+- `ci-delegated` が出したコマンドをローカルで回さない
 - 主張・未確認に秘密（トークンなど）を書かない
 - GitHub Actions を実行しない（workflow_dispatch・rerun を含む）
 - 判断が要るときは、自分で決めずに止めて報告する
