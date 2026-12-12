@@ -686,6 +686,8 @@ fm,_=m.parse(open(sys.argv[2],encoding='utf-8').read()); print(fm.get('title'))"
     assert_has "verify-spec stdout の後片付けの契機" "$OUT" "4. 検証役の報告を受けたら"
     assert_has "verify-spec stdout の後片付けのコマンド" "$OUT" \
         "worker-spec.py verify-cleanup --worktree <1 で作った worktree> --report $W/tmp/report.md"
+    assert_has "verify-spec stdout の節を書かずに止まったときの出口" "$OUT" \
+        "節を書かずに止まったと報告で確かめたら、--report の代わりに --no-verify-section"
     ws verify-spec --worktree "$W" --out "$VS"
     assert_rc "verify-spec 既にある rc=3" 3
     ws verify-spec --worktree "$W" --out "$W/verify.md"
@@ -2094,6 +2096,30 @@ cl_wt() {
     V="$CB/$1"
     git -C "$from" worktree add -q --detach "$V" "$H" 2>/dev/null || { echo "worktree を作れない: $V" >&2; return 1; }
     V="$(cd "$V" && pwd -P)"
+    # 作成を 60 秒前にする（節は作成と同じ秒だと数えないので、実行の速さに依らず「作成の後の節」にする）
+    set_mtime "$V/.git" -60
+}
+# set_mtime: $1 の mtime を今から $2 秒ずらす
+set_mtime() {
+    "$PY" -c 'import os,sys,time;t=time.time()+float(sys.argv[2]);os.utime(sys.argv[1],(t,t))' "$1" "$2"
+}
+# set_verify_time_from: 報告ファイル（AR）の最後の verify の節の見出しの時刻を、worktree $1 の作成（.git の mtime）から $2 秒の時刻にする。
+# 基準を「今」でなく作成時刻にするのは、2 回の「今」の間に秒が変わっても差が揺れないため
+set_verify_time_from() {
+    "$PY" - "$AR" "$1/.git" "$2" <<'PYEOF' || echo "節の時刻を書き換えられない" >&2
+import datetime, os, re, sys
+path, git, delta = sys.argv[1], sys.argv[2], int(sys.argv[3])
+t = int(os.stat(git).st_mtime) + delta
+stamp = datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+heads = list(re.finditer(r"^## verify — (\S+) — ", text, re.M))
+if not heads:
+    sys.exit("verify の節が無い")
+m = heads[-1]
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text[:m.start(1)] + stamp + text[m.end(1):])
+PYEOF
 }
 # cl_verify: V の中から、書いた側の報告ファイルに verify の節を書く（本番の検証役と同じ入口）
 cl_verify() {
@@ -2137,6 +2163,14 @@ run_cleanup() {
     assert_rc "verify-cleanup 2 回目 rc=0" 0
     if [[ -f "$bk-2/x.md" && -f "$bk/x.md" ]]; then pass "verify-cleanup 2 回目 -2 に書き、前の退避を残す"
     else fail "verify-cleanup 2 回目 $bk-2/x.md か $bk/x.md が無い"; fi
+    # 解決前に無い成分（absent/..）を含む指定でも、連番を解決済みのパスで決めて 2 回目は -2 に書く
+    cl --backup-root "$CB/absent/../bk9"
+    assert_rc "verify-cleanup 解決の要る退避先 1 回目 rc=0" 0
+    cl --backup-root "$CB/absent/../bk9"
+    assert_rc "verify-cleanup 解決の要る退避先 2 回目 rc=0" 0
+    if [[ -f "$CB/bk9/$today/verify-$H8/x.md" && -f "$CB/bk9/$today/verify-$H8-2/x.md" ]]; then
+        pass "verify-cleanup 解決の要る退避先 2 回目 -2 に書く"
+    else fail "verify-cleanup 解決の要る退避先 $CB/bk9/$today/verify-$H8(-2)/x.md が無い"; fi
 
     # ---------------------------------------------------- 自分と祖先を止めない（C-6）
     back="$(cd "$V" && "$PY" "$WS" verify-cleanup --worktree "$V" --report "$AR" --backup-root "$BK" --grace 1 >/dev/null 2>&1; echo "back:$?")"
@@ -2149,6 +2183,21 @@ run_cleanup() {
     ln -s "$V" "$CB/lnk"
     ws verify-cleanup --worktree "$V" --report "$AR" --backup-root "$CB/lnk/bk" --grace 1
     assert_rc "verify-cleanup 退避先が symlink 経由で worktree の下 rc=2" 2
+    # regression: リンクの後の .. は、リンクの先の親をたどる（字面で畳むと worktree の外と判定して中に書く）
+    mkdir -p "$V/tmp/a"
+    ln -s "$V/tmp/a" "$CB/lnk2"
+    ws verify-cleanup --worktree "$V" --report "$AR" --backup-root "$CB/lnk2/../bk" --grace 1
+    assert_rc "verify-cleanup 退避先がリンクの後の .. で worktree の下 rc=2" 2
+    assert_no_file "verify-cleanup 退避先がリンクの後の .. 退避しない" "$V/tmp/bk"
+    # regression: 大文字小文字を区別しない FS では、別の表記が同じ worktree を指す（文字列で比べると見逃す）
+    local upper; upper="$(dirname "$V")/$(basename "$V" | tr '[:lower:]' '[:upper:]')"
+    if [[ -e "$upper" ]]; then
+        ws verify-cleanup --worktree "$V" --report "$AR" --backup-root "$upper/bk" --grace 1
+        assert_rc "verify-cleanup 退避先が大文字小文字の別表記で worktree の下 rc=2" 2
+        assert_no_file "verify-cleanup 退避先が大文字小文字の別表記 退避しない" "$V/bk"
+    else
+        pass "verify-cleanup 退避先が大文字小文字の別表記（大文字小文字を区別する FS なので該当なし）"
+    fi
     assert_alive "verify-cleanup 退避先が worktree の下 何も止めない" "$p_in"
 
     # ---------------------------------------------------- lsof の失敗（C-7）
@@ -2167,6 +2216,20 @@ run_cleanup() {
     assert_rc "verify-cleanup lsof が rc=0 で空 rc=4" 4
     assert_no_file "verify-cleanup lsof の失敗 退避の前に止まる" "$BK"
     assert_alive "verify-cleanup lsof の失敗 何も止めない" "$p_in"
+    # 兄弟を数える worktree の一覧が引けなければ、数えられないので何もしない（0 個と取り違えて開かない）
+    local FG="$BASE/fakegit$N" realgit
+    realgit="$(command -v git)"
+    mkdir -p "$FG"
+    printf '#!/bin/sh
+case " $* " in *" worktree list "*) echo "fatal: x" >&2; exit 128;; esac
+exec "%s" "$@"
+' "$realgit" >"$FG/git"
+    chmod +x "$FG/git"
+    PATH="$FG:$PATH" cl
+    assert_rc "verify-cleanup worktree の一覧が引けない rc=4" 4
+    assert_has "verify-cleanup worktree の一覧が引けない 理由" "$ERR" "worktree の一覧が引けない"
+    assert_no_file "verify-cleanup worktree の一覧が引けない 退避しない" "$BK"
+    assert_alive "verify-cleanup worktree の一覧が引けない 何も止めない" "$p_in"
 
     # ---------------------------------------------------- 残ったら rc=1・rm を出さない（C-15）
     # ほかの利用者（root）のプロセスを worktree の下と見せる。非 root ではシグナルが EPERM で何も起きない
@@ -2221,6 +2284,8 @@ run_cleanup() {
     assert_rc "verify-cleanup --report が無い rc=2" 2
 
     # ---------------------------------------------------- 名前（C-2）
+    # 正常の節の verify-$H8 を残すと兄弟に数えられる。ここは名前の歯止めだけを見る（兄弟は M-1 の節）
+    git -C "$R" worktree remove --force "$V"
     cl_wt "verify-$H8-2" || return
     cl_verify
     cl
@@ -2257,12 +2322,19 @@ run_cleanup() {
     kill_spawned
     cl_verify
     git -C "$R" worktree remove --force "$V"
-    sleep 2
     cl_wt "verify-$H8" || return
     spawn_in "$V"; p_in=$SPID
+    # 前の試行の節を、作り直した worktree の作成の 1 秒前に置く
+    set_verify_time_from "$V" -1
     cl
-    assert_rc "verify-cleanup 古い試行の節だけ rc=4" 4
-    assert_alive "verify-cleanup 古い試行の節だけ 何も止めない" "$p_in"
+    assert_rc "verify-cleanup 古い試行の節だけ（前の秒）rc=4" 4
+    assert_alive "verify-cleanup 古い試行の節だけ（前の秒）何も止めない" "$p_in"
+    # regression: 作成と同じ秒の節は、どちらの試行のものか秒の精度で区別できないので数えない
+    set_verify_time_from "$V" 0
+    cl
+    assert_rc "verify-cleanup 古い試行の節だけ（同じ秒）rc=4" 4
+    assert_has "verify-cleanup 古い試行の節だけ（同じ秒）理由" "$ERR" "作成と同じ秒の節は数えない"
+    assert_alive "verify-cleanup 古い試行の節だけ（同じ秒）何も止めない" "$p_in"
     ws verify-cleanup --worktree "$V" --no-verify-section --backup-root "$BK" --grace 1
     assert_rc "verify-cleanup --no-verify-section rc=0" 0
     assert_dead "verify-cleanup --no-verify-section 止める" "$p_in"
@@ -2294,6 +2366,59 @@ run_cleanup() {
     printf 'r\n' >"$V/tmp/x.md"
     cl
     assert_rc "verify-cleanup ignore されない tmp のファイル rc=4" 4
+
+    # ---------------------------------------------------- 同じ SHA の兄弟（M-1）
+    # regression: 節はどの worktree が書いたかを持たない。同じ HEAD の検証役が並ぶと、片方の節でまだ検証中の
+    # もう片方まで止めていた。兄弟がいるときは、作成の後の節が全員分（1 + 兄弟の数）そろうまで止めない
+    local A B p_a p_b ra rb
+    cl_repo || return
+    cl_wt "feat-x" || return   # 名前の歯止めに当たらない worktree は兄弟に数えない
+    cl_wt "verify-$H8" || return; A="$V"
+    cl_wt "verify-$H8-2" || return; B="$V"
+    mkdir -p "$A/tmp" "$B/tmp"
+    printf 'a\n' >"$A/tmp/x.md"; printf 'b\n' >"$B/tmp/x.md"
+    spawn_in "$A"; p_a=$SPID
+    spawn_in "$B"; p_b=$SPID
+    V="$B"; cl_verify
+    V="$A"; cl
+    assert_rc "verify-cleanup 兄弟 節が 1 つ A rc=4" 4
+    assert_has "verify-cleanup 兄弟 節が 1 つ 理由" "$ERR" "同じ HEAD の検証役の worktree が他に 1 個ある"
+    V="$B"; cl
+    assert_rc "verify-cleanup 兄弟 節が 1 つ B rc=4" 4
+    assert_alive "verify-cleanup 兄弟 節が 1 つ A を止めない" "$p_a"
+    assert_alive "verify-cleanup 兄弟 節が 1 つ B を止めない" "$p_b"
+    assert_no_file "verify-cleanup 兄弟 節が 1 つ 退避しない" "$BK"
+    V="$A"; cl_verify
+    V="$B"; cl
+    assert_rc "verify-cleanup 兄弟 節が 2 つ B rc=0" 0
+    assert_dead "verify-cleanup 兄弟 節が 2 つ B を止める" "$p_b"
+    rb="$BK/$(date +%F)/$(basename "$B")/x.md"
+    if [[ "$(cat "$rb" 2>/dev/null)" == b ]]; then pass "verify-cleanup 兄弟 節が 2 つ B を退避する"; else fail "verify-cleanup 兄弟 節が 2 つ $rb が無い"; fi
+    V="$A"; cl
+    assert_rc "verify-cleanup 兄弟 節が 2 つ A rc=0" 0
+    assert_dead "verify-cleanup 兄弟 節が 2 つ A を止める" "$p_a"
+    kill_spawned
+
+    # 古い試行（A）が残ったまま新しい試行（B）が終わった: 古い方から片付ければ順に通る
+    cl_repo || return
+    cl_wt "verify-$H8" || return; A="$V"
+    cl_verify
+    set_verify_time_from "$A" 15          # A の節は A の作成の 15 秒後（今の約 45 秒前）
+    cl_wt "verify-$H8-2" || return; B="$V"
+    set_mtime "$B/.git" -30               # B の作成は A の節より後
+    cl_verify                             # B の節は今
+    V="$B"; cl
+    assert_rc "verify-cleanup 兄弟 古い試行が残る B rc=4" 4
+    V="$A"; cl
+    assert_rc "verify-cleanup 兄弟 古い試行が残る A rc=0" 0
+    git -C "$R" worktree remove --force "$A"
+    V="$B"; cl
+    assert_rc "verify-cleanup 兄弟 古い試行を消した後 B rc=0" 0
+    # ディレクトリの無い兄弟（prunable）は数えない
+    cl_wt "verify-$H8-3" || return
+    rm -rf "$V"
+    V="$B"; cl
+    assert_rc "verify-cleanup 兄弟 ディレクトリの無い兄弟は数えない rc=0" 0
 
     # ---------------------------------------------------- 引用（C-12）
     cl_repo || return

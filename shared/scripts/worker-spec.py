@@ -1389,6 +1389,7 @@ def cmd_verify_spec(a):
     print("  4. 検証役の報告を受けたら（PASS・FAIL・節を書かずに止まったのどれでも）、その場で:")
     print("     python3 ~/.claude/scripts/worker-spec.py verify-cleanup --worktree <1 で作った worktree> --report {}".format(
         shlex.quote(report)))
+    print("     節を書かずに止まったと報告で確かめたら、--report の代わりに --no-verify-section")
     return 0
 
 
@@ -1412,13 +1413,44 @@ def git_dir_real(wt, which):
     return os.path.realpath(out.strip())
 
 
+def is_verify_name(name, head):
+    """検証役の worktree の名前か。Orca はパスかブランチが競合すると -2 などの接尾辞を付ける"""
+    return re.match(r"^verify-{}(?:-\d+)?$".format(re.escape(head[:8])), name) is not None
+
+
+def sibling_verifiers(wt, head):
+    """同じ repo にいる、同じ HEAD の検証役の worktree（wt を除く。ディレクトリの無い prunable は数えない）"""
+    rc, out, err = git(wt, "worktree", "list", "--porcelain")
+    if rc != 0:
+        die(4, "前提: worktree の一覧が引けない（{}）".format(one_line(err)))
+    found = []
+    for line in out.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        path = line[len("worktree "):]
+        if not is_verify_name(os.path.basename(path), head):
+            continue
+        try:
+            if os.path.samefile(path, wt):
+                continue
+        except OSError:
+            continue  # ディレクトリが無い（prunable）。消えた兄弟を数えると、片付けられなくなる
+        found.append(path)
+    return found
+
+
 def verify_finished(report, wt, head):
-    """報告ファイルに、この worktree を作った後に書かれた、同じ HEAD の verify の節があるか。
-    worktree の作成時刻で絞るのは、同じ SHA の段 P の取り直しで残った前の試行の節で開かないため"""
+    """(終わったか, 作成の後の同じ HEAD の verify の節の数, 兄弟の数)。
+    worktree の作成時刻で絞るのは、同じ SHA の段 P の取り直しで残った前の試行の節で開かないため。
+    節はどの worktree が書いたかを持たないので、同じ HEAD の検証役（兄弟）が並ぶときは、全員分（1 + 兄弟の数）の
+    節がそろうまで終わったとみなさない。前提: この報告ファイルに同じ HEAD の verify の節を書くのは、同じ repo の
+    verify-<sha8> の検証役だけで、各 1 つ（ほかの書き手や、2 つ書く検証役がいると、まだ動いている兄弟を終わったと
+    みなしうる）。古い試行が残っていても、古い方は自分と新しい方の節を数えられるので、古い方から片付ければ順に通る"""
     with open(report, encoding="utf-8-sig") as f:
         _, sections = load_evidence_report().split_report(f.read())
     # linked worktree の .git ファイルは git worktree add が書き、通常の操作では書き直さない
     created = int(os.stat(os.path.join(wt, ".git")).st_mtime)
+    n = 0
     for s in sections:
         if s["skill"] != "verify" or s["fields"].get("HEAD", {}).get("value") != head:
             continue
@@ -1426,9 +1458,11 @@ def verify_finished(report, wt, head):
             t = datetime.datetime.fromisoformat(s["time"]).timestamp()
         except (TypeError, ValueError):
             continue
-        if t >= created:
-            return True
-    return False
+        # 同じ秒の節はどちらの試行のものか区別できないので数えない（節の時刻も作成時刻も秒に切り捨て）
+        if t > created:
+            n += 1
+    siblings = len(sibling_verifiers(wt, head))
+    return n >= 1 + siblings, n, siblings
 
 
 def ancestors():
@@ -1463,7 +1497,8 @@ def pids_under(wt, skip):
         elif line.startswith("n") and pid is not None:
             pairs += 1
             path = os.path.realpath(line[1:])
-            if (path == wt or path.startswith(wt + os.sep)) and pid not in skip:
+            # 包含は退避先と同じく under（同一性）で判定する。全プロセスの cwd を stat しないよう、表記を無視した前方一致で先に絞る
+            if pid not in skip and path.lower().startswith(wt.lower()) and under(path, wt):
                 found[pid] = comm
     if pairs == 0:
         die(4, "前提: lsof の出力を読めない（プロセスと cwd の組が無い）")
@@ -1531,14 +1566,21 @@ def backup_dest(root, name):
     return dest
 
 
-def real_of_new(path):
-    """まだ無いパスの realpath（ある親までを realpath にして、残りを足す）"""
-    path = os.path.abspath(path)
-    rest = []
-    while not os.path.exists(path):
-        path, tail = os.path.split(path)
-        rest.insert(0, tail)
-    return os.path.join(os.path.realpath(path), *rest) if rest else os.path.realpath(path)
+def under(path, wt):
+    """path が wt そのものか下か。文字列で比べない（大文字小文字を区別しない FS では、別の表記が同じ場所を指す）。
+    path の在る祖先を上へたどり、wt と同じファイルかで判定する（path はまだ無くてよい）"""
+    cur = path
+    while True:
+        if os.path.exists(cur):
+            try:
+                if os.path.samefile(cur, wt):
+                    return True
+            except OSError:
+                pass
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
 
 
 def cmd_verify_cleanup(a):
@@ -1557,9 +1599,9 @@ def cmd_verify_cleanup(a):
     if a.report and (not os.path.isabs(a.report) or not os.path.isfile(a.report)):
         die(2, "引数: --report は報告ファイルの絶対パス（{}）".format(a.report))
     name = os.path.basename(wt)
-    dest = backup_dest(os.path.expanduser(a.backup_root or DEFAULT_BACKUP_ROOT), name)
-    real_dest = real_of_new(dest)
-    if real_dest == wt or real_dest.startswith(wt + os.sep):
+    # 先に解決したパスで連番・判定・作成をそろえる（.. をリンクの前に字面で畳むと、判定と書き込みが別の場所を指す）
+    dest = backup_dest(os.path.realpath(os.path.expanduser(a.backup_root or DEFAULT_BACKUP_ROOT)), name)
+    if under(dest, wt):
         die(2, "引数: 退避先を worktree の下に置かない（消すと退避も消える）: {}".format(dest))
 
     # 歯止め（副作用の前にすべて確かめる）
@@ -1567,8 +1609,7 @@ def cmd_verify_cleanup(a):
     if rc != 0:
         die(4, "前提: HEAD が引けない（{}）".format(one_line(err)))
     head = head.strip()
-    # Orca はパスかブランチが競合すると -2 などの接尾辞を付ける
-    if not re.match(r"^verify-{}(?:-\d+)?$".format(re.escape(head[:8])), name):
+    if not is_verify_name(name, head):
         die(4, "前提: 検証役の worktree の名前（verify-{}）でない: {}".format(head[:8], name))
     common = git_dir_real(wt, "--git-common-dir")
     if git_dir_real(wt, "--git-dir") == common:
@@ -1584,9 +1625,15 @@ def cmd_verify_cleanup(a):
     if st.strip():
         # orca worktree rm（--force なし）の git worktree remove も拒む。検証役はコードを変えないので、変えたなら報告する
         die(4, "前提: 未コミット・未追跡の変更がある（消さずにオーナーに報告する）: {}".format(one_line(st)))
-    if a.report and not verify_finished(a.report, wt, head):
-        die(4, "前提: この worktree を作った後に書かれた、HEAD {} の verify の節が報告ファイルに無い"
-               "（検証役がまだ動いているか、節を書かずに終わった。後者を報告で確かめたら --no-verify-section）".format(head[:12]))
+    if a.report:
+        done, n, siblings = verify_finished(a.report, wt, head)
+        if not done and siblings:
+            die(4, "前提: 同じ HEAD の検証役の worktree が他に {} 個ある。この worktree を作った後の verify の節が {} 個で、"
+                   "全員分（{}）に足りない。古い方から片付ける（兄弟が別の報告ファイルの検証役なら、それぞれの報告で"
+                   "終わりを確かめて --no-verify-section）".format(siblings, n, siblings + 1))
+        if not done:
+            die(4, "前提: この worktree を作った後に書かれた、HEAD {} の verify の節が報告ファイルに無い"
+                   "（作成と同じ秒の節は数えない。検証役がまだ動いているか、節を書かずに終わった。後者を報告で確かめたら --no-verify-section）".format(head[:12]))
     skip = ancestors()
     pids_under(wt, skip)  # lsof が使えないなら、退避の前に止める
 
