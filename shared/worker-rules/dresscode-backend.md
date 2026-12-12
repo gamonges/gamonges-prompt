@@ -1,5 +1,5 @@
 - vitest を全件で実行しない（pnpm test・sql-test・引数なしの vitest）。対象を絞る
-- 単独の typecheck のコマンド（pnpm run typecheck・tsc・tsrs）をローカルで流さない。型は対象を絞ったテスト・下の対象ファイルに絞った lint・CI・PR 作成後の検査に任せる（12/1 にメモリ不足で PC の再起動が要った）
+- 単独の typecheck のコマンド（pnpm run typecheck・tsc・tsrs）をローカルで流さない。型は対象を絞ったテスト・下の対象ファイルに絞った lint・CI・PR 作成後の検査に任せる（12/1 にメモリ不足で PC の再起動が要った）。回していない型検査を report のコマンドに書かない（段 P は委ねる形だけを照合から外す）
 - make slot-assign が失敗したら、後続の make（docker-up・init-db・migrate など）を流さずに止まって報告する（スロットの .env が無いと共有の環境に向く）
 - develop 以外のブランチ（main・release）で make を使う前に、make -n でターゲットがあるかと向き先がスロットかを確かめる。無い・スロットでなければ流さずに報告する（HotFix で共有の DB が消えた）
 - 全体の lint:check を流さない。lint は CI と同じ設定（型情報を使う）で対象ファイルに絞り、heavy-lock の中で流す（`cd v2 && CI=true bash ~/.claude/scripts/heavy-lock.sh pnpm exec oxlint --tsconfig ./tsconfig.json -c oxlint.config.ts <差分の ts ファイル>`）。全体は CI に任せる
