@@ -148,6 +148,7 @@ branch: <ブランチ>
    - CLI は、cwd の HEAD が `--head` と同じか・追跡しているファイルに変更が無いか・節 1〜k の hash が控えと同じか（検証役が読んだ後の差し替え）を確かめる。どれかが違えば rc=4
    - PASS は、回した各コマンドの終了コードが、範囲の中で同じコマンドに記録された終了コード（同じコマンドが複数あれば最後の記録。記録の無いコマンドは 0）と一致するときだけ書ける（たとえば「該当なし」の rc=1 を記録した検索は、rc=1 で回せば合格）。委ねたコマンドは PASS・FAIL の対象外。コマンドを 1 つも回さない PASS（`--no-cmd`）は、CI に委ねたもの（`--delegated`）しか無いときだけ書ける
    - k より後に足された節は範囲に入らず、`check --verify` が「段 P の後に証拠が足された」で止める
+   - 検証役が報告したら、Orca なら `worker-spec.py verify-cleanup` で検証役の worktree をプロセスごと片付ける（`./worker-launch.md` の 5）
 5. 書いた側で `check --verify` が rc=0 なら PR に進む。`check --verify` は最後の verify の節で判定し、範囲の implement・fix-lgtm-implement のコマンドがすべて verify で回されているかも見る（`--verify-pr` も同じ）。回していないもののうち、CI に委ねる形で最後の verify が「CI に委ねた」に記録したものだけは欠けに数えず、stderr に `注記: CI に委ねて段 P で回していない: <コマンド>` を出す（stdout は `欠け:` の行だけのまま）。委ねるかは報告ファイルの repo の origin の `owner/repo` とコマンドの形で毎回決める。ほかの repo・ほかの形・委ねた記録の無いものは今までどおり欠け。FAIL・欠けなら書いた側に戻す。段 P の後にコミットしたり節を足したりしたら、段 P をやり直す（`check --verify` が HEAD の違いと範囲の後の節で止める）。PR の後の工程の前提は `check --verify-pr`（`worker-spec.py` の PR の後の `spec` と `launch-check` が呼ぶ）で、最後の verify が PASS・範囲が崩れていない・範囲と verify の間に節が無いことに加え、verify の後の最初の節が無ければ HEAD が同じ、review ならその節の HEAD（review が `--head` で記録した版）が verify の HEAD と同じで verify の HEAD が今の HEAD の祖先、それ以外なら欠け（2 巡目以降は fix で HEAD が進むので `--verify` は使えない。review の HEAD を見るのは、段 P の後・PR の後の review の前のコミットを、祖先の判定だけでは PR の後の直しと区別できないため。HEAD の無い・違う review の節なら段 P を今の HEAD でやり直す）
 
 ## この欄が保証する範囲

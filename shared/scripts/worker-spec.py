@@ -8,9 +8,12 @@
                                [--rules-dir <dir>] --repo <名前> [--pr <n> --pr-branch <b> --pr-head <SHA>]
     worker-spec.py gate        --spec <指示書>
     worker-spec.py verify-spec --worktree <wt> --out <path>
+    worker-spec.py verify-cleanup --worktree <検証役の wt> (--report <書いた側の報告ファイル>|--no-verify-section) \
+                               [--backup-root <dir>] [--grace <秒>]
     worker-spec.py launch-check --spec-file <指示書> [--launch-worktree <絶対パス>|-]
 
-orca・gh は叩かない（起動・後始末は Kaka が行う）。stdout に次に回すコマンドを出す。
+orca・gh は叩かない（起動と worktree を消す orca は、Kaka か coordinator が回す）。stdout に次に回すコマンドを出す。
+verify-cleanup だけは副作用を持つ: 検証役の worktree の tmp/*.md を退避し、cwd がその worktree の下のプロセスを止める。
 雛形は --templates-dir（既定 ~/.claude/skills/brief/reference）から読む。
 書式と手順の正典は shared/skills/brief/reference/worker-launch.md。
 
@@ -26,13 +29,17 @@ python3（mise）と /usr/bin/python3（3.9）の両方で動かす前提で書�
 
 import argparse
 import datetime
+import importlib.util
 import os
 import re
 import shlex
+import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.parse
 from typing import NoReturn
@@ -1372,12 +1379,284 @@ def cmd_verify_spec(a):
     tpl = code_block(os.path.join(templates_dir(a), "verify-request.md"))
     write_new(out, fill(tpl, {"ブランチ": branch, "HEAD の SHA": head, "報告ファイルの絶対パス": report}))
     print(out)
-    print("起動（2 段）:")
+    print("起動と後片付け:")
     print("  1. orca worktree create --repo path:{} --name verify-{} --base-branch {} --no-parent --json".format(
         shlex.quote(main), head[:8], head))
     print("  2. 応答の head が {} と一致することを確かめる（違えば起動しない）".format(head))
     print("  3. orca orchestration worker-start --spec-file {} --worktree path:<1 で作った worktree> --agent claude".format(
         shlex.quote(out)))
+    # 起こした人に後片付けを届ける（検証役の worktree の中の開発サーバーがメモリを食い続けないため）
+    print("  4. 検証役の報告を受けたら（PASS・FAIL・節を書かずに止まったのどれでも）、その場で:")
+    print("     python3 ~/.claude/scripts/worker-spec.py verify-cleanup --worktree <1 で作った worktree> --report {}".format(
+        shlex.quote(report)))
+    print("     節を書かずに止まったと報告で確かめたら、--report の代わりに --no-verify-section")
+    return 0
+
+
+# ------------------------------------------------------------ verify-cleanup
+
+DEFAULT_BACKUP_ROOT = "~/orca/worktree-tmp-backup"
+
+
+def load_evidence_report():
+    # install 先でも同じディレクトリに並ぶ。報告ファイルの書式の解析を二重に持たないため、読み込んで使う
+    spec = importlib.util.spec_from_file_location("evidence_report", ER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def git_dir_real(wt, which):
+    rc, out, err = git(wt, "rev-parse", "--path-format=absolute", which)
+    if rc != 0:
+        die(4, "前提: {} が引けない（{}）".format(which, one_line(err)))
+    return os.path.realpath(out.strip())
+
+
+def is_verify_name(name, head):
+    """検証役の worktree の名前か。Orca はパスかブランチが競合すると -2 などの接尾辞を付ける"""
+    return re.match(r"^verify-{}(?:-\d+)?$".format(re.escape(head[:8])), name) is not None
+
+
+def sibling_verifiers(wt, head):
+    """同じ repo にいる、同じ HEAD の検証役の worktree（wt を除く。ディレクトリの無い prunable は数えない）"""
+    rc, out, err = git(wt, "worktree", "list", "--porcelain")
+    if rc != 0:
+        die(4, "前提: worktree の一覧が引けない（{}）".format(one_line(err)))
+    found = []
+    for line in out.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        path = line[len("worktree "):]
+        if not is_verify_name(os.path.basename(path), head):
+            continue
+        try:
+            if os.path.samefile(path, wt):
+                continue
+        except OSError:
+            continue  # ディレクトリが無い（prunable）。消えた兄弟を数えると、片付けられなくなる
+        found.append(path)
+    return found
+
+
+def verify_finished(report, wt, head):
+    """(終わったか, 作成の後の同じ HEAD の verify の節の数, 兄弟の数)。
+    worktree の作成時刻で絞るのは、同じ SHA の段 P の取り直しで残った前の試行の節で開かないため。
+    節はどの worktree が書いたかを持たないので、同じ HEAD の検証役（兄弟）が並ぶときは、全員分（1 + 兄弟の数）の
+    節がそろうまで終わったとみなさない。前提: この報告ファイルに同じ HEAD の verify の節を書くのは、同じ repo の
+    verify-<sha8> の検証役だけで、各 1 つ（ほかの書き手や、2 つ書く検証役がいると、まだ動いている兄弟を終わったと
+    みなしうる）。古い試行が残っていても、古い方は自分と新しい方の節を数えられるので、古い方から片付ければ順に通る"""
+    with open(report, encoding="utf-8-sig") as f:
+        _, sections = load_evidence_report().split_report(f.read())
+    # linked worktree の .git ファイルは git worktree add が書き、通常の操作では書き直さない
+    created = int(os.stat(os.path.join(wt, ".git")).st_mtime)
+    n = 0
+    for s in sections:
+        if s["skill"] != "verify" or s["fields"].get("HEAD", {}).get("value") != head:
+            continue
+        try:
+            t = datetime.datetime.fromisoformat(s["time"]).timestamp()
+        except (TypeError, ValueError):
+            continue
+        # 同じ秒の節はどちらの試行のものか区別できないので数えない（節の時刻も作成時刻も秒に切り捨て）
+        if t > created:
+            n += 1
+    siblings = len(sibling_verifiers(wt, head))
+    return n >= 1 + siblings, n, siblings
+
+
+def ancestors():
+    pids = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in pids:
+        pids.add(pid)
+        rc, out, _ = run(["ps", "-o", "ppid=", "-p", str(pid)])
+        if rc != 0 or not out.strip().isdigit():
+            break
+        pid = int(out.strip())
+    pids.add(pid)
+    return pids
+
+
+def pids_under(wt, skip):
+    """cwd が wt と同じか下にあるプロセスの {PID: コマンド名}。lsof が rc=0 で解析できる出力を返さなければ止める
+    （失敗を「0 件」と取り違えると、プロセスの残った worktree を消させるため）"""
+    try:
+        # cwd を / にする: 呼び手が worktree の中にいると、lsof 自身が worktree の下のプロセスとして毎回拾われる
+        rc, out, err = run(["lsof", "-nP", "-a", "-d", "cwd", "-Fpcn"], cwd="/")
+    except OSError as e:
+        die(4, "前提: lsof を起動できない（{}）".format(e))
+    if rc != 0:
+        die(4, "前提: lsof が rc={}（{}）。プロセスを確かめられないので何もしない".format(rc, one_line(err)))
+    found, pid, comm, pairs = {}, None, "?", 0
+    for line in out.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid, comm = int(line[1:]), "?"
+        elif line.startswith("c"):
+            comm = line[1:] or "?"
+        elif line.startswith("n") and pid is not None:
+            pairs += 1
+            path = os.path.realpath(line[1:])
+            # 包含は退避先と同じく under（同一性）で判定する。全プロセスの cwd を stat しないよう、表記を無視した前方一致で先に絞る
+            if pid not in skip and path.lower().startswith(wt.lower()) and under(path, wt):
+                found[pid] = comm
+    if pairs == 0:
+        die(4, "前提: lsof の出力を読めない（プロセスと cwd の組が無い）")
+    return found
+
+
+def is_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # 回収されていないゾンビは止まった扱い（親が回収するまで kill(pid, 0) は通る）
+    rc, out, _ = run(["ps", "-o", "stat=", "-p", str(pid)])
+    return rc == 0 and bool(out.strip()) and not out.strip().startswith("Z")
+
+
+def signal_all(pids, sig):
+    """送れなかった PID（権限不足）を返す"""
+    denied = set()
+    for pid in sorted(pids):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            denied.add(pid)
+    return denied
+
+
+def stop_under(wt, skip, grace):
+    """wt の下のプロセスを止める。止めた PID と、残った PID を返す。
+    シグナルの直前に列挙し直し、そのとき下にいる PID にだけ送る（cwd が外に出た・入れ替わった PID に送らない）"""
+    names, stopped = {}, set()
+    for _ in range(2):
+        targets = pids_under(wt, skip)
+        if not targets:
+            break
+        names.update(targets)
+        signal_all(targets, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and any(is_alive(p) for p in targets):
+            time.sleep(0.1)
+        stopped |= {p for p in targets if not is_alive(p)}
+        rest = pids_under(wt, skip)
+        if rest:
+            names.update(rest)
+            signal_all(rest, signal.SIGKILL)
+            time.sleep(1)
+            stopped |= {p for p in rest if not is_alive(p)}
+    left = pids_under(wt, skip)
+    names.update(left)
+    stopped -= set(left)
+    return {p: names[p] for p in stopped}, {p: names[p] for p in left}
+
+
+def backup_dest(root, name):
+    day = os.path.join(root, datetime.date.today().isoformat())
+    dest = os.path.join(day, name)
+    n = 2
+    while os.path.lexists(dest):
+        dest = os.path.join(day, "{}-{}".format(name, n))
+        n += 1
+    return dest
+
+
+def under(path, wt):
+    """path が wt そのものか下か。文字列で比べない（大文字小文字を区別しない FS では、別の表記が同じ場所を指す）。
+    path の在る祖先を上へたどり、wt と同じファイルかで判定する（path はまだ無くてよい）"""
+    cur = path
+    while True:
+        if os.path.exists(cur):
+            try:
+                if os.path.samefile(cur, wt):
+                    return True
+            except OSError:
+                pass
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def cmd_verify_cleanup(a):
+    """段 P の検証役の worktree の後片付け。歯止めをすべて確かめてから、tmp/*.md を退避し、worktree の下の
+    プロセスを止め、消すコマンドを stdout に出す（orca worktree rm は呼び手が回す。この CLI は orca を叩かない）"""
+    if bool(a.report) == bool(a.no_verify_section):
+        die(2, "引数: --report と --no-verify-section のどちらか 1 つを渡す")
+    try:
+        grace = float(a.grace)
+    except (TypeError, ValueError):
+        die(2, "引数: --grace は秒の数（{}）".format(a.grace))
+    if not 0 < grace <= 600:
+        # 上限を置く（inf・nan で待ちが終わらない・素通りしないため）
+        die(2, "引数: --grace は 0 より大きく 600 以下の秒数（{}）".format(a.grace))
+    wt = check_worktree(a.worktree)
+    if a.report and (not os.path.isabs(a.report) or not os.path.isfile(a.report)):
+        die(2, "引数: --report は報告ファイルの絶対パス（{}）".format(a.report))
+    name = os.path.basename(wt)
+    # 先に解決したパスで連番・判定・作成をそろえる（.. をリンクの前に字面で畳むと、判定と書き込みが別の場所を指す）
+    dest = backup_dest(os.path.realpath(os.path.expanduser(a.backup_root or DEFAULT_BACKUP_ROOT)), name)
+    if under(dest, wt):
+        die(2, "引数: 退避先を worktree の下に置かない（消すと退避も消える）: {}".format(dest))
+
+    # 歯止め（副作用の前にすべて確かめる）
+    rc, head, err = git(wt, "rev-parse", "HEAD")
+    if rc != 0:
+        die(4, "前提: HEAD が引けない（{}）".format(one_line(err)))
+    head = head.strip()
+    if not is_verify_name(name, head):
+        die(4, "前提: 検証役の worktree の名前（verify-{}）でない: {}".format(head[:8], name))
+    common = git_dir_real(wt, "--git-common-dir")
+    if git_dir_real(wt, "--git-dir") == common:
+        die(4, "前提: linked worktree でない（メインチェックアウトか別の clone）: {}".format(wt))
+    if a.report:
+        rdir = os.path.dirname(os.path.realpath(a.report))
+        rc, out, err = git(rdir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if rc != 0 or os.path.realpath(out.strip()) != common:
+            die(4, "前提: 報告ファイルと別の repo の worktree: {}".format(wt))
+    rc, st, err = git(wt, "status", "--porcelain", "--untracked-files=all")
+    if rc != 0:
+        die(4, "前提: git status が失敗した（{}）".format(one_line(err)))
+    if st.strip():
+        # orca worktree rm（--force なし）の git worktree remove も拒む。検証役はコードを変えないので、変えたなら報告する
+        die(4, "前提: 未コミット・未追跡の変更がある（消さずにオーナーに報告する）: {}".format(one_line(st)))
+    if a.report:
+        done, n, siblings = verify_finished(a.report, wt, head)
+        if not done and siblings:
+            die(4, "前提: 同じ HEAD の検証役の worktree が他に {} 個ある。この worktree を作った後の verify の節が {} 個で、"
+                   "全員分（{}）に足りない。古い方から片付ける（兄弟が別の報告ファイルの検証役なら、それぞれの報告で"
+                   "終わりを確かめて --no-verify-section）".format(siblings, n, siblings + 1))
+        if not done:
+            die(4, "前提: この worktree を作った後に書かれた、HEAD {} の verify の節が報告ファイルに無い"
+                   "（作成と同じ秒の節は数えない。検証役がまだ動いているか、節を書かずに終わった。後者を報告で確かめたら --no-verify-section）".format(head[:12]))
+    skip = ancestors()
+    pids_under(wt, skip)  # lsof が使えないなら、退避の前に止める
+
+    mds = sorted(p for p in os.listdir(os.path.join(wt, "tmp")) if p.endswith(".md")
+                 and os.path.isfile(os.path.join(wt, "tmp", p))) if os.path.isdir(os.path.join(wt, "tmp")) else []
+    if mds:
+        os.makedirs(dest)
+        for p in mds:
+            shutil.copy2(os.path.join(wt, "tmp", p), os.path.join(dest, p))
+        print("退避: {}（{} 件）".format(dest, len(mds)))
+    else:
+        print("退避: なし（tmp/*.md が無い）")
+    stopped, left = stop_under(wt, skip, grace)
+    for pid, comm in sorted(stopped.items()):
+        print("止めた: {} {}".format(pid, comm))
+    if left:
+        for pid, comm in sorted(left.items()):
+            print("残った: {} {}".format(pid, comm))
+        print("欠け: {} 件のプロセスが止まらない。worktree を消さずに報告する".format(len(left)), file=sys.stderr)
+        return 1
+    print("消す（呼び手が worktree の外から回し、応答の removed とディレクトリが消えたことを確かめる）:")
+    print("  orca worktree rm --worktree {} --delete-branch --json".format(shlex.quote("path:" + wt)))
+    print("  スロットの DB コンテナを使っていたら、その repo の決まりで返す")
     return 0
 
 
@@ -1474,6 +1753,14 @@ def main(argv):
     vp.add_argument("--worktree")
     vp.add_argument("--out")
 
+    cp2 = sub.add_parser("verify-cleanup")
+    common(cp2)
+    cp2.add_argument("--worktree")
+    cp2.add_argument("--report")
+    cp2.add_argument("--no-verify-section", action="store_true")
+    cp2.add_argument("--backup-root")
+    cp2.add_argument("--grace", default="5")
+
     lp = sub.add_parser("launch-check")
     common(lp)
     lp.add_argument("--spec-file")
@@ -1484,9 +1771,9 @@ def main(argv):
         check_argv_secrets(argv)
     a = ap.parse_args(argv)
     if a.cmd is None:
-        die(2, "引数: サブコマンドが無い（context・spec・gate・verify-spec・launch-check）")
+        die(2, "引数: サブコマンドが無い（context・spec・gate・verify-spec・verify-cleanup・launch-check）")
     return {"context": cmd_context, "spec": cmd_spec, "gate": cmd_gate, "verify-spec": cmd_verify_spec,
-            "launch-check": cmd_launch_check}[a.cmd](a)
+            "verify-cleanup": cmd_verify_cleanup, "launch-check": cmd_launch_check}[a.cmd](a)
 
 
 if __name__ == "__main__":
