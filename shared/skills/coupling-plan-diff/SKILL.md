@@ -1,6 +1,6 @@
 ---
 name: coupling-plan-diff
-description: 実装計画(plan.md)とgit diffを対象に、実装前後で結合構造がどう変化したかをBefore(plan=意図)/After(diff=事実)で分析する。新規実装が結合バランスを改善/悪化させたかの事実ベース把握、`/implement` 後の振り返り、`/coupling-plan-diff` 呼び出しで使用。
+description: 実装計画の意図とGitのコード差分を照合し、結合構造がどう変わったかを分析する。実装後の振り返りに使用。
 ---
 
 実装計画(plan.md)と実際のコード差分(git diff)を対象に、実装前後で結合構造がどう変化したかを Before(plan=意図) / After(diff=事実) で分析する。`coupling-anatomy` の3軸（統合強度×距離×変動性）を判定基準として用いる。
@@ -12,7 +12,7 @@ description: 実装計画(plan.md)とgit diffを対象に、実装前後で結�
 ## パラメーター
 
 - `--plan <path>`: 対象の実装計画ファイル（デフォルト `./tmp/plan.md`）
-- diff 範囲: `git diff`（staged + unstaged）を対象とし、それが空なら `git diff HEAD~1`（直近コミット）にフォールバックする（`code-comments` と同じ cascading デフォルト）
+- diff 範囲: `git diff HEAD` で HEAD と作業ツリーの差分（staged + unstaged）を読み、空なら `git diff HEAD~1 HEAD` で直近コミットの差分を読む。
 - `--artifact`: PdM/SRE と共有する可視化ページ（Artifact）を作る（デフォルト off）。共通規約の「共有を求めたとき」の経路で、手元で読むだけなら完了報告の HTML 化で足りる。日常利用（実装後の軽量な事実ベース確認）の頻度が PdM/SRE 共有目的の可視化より高いと想定されるため、opt-in とする
 
 ## ワークフロー上の位置付け
@@ -23,14 +23,14 @@ description: 実装計画(plan.md)とgit diffを対象に、実装前後で結�
 
 ## 実行条件
 
-`--plan`（省略時 `./tmp/plan.md`）が存在しない場合、即時停止はせず、Before側（plan記載の意図）を省略し、diffから特定した After側（事実）のみで結合関係テーブル・総合判定ブロックを出力する（レポート冒頭にBefore省略の旨を明記する）。git diff・diff HEAD~1 が両方とも空の場合は比較対象がないため停止し、ユーザーに報告する。
+`--plan`（省略時 `./tmp/plan.md`）が存在しない場合は、レポート冒頭にBefore省略の旨を明記し、差分からAfterの結合関係テーブルと総合判定ブロックを出力する。パラメーター節の2つの差分がどちらも空なら、比較対象がない旨を報告して止まる。
 
 ## 実行プロセス
 
 ### フェーズ1: 入力の読み込み
 
 - [ ] `--plan` で指定された plan.md（省略時 `./tmp/plan.md`）を読み込む。存在しない場合は実行条件に従い Before 側を省略する
-- [ ] `git diff --stat` / `git status` で実際のコード変更を確認する
+- [ ] パラメーター節で選んだ差分（`--stat` で概要を確認できる）と `git status` でコード変更を確認する
 
 ### フェーズ2: plan記載とdiffの乖離チェック（plan.md が存在する場合のみ）
 
@@ -42,12 +42,12 @@ description: 実装計画(plan.md)とgit diffを対象に、実装前後で結�
 
 ### フェーズ4: 結合関係のBefore/After判定
 
-- [ ] 主要な結合関係を **10件程度に厳選**し、`coupling-anatomy` の標準フォーマット（**事実ベース変種**: フルクラス名必須、根拠は `file:L{number}`）で Before(plan記載) / After(diff実測) を判定する
-- [ ] grep/read で実クラス名・メソッド名の実在を確認してから可視化に使う
+- [ ] 主要な結合関係を **10件程度に厳選**する。Beforeは計画の行に基づく**推測ベース変種**、Afterは実コードの行に基づく**事実ベース変種**として、`coupling-anatomy` の同じ判定基準を当てる。
+- [ ] Afterのクラス名・メソッド名はgrep/readで実在を確認する。Beforeの想定とAfterの根拠はそれぞれの資料で確認し、片側の情報で他方の不足を補完して確定しない。
 
 ### フェーズ5: レポート出力
 
-`./tmp/coupling-plan-diff.md` に見取り図 + Before/After結合関係テーブル + 総合判定ブロックを出力する。
+`./tmp/coupling-plan-diff.md` に見取り図 + Before/After結合関係テーブル + 総合判定ブロックを出力する。4象限と未分類の件数はBeforeとAfterで別に数える。計画が存在しない場合は実行条件に従い Afterだけを集計する。
 
 出力の先頭には次の frontmatter を置く（書式は `python3 ~/.claude/scripts/knowledge.py spec`）:
 
