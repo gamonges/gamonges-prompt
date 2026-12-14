@@ -78,7 +78,8 @@
     "coupling-precheck": "name-only",
     "find-skills": "user-invocable-only",
     "fix-lgtm": "name-only",
-    "fix-lgtm-implement": "name-only"
+    "fix-lgtm-implement": "name-only",
+    "yomiyasu": "name-only"
   },
   "hooks": {
     "Notification": [

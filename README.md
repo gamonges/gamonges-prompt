@@ -503,6 +503,7 @@ Redash の MCP（redash-mcp-server）を、全セッションで共有する常�
 | `blog` / `outline` | ブログドラフト / アウトライン生成 |
 | `notion-adr` / `notion-qa-progress` | Notion 連携 |
 | `playwright-cli` | ブラウザ自動操作 |
+| `yomiyasu` | AI が書いた日本語を、意味を変えずに推敲する（上流 v3.5.1 を写したもの。書いた後の推敲に名前を出して呼ぶ。今の書き方の決まりと食い違うときの優先は `shared/skills/yomiyasu/LOCAL.md`、上流と更新の手順は同じフォルダの `NOTICE.md`） |
 | `context-index` | claude-context にコードベースを index（個人定義の ignore で不要ディレクトリ除外、`disable-model-invocation`） |
 | `worktree-cleanup` | マージ済み PR の worktree 一括削除（削除時に claude-context index を回収、孤児 collection の点検も行う） |
 | `strategic-ddd` / `review-strategic-ddd` | 戦略的 DDD 設計と そのレビュー |
