@@ -10,7 +10,10 @@
 
 移植後に足したもの（上流に無い、本リポジトリの追加）:
 
-- `SKILL.md` の `# yomiyasu` の見出しの次の 1 行（このフォルダの `LOCAL.md` を読む指示）
+- `SKILL.md` の `# yomiyasu` の見出しの後の空行の次に足した 1 行（このフォルダの `LOCAL.md` を読む指示。文面は次の引用）
+
+  > このフォルダに `LOCAL.md` があれば、依頼を受けたら、推敲か新規作成かを決める前に読み、書いてある優先に従います（gamonges-prompt で足した行）。
+
 - `LOCAL.md`（このリポジトリでの使う場面と、今の書き方の決まりと食い違うときの優先）
 - `NOTICE.md`（このファイル）
 
@@ -19,9 +22,11 @@
 1. 取り込む上流のタグを決め、そのタグの commit を控える
 2. `NOTICE.md` と `LOCAL.md` を残して、このフォルダの中身を消す（上流は、古いファイルが残ると名前が変わったファイルと混ざると注意している）
 3. 新しいタグの `skills/yomiyasu/` を写す
-4. `SKILL.md` に上の 1 行を当て直す
+4. `SKILL.md` の `# yomiyasu` の見出しの後に空行を 1 つ置き、上の引用の 1 行（`> ` を除いた文面）を足す。その後にも空行を 1 つ置く
+
+   description は上流のまま保ち、トリガー語を足さない（Claude は `claude/settings.json` の `name-only` で、一覧の予算を使わない）。更新先の description にトリガー語が無く、`disable-model-invocation: true` でもなければ、SKILL.md を Edit・Write・apply_patch で書くと、frontmatter の lint の hook（`shared/scripts/hook-lint-skill-frontmatter.sh`）が確認（Claude）か拒否（Codex）を出しうる。出ないこともある。確認が出たら、ユーザーの判断を待つ。Codex で止まったら、ユーザーの了承を得て、ユーザー本人に保存してもらう
 5. 上流の前の版との差分を読み、`LOCAL.md` の優先が新しい規則と合うかを見直す
-6. この NOTICE のタグ・commit を更新する
+6. この NOTICE の移植元 URL・タグ・commit を、取り込んだ同じ版に更新する（移植元 URL にもタグが入っている）
 
 ```
 MIT License
