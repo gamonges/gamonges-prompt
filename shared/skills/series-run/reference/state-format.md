@@ -104,10 +104,12 @@ worker の報告の 2 文目から、その段・工程・試行・起動時刻�
 
 | 既存の欄 | 末尾の記載例 |
 |---|---|
-| 完了報告の要約 | `試験=[{"run":"a","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","scope":"unit.config src/catalog","kind":"unit","count":12,"rc":0}]` |
-| 成果物の場所 | `根拠=[{"run":"a","log":"tmp/unit-a.log","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]` |
+| 完了報告の要約 | `試験=[{"run":"uuid4:1234567812344abc8abc123456789abc","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","scope":"src/catalog","kind":"unit","count":12,"rc":0}]` |
+| 成果物の場所 | `根拠=[{"run":"uuid4:1234567812344abc8abc123456789abc","log":"tmp/unit-a.log","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]` |
 
-元ログの先頭行は実行時に `試験={"run":"a","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","scope":"unit.config src/catalog","kind":"unit"}` の形で記録する。ログは担当段の確認済み worktree の下に置く。SHA やログを特定できない欄は `null` にし、件数を補わない。CLI は試験の終了コード、申告、元ログの集計、別試行との差を別々に表示する。旧記録の文章は出典行で確かめる。
+実行キーは [worker の指示書](./worker-spec.md) に従って、試験を起動する前に毎回発行する（`uuid4:` と小文字32桁の UUID v4）。元ログの先頭行は実行時に `試験={"run":"uuid4:1234567812344abc8abc123456789abc","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","scope":"src/catalog","kind":"unit"}` の形で記録する。ログ先頭と報告、上の2欄で同じキーを使う。ログは担当段の確認済み worktree の下に置く。SHA やログを特定できない欄は `null` にし、件数を補わない。
+
+CLI は試験の終了コード、申告、元ログの集計、別試行との差を別々に表示する。作業場所とログパスの重複や、段・試行をまたぐ現行キーの衝突は保留する。旧形式のログが複数あり、内容が同じで実行を区別できない場合は理由を示して実測を保留する。旧記録の文章は出典行で確かめる。
 
 ### `## ユーザーへの依頼`
 

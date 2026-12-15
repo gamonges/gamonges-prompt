@@ -1879,6 +1879,11 @@ worker_spec = sync.parents[2] / "series-run/reference/worker-spec.md"
 template = worker_spec.read_text(encoding="utf-8").split("```", 2)[1]
 for expected in ("試験={", "完全なコミット SHA", "ログ先頭", "SHA-256", "件数", "不明", "未測定", "未実施"):
     assert expected in template, expected
+assert 'uuid.uuid4().hex' in template and '試験コマンドを起動する前' in template
+example_key = json.loads(next(line[3:] for line in template.splitlines() if line.startswith("試験=")))["run"]
+state_format = worker_spec.with_name("state-format.md").read_text(encoding="utf-8")
+for marker in ('試験=[{', '根拠=[{', '試験={'):
+    assert marker + f'"run":"{example_key}"' in state_format
 instructions = (worker_spec.parents[1] / "SKILL.md").read_text(encoding="utf-8")
 entry = instructions[instructions.index("### 0."):instructions.index("### 1.")]
 assert "series_sync.py handoff" in entry
@@ -1989,6 +1994,101 @@ with contextlib.redirect_stdout(io.StringIO()) as handoff:
 out = handoff.getvalue()
 assert '実行"shared-path" 申告7 rc=0 未測定' in out and "catalog 再開候補 保留" in out, out
 assert "根拠変更" in out and "実測8" not in out and plan.read_bytes() == a, out
+
+m.handoff_open = real_open
+second_root = temp / "billing"
+subprocess.run(["git", "clone", "-q", str(root), str(second_root)], check=True)
+subprocess.run(["git", "-C", str(second_root), "remote", "set-url", "origin",
+                "https://github.com/example/catalog.git"], check=True)
+second_tmp = second_root / "tmp"
+second_tmp.mkdir()
+(second_tmp / "plan.md").write_text("架空の計画\n")
+other = ["billing", "example/catalog", "", "main", "2", str(second_root), "", ""]
+other_unit = [str(second_root), "billing", "design: 済み", "なし", "plan-lgtm"]
+other_design = ["billing", *attempt(second_root, "design", "1", epoch)[1:]]
+requests = "\n## ユーザーへの依頼\n\n" + table(m.REQUEST_HEADERS[0], [])
+unit_header = ["worktree", "担当の段", "工程の現在地", "待っている相手", "次"]
+catalog_unit = [str(root), "catalog", "design: 済み", "なし", "plan-lgtm"]
+state_front = f"---\nseries: {series}\nformat: 2\n---\n\n"
+
+def row_text(cells):
+    return "| " + " | ".join(cells) + " |\n"
+
+def regression_split_tables():
+    # 崩れた表の後続行だけを拾い、古い成功と混同しない。
+    source = ("## 段\n\n" + table(m.STAGE_COLUMNS, [stage]) + "\n" + row_text(other) +
+              "\n```md\n" + row_text(["fenced", *other[1:]]) + "```\n\n" +
+              table(["別表", "値"], [["unrelated", "例"]]) +
+              "\n### 写し\n\n" + row_text(["subsection", *other[1:]]))
+    series.write_text(source)
+    state_source = (state_front + units + "\n" + row_text(other_unit) + "\n## 工程の記録\n\n" +
+                    table(process_header, [design, other_design]) + requests)
+    state.write_text(state_source)
+    out = run()
+    stage_line = source.splitlines().index(row_text(other).strip()) + 1
+    unit_line = state_source.splitlines().index(row_text(other_unit).strip()) + 1
+    assert f'series.md:L{stage_line} "表の分断 段"' in out, out
+    assert f'series-run.md:L{unit_line} billing "表の分断 作業単位"' in out, out
+    assert 'billing 現在地"design: 済み"' in out and "billing 再開候補 保留" in out, out
+    assert "billing design 証拠保留（表の分断）" in out, out
+    assert "catalog design 証拠一致" in out and "catalog 再開候補 要確認" in out, out
+    assert not any(label in out for label in ("fenced", "unrelated", "subsection")), out
+
+    series.write_text("## 段\n\n" + table(m.STAGE_COLUMNS, [stage, other]))
+    failed = attempt(root, "design", "2", stamps[1], "失敗した試行")
+    failed[7] = "失敗"
+    copied = attempt(root, "design", "3", stamps[2])
+    state_source = (state_front + "## 作業単位\n\n" + table(unit_header, [catalog_unit, other_unit]) +
+                    "\n## 工程の記録\n\n" + table(process_header, [design, other_design]) +
+                    "\n```md\n" + row_text(copied) + "```\n\n" + row_text(failed) +
+                    "\n### 写し\n\n" + row_text(copied) + requests)
+    state.write_text(state_source)
+    out = run()
+    failure_line = state_source.splitlines().index(row_text(failed).strip()) + 1
+    assert f'series-run.md:L{failure_line} catalog "表の分断 工程の記録"' in out, out
+    assert 'catalog "design" 試行"2"' in out and '試行"3"' not in out, out
+    assert "catalog design 証拠保留（表の分断）" in out and "catalog 再開候補 保留" in out, out
+    assert "billing design 証拠一致" in out and "billing 再開候補 要確認" in out, out
+
+
+def regression_run_keys():
+    series.write_text("## 段\n\n" + table(m.STAGE_COLUMNS, [stage, other]))
+    first_key = "uuid4:1234567812344abc8abc123456789abc"
+    second_key = "uuid4:8765432143214abc9abc987654321abc"
+
+    def pair(key, other_key, *, other_count=12, same_path=False, mismatch=False, bad_ref=False):
+        first, first_bytes = trial(key, 1, 12, 12, filename="first.log")
+        second_name = "first.log" if same_path else "second.log"
+        second, second_bytes = trial(other_key, 2, other_count, other_count, filename=second_name, create=False)
+        if not same_path:
+            (second_tmp / second_name).write_bytes(first_bytes if mismatch else second_bytes)
+            second[:2] = ["billing", str(second_root)]
+        if mismatch:
+            second[-1] = second[-1].replace(hashlib.sha256(second_bytes).hexdigest(),
+                                            hashlib.sha256(first_bytes).hexdigest())
+        if bad_ref:
+            second[-1] = second[-1].replace(other_key, "unclaimed")
+        state.write_text(state_front + "## 作業単位\n\n" + table(unit_header, [catalog_unit, other_unit]) +
+                         "\n## 工程の記録\n\n" + table(process_header, [first, second]) + requests)
+        return run()
+
+    out = pair(first_key, second_key)
+    assert out.count("実測12") == 2 and out.count('":L2') == 2 and "未測定" not in out, out
+    out = pair("case-1", "case-1")
+    assert out.count("旧形式のログから実行を区別できない") == 2 and "実測12" not in out, out
+    out = pair(first_key, first_key, same_path=True)
+    assert out.count("ログの使い回し") == 2 and "実測12" not in out, out
+    for other_count in (12, 13):
+        out = pair(first_key, first_key, other_count=other_count)
+        assert out.count("実行キーの衝突") == 2 and "実測12" not in out and "実測13" not in out, out
+    out = pair(first_key, second_key, mismatch=True)
+    assert out.count("実測12") == 1 and "ログ先頭と試験条件の対応を照合できない" in out, out
+    out = pair(first_key, second_key, bad_ref=True)
+    assert out.count("実測12") == 1 and "申告のない根拠キー" in out and "ログ参照または SHA-256 欠落" in out, out
+
+
+regression_split_tables()
+regression_run_keys()
 PYEOF
     then
         pass "AC-7: 試行と証拠・旧表と現行表・再開時の再照合"

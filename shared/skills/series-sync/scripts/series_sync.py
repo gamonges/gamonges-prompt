@@ -1104,6 +1104,14 @@ def print_handoff_reviews(key, stages, result):
     return stable and not (result.reviews.problems or incomplete_comments)
 
 
+HANDOFF_CONTINUATIONS = ("段", "作業単位", "工程の記録")
+HANDOFF_SPLITS = frozenset("表の分断 " + name for name in HANDOFF_CONTINUATIONS)
+
+
+def table_separator(cells):
+    return all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells)
+
+
 def handoff_tables(lines, names):
     outside, unclosed = scan_fences(lines)
     heads = [(i, line[3:].strip()) for i, line in enumerate(lines) if outside[i] and line.startswith("## ")]
@@ -1127,23 +1135,36 @@ def handoff_tables(lines, names):
                 parsed = parse_table(lines, (i, end))
                 header, rows, (_, stop) = parsed
                 separator = split_row(lines[i + 1]) if i + 1 < stop else []
-                if len(separator) != len(header) or not all(re.fullmatch(r":?-{3,}:?", s) for s in separator):
+                if len(separator) != len(header) or not table_separator(separator):
                     problems.append((None, i + 2, "表の区切り不正 " + name))
                 else:
                     numbered_rows = list(enumerate(rows, i + 3))
-                    if name == "ユーザーへの依頼":
-                        split_at = None
+                    split_at = None
+                    request = name == "ユーザーへの依頼"
+                    if request or name in HANDOFF_CONTINUATIONS:
                         for j in range(stop, end):
-                            if not outside[j] or not lines[j].lstrip().startswith("|"):
+                            if not outside[j] or not lines[j].strip():
+                                continue
+                            if not lines[j].lstrip().startswith("|"):
+                                if request:
+                                    continue
+                                break
+                            cells = split_row(lines[j])
+                            if (not request and cells != header and j + 1 < end and outside[j + 1]
+                                    and lines[j + 1].lstrip().startswith("|")):
+                                separator = split_row(lines[j + 1])
+                                if len(separator) == len(cells) and table_separator(separator):
+                                    break
+                            data_row = cells != header and not table_separator(cells)
+                            if not request and not data_row:
                                 continue
                             if split_at is None:
                                 split_at = j + 1
-                            cells = split_row(lines[j])
-                            if cells != header and not all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+                            if data_row:
                                 numbered_rows.append((j + 1, cells))
-                        if split_at is not None:
+                        if request and split_at is not None:
                             problems.append((None, split_at, "表の分断 " + name))
-                    tables[name] = (header, numbered_rows, i + 1)
+                    tables[name] = (header, numbered_rows, i + 1, split_at if not request else None)
                 break
         if name not in tables and not any(problem[2].endswith(name) for problem in problems):
             problems.append((None, start + 1, "表の欠落 " + name))
@@ -1152,7 +1173,7 @@ def handoff_tables(lines, names):
 
 def handoff_stages(series):
     tables, problems = handoff_tables(series.lines, ("段",))
-    header, rows, line = tables.get("段", ([], [], 1))
+    header, rows, line, split_at = tables.get("段", ([], [], 1, None))
     if len(set(header)) != len(header) or not set(STAGE_COLUMNS).issubset(header):
         return {}, {}, problems + [(None, line, "段の表の見出し不正")]
     stages = {}
@@ -1161,6 +1182,10 @@ def handoff_stages(series):
     name_col = header.index("段")
     names = Counter((row + [""] * width)[name_col] for _, row in rows if len(row) <= width)
     for line, row in rows:
+        if split_at is not None and line >= split_at:
+            name = row[name_col] if name_col < len(row) else ""
+            problems.append((name if names[name] == 1 and STAGE_RE.fullmatch(name) else None,
+                             line, "表の分断 段"))
         if len(row) > width:
             problems.append((None, line, "段の行の列数不正"))
             continue
@@ -1206,6 +1231,7 @@ STEPS_BY_STAGE_TYPE = {"": PR_STEPS, "pr": PR_STEPS,
                        "kaizen-draft": COMMON_WORKER_STEPS | {"draft", "submit", "register"}}
 WORKER_STEPS = COMMON_WORKER_STEPS | PR_WORKER_STEPS | {"verify", "draft"}
 SHA256_RE = re.compile(r"[a-f0-9]{64}")
+RUN_KEY_RE = re.compile(r"uuid4:[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}")
 ORIGIN_RE = re.compile(r"(?:https?://|ssh://(?:git@)?|git@)github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$")
 RUN_FIELDS = ("run", "sha", "scope", "kind")
 SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
@@ -1256,7 +1282,7 @@ def handoff_snapshot(path, root=None, keep_bytes=False):
 def state_rows(lines, stages):
     tables, problems = handoff_tables(lines, STATE_TABLES)
     result = {key: [] for key in STATE_TABLES}
-    for key, (header, rows, header_line) in tables.items():
+    for key, (header, rows, header_line, split_at) in tables.items():
         if header not in STATE_TABLES[key]:
             problems.append((None, header_line, "見出し不正 " + key))
             continue
@@ -1264,6 +1290,8 @@ def state_rows(lines, stages):
         column = header.index(stage_col)
         for line, cells in rows:
             name = cells[column] if column < len(cells) and cells[column] in stages else None
+            if split_at is not None and line >= split_at:
+                problems.append((name, line, "表の分断 " + key))
             if len(cells) != len(header):
                 problems.append((name, line, "列数不正 " + key))
             elif name is None:
@@ -1286,7 +1314,7 @@ def recorded_decisions(lines, attempts):
         "ユーザーの決定": ["日付", "内容", "効く作業単位", "配布済み"],
         "直さないと決めた指摘": ["番号", "作業単位", "出どころ", "指摘の要旨", "直さない理由", "根拠", "PR 本文"],
     }
-    for section, (header, rows, _) in tables.items():
+    for section, (header, rows, _, _) in tables.items():
         if header != headers[section]:
             continue
         for _, cells in rows:
@@ -1402,7 +1430,9 @@ def run_index(cell, marker):
 
 
 def valid_claim(claim):
-    return (full_oid(claim.get("sha")) is not None
+    run = claim["run"]
+    return ((not run.startswith("uuid4:") or RUN_KEY_RE.fullmatch(run) is not None)
+            and full_oid(claim.get("sha")) is not None
             and all(isinstance(claim.get(key), str) and claim[key].strip() for key in ("scope", "kind"))
             and type(claim.get("count")) is int and claim["count"] >= 0 and type(claim.get("rc")) is int)
 
@@ -1422,8 +1452,9 @@ class HandoffLocal:
         self.proofs = {}
         self.changed_proofs = set()
         self.decisions = set()
-        self.log_uses = defaultdict(list)
-        self.log_content = defaultdict(set)
+        self.log_uses = Counter()
+        self.run_uses = Counter()
+        self.legacy_log_content = Counter()
         self.attempts_by_step = {}
         self.message = "状態なし" if self.snapshot[0] == "なし" else "状態読取不能"
         if data is not None:
@@ -1505,11 +1536,13 @@ class HandoffLocal:
                 path = log if isinstance(log, str) else None
                 expected = field(refs.get(run), "sha256")
                 if valid_attempt and path:
-                    self.log_uses[root, PurePosixPath(path)].append((name, line, run))
-                count, total_line, reason = self.read_measurement(name, root, valid_attempt, claim, path, expected, line)
+                    self.log_uses[root, PurePosixPath(path)] += 1
+                if valid_attempt and run.startswith("uuid4:") and valid_claim(claim):
+                    self.run_uses[run] += 1
+                count, total_line, reason = self.read_measurement(name, root, valid_attempt, claim, path, expected)
                 self.measurements.append((name, line, row, claim, path, count, total_line, reason))
 
-    def read_measurement(self, name, root, valid_attempt, claim, path, expected, state_line):
+    def read_measurement(self, name, root, valid_attempt, claim, path, expected):
         if not valid_attempt or not valid_claim(claim):
             return None, None, "試行・条件・作業場所の照合不足"
         if not isinstance(path, str) or not isinstance(expected, str) or not SHA256_RE.fullmatch(expected):
@@ -1522,9 +1555,10 @@ class HandoffLocal:
         snapshot = (digest, info.st_mtime_ns)
         if self.proofs.setdefault(key, snapshot) != snapshot:
             self.changed_proofs.add(key)
-        self.log_content[digest].add((name, state_line, claim["run"]))
         if digest != expected:
             return None, None, "ログのハッシュ不一致"
+        if reason is None and not claim["run"].startswith("uuid4:"):
+            self.legacy_log_content[digest] += 1
         return count, line, reason
 
     def print_requests(self):
@@ -1568,8 +1602,12 @@ class HandoffLocal:
                 proof = self.proofs.get(key)
                 if key in changed:
                     measured, reason = None, "根拠変更・再確認"
-                elif len(self.log_uses[root, PurePosixPath(path)]) > 1 or (proof and len(self.log_content[proof[0]]) > 1):
+                elif self.log_uses[root, PurePosixPath(path)] > 1:
                     measured, reason = None, "ログの使い回し"
+                elif self.run_uses[claim["run"]] > 1:
+                    measured, reason = None, "実行キーの衝突"
+                elif measured is not None and proof and self.legacy_log_content[proof[0]] > 1:
+                    measured, reason = None, "旧形式のログから実行を区別できない"
             if reason:
                 self.holds[name].add("試験の根拠に要確認あり")
             source = "%s / %s" % (origin, quote(path)) if path else origin
@@ -1621,6 +1659,9 @@ class HandoffLocal:
         path = HANDOFF_ARTIFACTS[step]
         snapshot, data = self.artifacts[name][path]
         line, row = record or (unit[0], {})
+        if HANDOFF_SPLITS & (self.holds[name] | self.holds[None]):
+            print("  %s %s 証拠保留（表の分断） %s / series-run.md:L%d" % (name, step, path, line))
+            return
         start = read_time(row.get("起動時刻", ""))
         matches = bool(data and row.get("worktree") == str(root))
         if step == "checks" and matches:
@@ -1688,8 +1729,8 @@ def cmd_handoff(args):
     if not stages:
         return 1
     local = HandoffLocal(series, stages)
-    for name, _, _ in problems:
-        local.holds[name].add("シリーズの段の記録を再確認")
+    for name, _, reason in problems:
+        local.holds[name].add(reason if reason in HANDOFF_SPLITS else "シリーズの段の記録を再確認")
     keys = defaultdict(list)
     for name, stage in stages.items():
         if name in unavailable:
