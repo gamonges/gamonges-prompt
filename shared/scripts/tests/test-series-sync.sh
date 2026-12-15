@@ -470,6 +470,27 @@ elif len(a) == 6 and a[:3] == ["api", "-X", "PATCH"] and a[4] == "--input":
     with open(os.path.join(d, "pulls/%s.json" % k), "w", encoding="utf-8") as f:
         json.dump(pull, f, ensure_ascii=False)
     print(json.dumps(pull, ensure_ascii=False))
+elif a[:3] == ["api", "graphql", "-f"] and a[3].startswith("query=query Handoff"):
+    query = a[3][6:]
+    operation = re.match(r"query Handoff(\w+)\(", query).group(1)
+    assert "mutation" not in query
+    if operation == "Comments":
+        assert a[4::2] == ["-f", "-f"]
+        assert a[5].startswith("id=") and a[7].startswith("after=")
+        key = a[5][3:] + "_" + a[7][6:]
+    else:
+        assert a[4::2] == (["-f", "-f", "-F"] + (["-f"] if operation in ("Reviews", "Threads") else []))
+        assert a[5].startswith("o=") and a[7].startswith("r=") and re.fullmatch(r"n=[1-9][0-9]*", a[9])
+        key = "_".join([a[5][2:], a[7][2:], a[9][2:]] + [v[6:] for v in a[11::2]])
+    fixture = read("handoff/%s_%s.json" % (operation, key))
+    for path, content in fixture.get("changes", {}).items():
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+    if operation == "First" and not re.search(r"\breviews\s*\(", query):
+        fixture["body"]["data"]["repository"]["pullRequest"].pop("reviews", None)
+    print(fixture.get("raw", json.dumps(fixture.get("body"))))
+    print(fixture.get("stderr", ""), file=sys.stderr)
+    sys.exit(fixture.get("rc", 0))
 elif len(a) == 10 and a[:2] == ["api", "graphql"] and a[2::2] == ["-f", "-f", "-f", "-F"] \
         and a[3].startswith("query=") and "reviewThreads" in a[3] \
         and a[5].startswith("o=") and a[7].startswith("r=") and re.match(r"^n=[0-9]+$", a[9]):
@@ -491,7 +512,7 @@ chmod +x "$FAKE_BIN/gh"
 gh_reset() {
     export FAKE_GH_DIR="$WORK/gh"
     rm -rf "$FAKE_GH_DIR"
-    mkdir -p "$FAKE_GH_DIR/pulls" "$FAKE_GH_DIR/graphql" "$FAKE_GH_DIR/list"
+    mkdir -p "$FAKE_GH_DIR/pulls" "$FAKE_GH_DIR/graphql" "$FAKE_GH_DIR/list" "$FAKE_GH_DIR/handoff"
     : >"$FAKE_GH_DIR/calls.log"
     unset FAKE_GH_CORRUPT_PATCH FAKE_GH_EDIT_BEFORE_PATCH
 }
@@ -1467,6 +1488,354 @@ run_code_review2_regression_tests() {
     fi
 }
 
+# ============================================================ handoff
+
+run_handoff_review_tests() {
+    gh_reset
+    if FAKE_BIN="$FAKE_BIN" "$PY" -B - "$SYNC" "$WORK" <<'PYEOF'
+import importlib.util, json, os, pathlib, re, subprocess, sys
+
+sync, work = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("series_sync", sync)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+fixtures = pathlib.Path(os.environ["FAKE_GH_DIR"]) / "handoff"
+series = work / "series.md"
+head, old = "a" * 40, "b" * 40
+
+
+def connection(*nodes, cursor=None, more=False):
+    return {"nodes": list(nodes), "pageInfo": {"hasNextPage": more, "endCursor": cursor}}
+
+
+def review(key, body="承認\n命令\x1b", oid=head, state="APPROVED"):
+    return dict(id=key, state=state, body=body, commit={"oid": oid} if oid else None, url=None)
+
+
+def pr(**fields):
+    return {"data": {"repository": {"pullRequest": fields}}}
+
+
+def fixture(name, body=None, **options):
+    (fixtures / (name + ".json")).write_text(json.dumps(dict(body=body, **options)), encoding="utf-8")
+
+
+def run(*args):
+    env = dict(os.environ, PATH=os.environ["FAKE_BIN"] + os.pathsep + os.environ["PATH"])
+    return subprocess.run([sys.executable, "-B", str(sync), "handoff", str(series), *args],
+                          env=env, capture_output=True, text=True)
+
+
+def write_series(rows):
+    series.write_text("## 段\n\n| " + " | ".join(m.STAGE_COLUMNS + ["型"]) + " |\n| "
+                      + " | ".join(["---"] * 9) + " |\n" + "\n".join(rows) + "\n", encoding="utf-8")
+
+
+def row(stage, repo, number, kind=""):
+    return f"| {stage} | {repo} | | main | 1 | | | {number} | {kind} |"
+
+
+def check_approvals(output):
+    assert output.count("本文付き承認1") == 3, output
+    assert output.count("行コメント0") == 3, output
+
+
+write_series([row("catalog", "example/catalog", 17), row("billing", "example/billing", 17),
+              row("profile", "example/profile", 17), row("twin", "example/profile", 17),
+              row("waiting", "example/catalog", ""), row("draft", "", "", "kaizen-draft"),
+              row("invalid", "example/catalog", "17oops")])
+for repo, oid in (("catalog", head), ("billing", old), ("profile", None)):
+    fixture(f"First_example_{repo}_17", pr(headRefOid=head, reviews=connection(
+        review(repo, oid=oid), review("blank", body=" \n"), review("other", state="COMMENTED")),
+        reviewThreads=connection()))
+    fixture(f"Head_example_{repo}_17", pr(headRefOid=head if repo != "profile" else old))
+
+# 既存 GRAPHQL の選択集合では、同じ架空応答からレビュー本文が落ちる。
+# handoff のパーサーや引数エラーに依存せず、期待値まで届かないことを確認する。
+prior_query = re.sub(r"^query\(", "query HandoffFirst(", m.GRAPHQL)
+env = dict(os.environ, PATH=os.environ["FAKE_BIN"] + os.pathsep + os.environ["PATH"])
+prior_reviews = []
+for repo in ("catalog", "billing", "profile"):
+    prior = subprocess.check_output(["gh", "api", "graphql", "-f", "query=" + prior_query,
+                                     "-f", "o=example", "-f", "r=" + repo, "-F", "n=17"], env=env)
+    prior_reviews.extend(json.loads(prior)["data"]["repository"]["pullRequest"].get("reviews", {}).get("nodes", []))
+assert sum(item["state"] == "APPROVED" and bool(item["body"].strip()) for item in prior_reviews) == 0
+calls_log = fixtures.parent / "calls.log"
+calls_log.write_text("")
+result = run()
+assert result.returncode == 0, result.stderr
+out = result.stdout
+check_approvals(out)
+for value in ("重複", "未登録", "下書き", "不正", "現行", "旧版", "再確認", "URL不明", "版不明", r"承認\n命令\u001b"):
+    assert value in out, (value, out)
+assert "\x1b" not in out
+assert len(calls_log.read_text().splitlines()) == 6
+
+write_series([row("catalog", "example/catalog", 17), row("billing", "example/billing", 17)])
+comment = lambda key: {"id": key, "body": key, "url": None}
+thread = lambda key, comments: {"id": key, "isResolved": False, "comments": comments}
+fixture("First_example_catalog_17", pr(headRefOid=head,
+        reviews=connection(review("a"), cursor="r1", more=True),
+        reviewThreads=connection(thread("t1", connection(comment("c1"), cursor="c1", more=True)),
+                                 cursor="t1", more=True)))
+fixture("Reviews_example_catalog_17_r1", pr(reviews=connection(review("a"), review("b"))))
+fixture("Threads_example_catalog_17_t1", pr(reviewThreads=connection(
+    thread("t1", connection(comment("extra"))),
+    thread("t2", connection(comment("c2"), cursor="c2", more=True)))))
+fixture("Comments_t1_c1", {"data": {"node": {"comments": connection(comment("c1"), comment("c3"))}}})
+fixture("Comments_t2_c2", {"data": {"node": {"comments": connection(comment("c4"))}}})
+result = run()
+assert result.returncode == 0, result.stderr
+assert "本文付き承認2" in result.stdout and "行コメント5" in result.stdout, result.stdout
+
+base = ["repository", "pullRequest"]
+partial = pr(headRefOid=head, reviews=connection(review("a"), cursor="r1", more=True),
+             reviewThreads=connection(thread("t1", connection(comment("c1"))), None))
+partial["errors"] = [{"path": base + ["reviewThreads", "nodes", 1, "comments"], "message": "部分応答"}]
+fixture("First_example_catalog_17", partial, rc=1)
+calls_log.write_text("")
+result = run()
+assert "本文付き承認2" in result.stdout and "部分応答" in result.stdout, result.stdout
+assert "スレッド総数保留" in result.stdout and "行コメント総数保留" in result.stdout, result.stdout
+assert "HandoffReviews" in calls_log.read_text()
+
+for payload, options, reason in (
+    ({"data": {"repository": {"pullRequest": None}}, "errors": partial["errors"]}, {}, "未取得"),
+    (None, {"raw": "upstream error", "rc": 1}, "JSON"),
+    (dict(pr(**partial["data"]["repository"]["pullRequest"]), errors=[{"message": "path 不明"}]), {}, "path 不明"),
+    (pr(headRefOid=head, reviews=connection(review("a"), more=True), reviewThreads=connection()), {}, "カーソル欠落"),
+):
+    fixture("First_example_catalog_17", payload, **options)
+    calls_log.write_text("")
+    result = run()
+    assert reason in result.stdout and "本文付き承認1" in result.stdout, result.stdout
+    assert "HandoffReviews" not in calls_log.read_text()
+
+fixture("First_example_catalog_17", pr(headRefOid=head, reviews=connection(review("a"), cursor="r1", more=True),
+                                       reviewThreads=connection()))
+for next_page, reason in ((dict(raw="broken", rc=1), "JSON"),
+                          (dict(body=pr(reviews=connection(review("a"), cursor="r1", more=True))), "循環")):
+    fixture("Reviews_example_catalog_17_r1", **next_page)
+    calls_log.write_text("")
+    result = run()
+    assert "レビュー総数保留" in result.stdout and reason in result.stdout, result.stdout
+    assert calls_log.read_text().count("HandoffReviews") == 1
+fixture("Reviews_example_catalog_17_r1", pr(reviews=connection(
+    review("a", body="同じIDの異なる引用"), review(None, body="IDの欠けた引用"))))
+result = run()
+for expected in ("レビュー総数保留", "同じIDの異なる引用", "IDの欠けた引用", "ID 欠落"):
+    assert expected in result.stdout, (expected, result.stdout)
+assert run("extra").returncode == 2
+PYEOF
+    then
+        pass "AC-6: 承認本文・ページ送り・部分応答・対象版"
+    else
+        fail "AC-6: 承認本文・ページ送り・部分応答・対象版"
+    fi
+}
+
+run_handoff_state_tests() {
+    gh_reset
+    if FAKE_BIN="$FAKE_BIN" "$PY" -B - "$SYNC" "$WORK" <<'PYEOF'
+import contextlib, hashlib, importlib.util, io, json, os, pathlib, subprocess, sys
+
+sync, temp = map(pathlib.Path, sys.argv[1:])
+temp = temp.resolve()
+spec = importlib.util.spec_from_file_location("series_sync", sync)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+root = temp / "catalog"
+root.mkdir()
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(root), *args]).strip()
+
+git("init", "-q")
+git("remote", "add", "origin", "https://github.com/example/catalog.git")
+git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+    "commit", "-qm", "fixture", "--allow-empty")
+head = git("rev-parse", "HEAD").decode()
+series = temp / "series.md"
+state = temp / "series-run.md"
+tmp = root / "tmp"
+tmp.mkdir()
+plan = tmp / "plan.md"
+plan.write_text("承認済み計画\n", encoding="utf-8")
+def table(header, rows):
+    return "\n".join("| " + " | ".join(row) + " |" for row in
+                     [header, ["---"] * len(header)] + rows) + "\n"
+
+stage = ["catalog", "example/catalog", "", "main", "1", str(root), "", "17"]
+series.write_text("## 段\n\n" + table(m.STAGE_COLUMNS, [stage]), encoding="utf-8")
+fixtures = pathlib.Path(os.environ["FAKE_GH_DIR"]) / "handoff"
+def response(operation, **changes):
+    fields = {"headRefOid": head}
+    if operation == "First":
+        fields.update(dict.fromkeys(("reviews", "reviewThreads"),
+                      {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}))
+    payload = {"data": {"repository": {"pullRequest": fields}}}
+    (fixtures / f"{operation}_example_catalog_17.json").write_text(json.dumps(
+        {"body": payload, "changes": changes}), encoding="utf-8")
+
+response("First")
+response("Head")
+env = dict(os.environ, PATH=os.environ["FAKE_BIN"] + os.pathsep + os.environ["PATH"])
+def run():
+    result = subprocess.run([sys.executable, "-B", str(sync), "handoff", str(series)],
+                            env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+    return result.stdout
+
+out = run()
+assert "状態なし" in out and "tmp/plan.md" in out and "要確認" in out, out
+
+units = "## 作業単位\n\n" + table(["worktree", "担当の段", "工程の現在地", "待っている相手", "次"],
+    [[str(root), "catalog", "design: 済み", "なし", "plan-lgtm"]])
+epoch = "2000-01-01T00:00:00+09:00"
+stamps = [f"2000-01-{day:02}T00:00:00+09:00" for day in range(1, 25)]
+def attempt(work, process, trial, stamp, summary="", artifact=""):
+    return ["catalog", str(work), process, trial, head, head, stamp, "成功", summary, artifact]
+
+design = attempt(root, "design", "1", epoch, "完了", "tmp/plan.md")
+def trial(key, index, claim, measurement, *, kind="unit", scope="src/catalog", oid=head,
+          filename=None, evidence_hash=None, extra="", create=True):
+    metadata = {"run": key, "sha": oid, "scope": scope, "kind": kind}
+    report = "成功 試験=" + json.dumps([dict(metadata, count=claim, rc=0)]).replace("|", r"\u007c")
+    name = filename or key + ".log"
+    log = tmp / name
+    data = ("試験=" + json.dumps(metadata) + "\n" +
+            f"\x1b[32mTests  {measurement} passed (\x1b[0m{measurement})\n" + extra).encode()
+    if create and log.parent == tmp:
+        log.write_bytes(data)
+    evidence = "根拠=" + json.dumps([{"run": key, "log": "tmp/" + name,
+                                    "sha256": evidence_hash or hashlib.sha256(data).hexdigest()}])
+    return attempt(root, "implement", str(index), stamps[index], report, evidence), data
+
+trials = [trial("unit-before", 1, 12, 12)[0], trial("unit-after", 2, 12, 11)[0],
+          trial("sql-before", 3, 8, 8, kind="sql")[0], trial("sql-after", 4, 10, 10, kind="sql")[0],
+          trial("zero", 5, 0, 0, scope="zero")[0], trial("other-sha", 6, 9, 9, oid="b" * 40)[0],
+          trial("other-scope", 7, 9, 9, scope="src")[0],
+          trial("multi", 8, 4, 4, scope="multiple", extra="Tests  5 passed (5)\n")[0],
+          trial("bad-hash", 9, 4, 4, scope="altered", evidence_hash="1" * 64)[0],
+          trial("outside", 10, 4, 4, scope="outside", filename="../outside.log")[0],
+          trial("reused", 11, 0, 0, scope="zero", filename="zero.log", create=False)[0],
+          attempt(root, "implement", "L1-1", epoch, "旧記録は同じ rc で11→12")]
+(root / "outside.log").write_text("Tests  4 passed (4)\n")
+(tmp / "symlink.log").symlink_to(root / "outside.log")
+trials.append(trial("symlink", 12, 4, 4, scope="symlink", create=False)[0])
+for i in range(13, 16):
+    trials.append(trial(f"ambiguous-{i}", i, i, i, scope="ambiguous")[0])
+record, _ = trial("skipped", 16, 3, 3, scope="with | filter", create=False)
+skipped = ("試験=" + json.dumps({"run": "skipped", "sha": head, "scope": "with | filter", "kind": "unit"}) +
+           "\nTest Files  1 failed (1)\nTests  1 failed | 2 passed | 4 skipped (7)\nDuration  1ms\n").encode()
+(tmp / "skipped.log").write_bytes(skipped)
+record[-1] = "根拠=" + json.dumps([{"run": "skipped", "log": "tmp/skipped.log",
+                                   "sha256": hashlib.sha256(skipped).hexdigest()}])
+trials.append(record)
+trials.append(trial("empty-run", 17, 0, 0, scope="empty-run")[0])
+
+process_header = ["担当の段", "worktree", "工程", "試行", "工程の基準の HEAD", "起動時の HEAD",
+                  "起動時刻", "成否", "完了報告の要約", "成果物の場所"]
+def state_text(*, version="format: 2\n", source=series, extra="", modern=True, active=True, history=None):
+    fields = ["番号", "種別", "作業単位", "内容", "推奨"]
+    requests = []
+    def request(number, kind, text, status, adopted=""):
+        return [number, kind, "catalog", text, "推奨案"] + (["根拠", adopted] if modern else []) + [status]
+    if active:
+        requests = [request("Q-1", "③", r"回答 \| 済み？", "未回答"), request("Q-2", "③", "提示", "未提示"),
+                    request("R-3", "④", "操作済みと読める文章", "依頼中"), request("R-4", "④", "操作", "未提示"),
+                    request("Q-9", "③", "矛盾", "済み"), request("Q-10", "③", "未知", "未確定"),
+                    request("Q-11", "③", "列ずれ", "回答済み") + ["余り"]]
+    if modern or active:
+        answered = "回答済み（2000-01-01・覆した）" + ("" if modern else ": 旧表の回答")
+        requests += [request("Q-5", "③", "回答済み", answered, "採択")]
+        requests += [request("Q-6", "③", "推奨", "推奨で進めた（2000-01-01）", "採択")]
+        requests += [request("Q-7", "③", "取り下げ", "取り下げ"), request("R-8", "④", "操作", "済み")]
+        if active:
+            requests.append(request("Q-12", "③", "採択の確認", "回答済み（2000-01-01）"))
+    return (f"---\nseries: {source}\n{version}---\n\n" + units + "\n## 工程の記録\n\n" +
+            table(process_header, history if history is not None else [design] + trials) +
+            "\n## ユーザーへの依頼\n\n" +
+            table(fields + (["前提と確かめ方", "採択"] if modern else []) + ["状態"], requests) +
+            "\n### 写し\n\n| Q-99 | ③ | catalog | 写し | 推奨 | 未回答 |\n" + extra)
+
+def fingerprint():
+    untracked = git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
+    paths = [series, state] + [root / os.fsdecode(name) for name in untracked if name]
+    return ((git("rev-parse", "HEAD"), git("diff", "--binary"), git("diff", "--binary", "--cached")),
+            {path: os.readlink(path) if path.is_symlink() else hashlib.sha256(path.read_bytes()).digest()
+             for path in paths})
+
+for modern in (True, False):
+    state.write_text(state_text(modern=modern))
+    before = fingerprint()
+    for _ in range(2):
+        out = run()
+        assert fingerprint() == before
+        for expected in ("実測−申告 -1", "追試実測−元実測 -1", "追試実測−元実測 +2", "実測0", "未測定",
+                         "集計", "ハッシュ", "範囲外", "使い回し", "比較保留", "旧記録", "回答を待つ",
+                         "問いと推奨を提示", "実施の証拠を確かめる", "操作を案内", r"回答 \\| 済み？",
+                         "列数不正", "判断待ち"):
+            assert expected in out, (expected, out)
+        assert all(number not in out for number in ("Q-5", "Q-6", "Q-7", "R-8", "Q-99")), out
+        assert ("採択欠落" in out) == modern, out
+        assert '実行"skipped" 申告3 rc=0 実測3' in out, out
+    plan.write_text(f"変更した未追跡ファイル {modern}\n", encoding="utf-8")
+    assert fingerprint() != before
+
+for opts, expected in (({"source": temp / "other.md"}, "別シリーズ"), ({"version": ""}, "分割前"),
+                       ({"version": "format: 99\n"}, "未知形式")):
+    state.write_text(state_text(**opts))
+    assert expected in run()
+    if opts.get("source"):
+        assert "unit-before" not in run() and "Q-1" not in run()
+
+state.write_text(state_text(active=False, history=[design]))
+out = run()
+assert "証拠一致" in out and "再開候補" in out, out
+os.utime(plan, (0, 0))
+assert "不一致" in run()
+plan.write_text("更新した計画\n", encoding="utf-8")
+response("Head", **{str(plan): "取得中に変更した計画\n"})
+assert "根拠変更" in run()
+response("Head", **{str(state): state_text(active=True)})
+assert "状態変更" in run()
+response("Head", **{str(series): series.read_text() + "\n"})
+assert "シリーズ変更" in run()
+response("Head")
+state.write_text(state_text(active=False, history=[design]).replace(str(root), ""))
+assert "作業場所なし" in run()
+
+# 集計時だけ B が見えて、最後に A が見える境界を作る。
+record, a = trial("swapped", 19, 7, 7)
+log = tmp / "swapped.log"
+b = a.replace(b"7 passed", b"8 passed").replace(b"m7)", b"m8)")
+state.write_text(state_text(active=False, history=[design, record]))
+real_open = m.handoff_open
+reads = []
+@contextlib.contextmanager
+def open_with_change(path, root=None):
+    with real_open(path, root) as (stream, info):
+        if path == "tmp/swapped.log":
+            reads.append(path)
+            if len(reads) == 1:
+                yield io.BytesIO(b), info
+                return
+        yield stream, info
+
+m.handoff_open = open_with_change
+os.environ["PATH"] = env["PATH"]
+with contextlib.redirect_stdout(io.StringIO()) as handoff:
+    assert m.main(["handoff", str(series)]) == 0
+assert "未測定" in handoff.getvalue() and "実測8" not in handoff.getvalue()
+assert len(reads) == 2 and log.read_bytes() == a
+PYEOF
+    then
+        pass "AC-7: 試行と証拠・旧表と現行表・再開時の再照合"
+    else
+        fail "AC-7: 試行と証拠・旧表と現行表・再開時の再照合"
+    fi
+}
+
 # ============================================================ 実行
 
 # python3 と /usr/bin/python3 が別物なら両方で全件を回す（3.9 で動くことの検証）
@@ -1499,6 +1868,8 @@ for PY in "${PYS[@]}"; do
     run_code_review_regression_tests
     run_code_review2_regression_tests
     run_stage_type_tests
+    run_handoff_review_tests
+    run_handoff_state_tests
 done
 
 echo
