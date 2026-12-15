@@ -12,6 +12,7 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -868,14 +869,16 @@ class HandoffResponse:
         if rc and not self.errors:
             self.errors.append(((), "gh rc=%s %s" % (rc, stderr)))
 
-    def problems(self, path, skip_child_comments=False):
+    def problems(self, path, delegated_indexes=()):
         messages = []
         for error_path, reason in self.errors:
             shared = min(len(path), len(error_path))
-            if error_path[:shared] != path[:shared]:
+            if any(type(actual) is not type(expected) or actual != expected
+                   for actual, expected in zip(error_path[:shared], path[:shared])):
                 continue
             tail = error_path[len(path):]
-            if skip_child_comments and len(tail) >= 3 and tail[0] == "nodes" and tail[2] == "comments":
+            if (len(tail) >= 3 and tail[0] == "nodes" and tail[2] == "comments"
+                    and type(tail[1]) is int and tail[1] in delegated_indexes):
                 continue
             messages.append("%s %s" % (".".join(map(str, error_path)), reason) if error_path else reason)
         return messages
@@ -969,6 +972,7 @@ class HandoffReviews:
         self.reviews = HandoffConnection()
         self.threads = HandoffConnection()
         self.comments = defaultdict(HandoffConnection)
+        self.comments_without_parent = []
 
     def read_head(self, response):
         path = HANDOFF_PR + ("headRefOid",)
@@ -990,18 +994,27 @@ class HandoffReviews:
 
     def read_threads(self, response):
         path = HANDOFF_PR + ("reviewThreads",)
+        connection = field(response.data, *path)
+        nodes = field(connection, "nodes")
+        delegated = set()
+        if isinstance(nodes, list):
+            delegated = {index for index, node in enumerate(nodes) if isinstance(node, dict)}
 
         def visit(index, node):
             identity = field(node, "id")
             if not isinstance(identity, str) or not identity:
                 self.threads.add(node)
-                self.threads.problems.extend(response.problems(path + ("nodes", index)))
-                return
-            self.threads.add({"id": identity, "isResolved": node.get("isResolved")})
+                if index not in delegated:
+                    return
+                comments = HandoffConnection()
+                self.comments_without_parent.append(comments)
+            else:
+                self.threads.add({"id": identity, "isResolved": node.get("isResolved")})
+                comments = self.comments[identity]
             child = path + ("nodes", index, "comments")
-            self.comments[identity].read(field(node, "comments"), response.problems(child), embedded=True)
+            comments.read(field(node, "comments"), response.problems(child), embedded=True)
 
-        self.threads.read(field(response.data, *path), response.problems(path, skip_child_comments=True), visit)
+        self.threads.read(connection, response.problems(path, delegated), visit)
 
     def summary(self):
         approvals = sum(node.get("state") == "APPROVED" and isinstance(node.get("body"), str)
@@ -1009,7 +1022,7 @@ class HandoffReviews:
         resolutions = Counter(node.get("isResolved") if isinstance(node.get("isResolved"), bool) else None
                               for node in self.threads.nodes.values())
         comments = HandoffConnection()
-        for child in self.comments.values():
+        for child in itertools.chain(self.comments.values(), self.comments_without_parent):
             for node in child.nodes.values():
                 comments.add(node)
             comments.unconfirmed_nodes.extend(child.unconfirmed_nodes)
@@ -1079,6 +1092,8 @@ def print_handoff_reviews(key, stages, result):
         resolved = field(result.threads.nodes, parent, "isResolved")
         status = "解決" if resolved is True else "未解決" if resolved is False else "不明"
         print_connection(f"行コメント 親 {quote(parent)} {status}", child)
+    for child in result.comments_without_parent:
+        print_connection("行コメント 親 ID不明", child)
     for node in comments.nodes.values():
         print("  comment %s %s 引用%s" % (quote(node["id"]), quote(node.get("url")), quote(node.get("body"))))
     for node in comments.unconfirmed_nodes:
@@ -1105,9 +1120,9 @@ def handoff_tables(lines, names):
             problems.append((None, spans[name][-1][0] + 1 if spans[name] else 1, "節の欠落・重複 " + name))
             continue
         start, end = spans[name][0]
+        end = next((i for i in range(start + 1, end)
+                    if outside[i] and re.match(r"^#{3,6} ", lines[i])), end)
         for i in range(start + 1, end):
-            if outside[i] and lines[i].startswith("### "):
-                break
             if outside[i] and lines[i].lstrip().startswith("|"):
                 parsed = parse_table(lines, (i, end))
                 header, rows, (_, stop) = parsed
@@ -1115,7 +1130,20 @@ def handoff_tables(lines, names):
                 if len(separator) != len(header) or not all(re.fullmatch(r":?-{3,}:?", s) for s in separator):
                     problems.append((None, i + 2, "表の区切り不正 " + name))
                 else:
-                    tables[name] = (header, list(enumerate(rows, i + 3)), i + 1)
+                    numbered_rows = list(enumerate(rows, i + 3))
+                    if name == "ユーザーへの依頼":
+                        split_at = None
+                        for j in range(stop, end):
+                            if not outside[j] or not lines[j].lstrip().startswith("|"):
+                                continue
+                            if split_at is None:
+                                split_at = j + 1
+                            cells = split_row(lines[j])
+                            if cells != header and not all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+                                numbered_rows.append((j + 1, cells))
+                        if split_at is not None:
+                            problems.append((None, split_at, "表の分断 " + name))
+                    tables[name] = (header, numbered_rows, i + 1)
                 break
         if name not in tables and not any(problem[2].endswith(name) for problem in problems):
             problems.append((None, start + 1, "表の欠落 " + name))
@@ -1126,32 +1154,35 @@ def handoff_stages(series):
     tables, problems = handoff_tables(series.lines, ("段",))
     header, rows, line = tables.get("段", ([], [], 1))
     if len(set(header)) != len(header) or not set(STAGE_COLUMNS).issubset(header):
-        return {}, problems + [(None, line, "段の表の見出し不正")]
+        return {}, {}, problems + [(None, line, "段の表の見出し不正")]
     stages = {}
-    names = Counter(row[header.index("段")] for _, row in rows if len(row) == len(header))
+    unavailable = {}
+    width = len(header)
+    name_col = header.index("段")
+    names = Counter((row + [""] * width)[name_col] for _, row in rows if len(row) <= width)
     for line, row in rows:
-        if len(row) != len(header):
+        if len(row) > width:
             problems.append((None, line, "段の行の列数不正"))
             continue
-        stage = dict(zip(header, row))
+        stage = dict(zip(header, row + [""] * width))
         name, repo, number = stage["段"], stage["リポジトリ"], stage["PR"]
         if not STAGE_RE.fullmatch(name) or names[name] > 1 or stage.get("型", "") not in STAGE_TYPES:
             problems.append((None, line, "段名・型の不正または段名重複 " + name))
             continue
         stages[name] = stage
         if has_no_pr(stage):
-            stage["handoff"] = "PR対象外（下書き）"
+            unavailable[name] = "PR対象外（下書き）"
             if number:
                 problems.append((name, line, "下書きの段に PR 番号がある"))
         elif not REPO_RE.fullmatch(repo) or any(part in (".", "..") for part in repo.split("/")):
-            stage["handoff"] = "リポジトリ不正"
+            unavailable[name] = "リポジトリ不正"
         elif not number:
-            stage["handoff"] = "PR未登録"
+            unavailable[name] = "PR未登録"
         elif not re.fullmatch(r"[1-9][0-9]{0,9}", number) or int(number) > 2147483647:
-            stage["handoff"] = "PR番号不正"
-        if stage.get("handoff", "").endswith("不正"):
-            problems.append((name, line, stage["handoff"]))
-    return stages, problems
+            unavailable[name] = "PR番号不正"
+        if unavailable.get(name, "").endswith("不正"):
+            problems.append((name, line, unavailable[name]))
+    return stages, unavailable, problems
 
 
 WORK_COLUMNS = ["worktree", "担当の段", "工程の現在地", "待っている相手", "次"]
@@ -1163,12 +1194,17 @@ STATE_TABLES = {"作業単位": [WORK_COLUMNS], "工程の記録": [ATTEMPT_COLU
 WAITING_ACTIONS = {("③", "未提示"): "問いと推奨を提示する", ("③", "未回答"): "回答を待つ",
                    ("④", "未提示"): "作業場所と操作を案内する", ("④", "依頼中"): "実施の証拠を確かめる"}
 COMPLETED_QUESTION = r"(?:回答済み（\d{4}-\d{2}-\d{2}(?:・覆した)?）|推奨で進めた（\d{4}-\d{2}-\d{2}）)"
+DECIDED_QUESTION = re.compile(r"(?<![\w-])(Q-[1-9][0-9]*)（(?:推奨どおり|覆した|推奨なし)）")
 HANDOFF_ARTIFACTS = {"design": "tmp/plan.md", "plan-lgtm": "tmp/report.md",
                      "checks": "tmp/checks.md", "review": "tmp/review/unified.md"}
 HANDOFF_INITIAL_ARTIFACTS = (*HANDOFF_ARTIFACTS.values(), "tmp/plan-review.md", "tmp/verify.md")
-HANDOFF_STEPS = set(HANDOFF_ARTIFACTS) | {
-    "implement", "pr", "triage", "fix", "fix-light", "recheck", "merge", "verify", "register", "draft", "submit",
-}
+COMMON_WORKER_STEPS = {"design", "plan-lgtm"}
+PR_WORKER_STEPS = {"implement", "review", "fix", "fix-light", "recheck"}
+PR_STEPS = COMMON_WORKER_STEPS | PR_WORKER_STEPS | {"pr", "checks", "triage"}
+STEPS_BY_STAGE_TYPE = {"": PR_STEPS, "pr": PR_STEPS,
+                       "kaizen-pr": PR_STEPS | {"merge", "verify", "register"},
+                       "kaizen-draft": COMMON_WORKER_STEPS | {"draft", "submit", "register"}}
+WORKER_STEPS = COMMON_WORKER_STEPS | PR_WORKER_STEPS | {"verify", "draft"}
 SHA256_RE = re.compile(r"[a-f0-9]{64}")
 ORIGIN_RE = re.compile(r"(?:https?://|ssh://(?:git@)?|git@)github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$")
 RUN_FIELDS = ("run", "sha", "scope", "kind")
@@ -1237,6 +1273,40 @@ def state_rows(lines, stages):
     return result, problems
 
 
+def recorded_decisions(lines, attempts):
+    """依頼表より先に転記する正本から、採択の照合に使う番号を拾う。"""
+    decisions = set()
+    for _, _, row in attempts:
+        summary = row["完了報告の要約"]
+        if "（送信前）" in summary:
+            decisions.update(DECIDED_QUESTION.findall(summary))
+
+    tables, _ = handoff_tables(lines, ("ユーザーの決定", "直さないと決めた指摘"))
+    headers = {
+        "ユーザーの決定": ["日付", "内容", "効く作業単位", "配布済み"],
+        "直さないと決めた指摘": ["番号", "作業単位", "出どころ", "指摘の要旨", "直さない理由", "根拠", "PR 本文"],
+    }
+    for section, (header, rows, _) in tables.items():
+        if header != headers[section]:
+            continue
+        for _, cells in rows:
+            if len(cells) != len(header):
+                continue
+            row = dict(zip(header, cells))
+            if section == "ユーザーの決定":
+                match = DECIDED_QUESTION.match(row["内容"])
+                if match:
+                    decisions.add(match[1])
+            else:
+                decisions.update(DECIDED_QUESTION.findall(row["出どころ"]))
+                confirmed = re.search(r"③ (Q-[1-9][0-9]*)（推奨を確かめた）$", row["出どころ"])
+                canceled = re.fullmatch(r"取り消し（(Q-[1-9][0-9]*) で覆した）", row["PR 本文"])
+                for match in (confirmed, canceled):
+                    if match:
+                        decisions.add(match[1])
+    return decisions
+
+
 def git_value(root, *args):
     try:
         proc = subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
@@ -1291,7 +1361,7 @@ def read_handoff_log(root, path, claim):
             if number == 1 and text.startswith("試験="):
                 try:
                     metadata = json.loads(text[3:])
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
             if re.match(r"Tests(?:\s|$)", text):
                 summaries += 1
@@ -1350,6 +1420,8 @@ class HandoffLocal:
         self.attempts, self.requests, self.measurements = [], [], []
         self.holds = defaultdict(set)
         self.proofs = {}
+        self.changed_proofs = set()
+        self.decisions = set()
         self.log_uses = defaultdict(list)
         self.log_content = defaultdict(set)
         self.attempts_by_step = {}
@@ -1391,6 +1463,8 @@ class HandoffLocal:
             self.message = "状態あり"
         rows, problems = state_rows(lines, self.stages)
         self.attempts, self.requests = rows["工程の記録"], rows["ユーザーへの依頼"]
+        if any("採択" in row for _, _, row in self.requests):
+            self.decisions = recorded_decisions(lines, self.attempts)
         for name, line, row in rows["作業単位"]:
             if name in self.units:
                 problems.append((name, line, "作業単位の重複"))
@@ -1444,7 +1518,10 @@ class HandoffLocal:
             count, digest, line, reason, info = read_handoff_log(root, path, claim)
         except (OSError, ValueError) as error:
             return None, None, "ログ参照不能 %s" % error
-        self.proofs.setdefault((name, path), (digest, info.st_mtime_ns))
+        key = name, str(PurePosixPath(path))
+        snapshot = (digest, info.st_mtime_ns)
+        if self.proofs.setdefault(key, snapshot) != snapshot:
+            self.changed_proofs.add(key)
         self.log_content[digest].add((name, state_line, claim["run"]))
         if digest != expected:
             return None, None, "ログのハッシュ不一致"
@@ -1458,16 +1535,22 @@ class HandoffLocal:
             if not prefix or not re.fullmatch(prefix + r"-[1-9][0-9]*", number) or numbers[number] > 1:
                 self.problem(name, line, "依頼の番号・種別不正または重複 " + number)
                 continue
+            answered = kind == "③" and re.fullmatch(
+                COMPLETED_QUESTION + (r"(?::\s+.+)?" if "採択" not in row else ""), status)
             action = WAITING_ACTIONS.get((kind, status))
+            missing_adoption = row.get("採択") == "" and (
+                (answered and status.startswith("回答済み（")) or ((answered or action) and number in self.decisions))
+            if missing_adoption:
+                self.problem(name, line, "採択欠落 " + number)
+                continue
             if action:
                 self.holds[name].add("判断待ち" if kind == "③" else "操作待ち")
                 print("  %s %s %s %s 内容%s 推奨%s 出典 series-run.md:L%d" % (
                     name, number, status, action, quote(row["内容"]), quote(row["推奨"]), line))
             elif status == "取り下げ" or (kind == "④" and status == "済み"):
                 continue
-            elif kind == "③" and re.fullmatch(COMPLETED_QUESTION + (r"(?::\s+.+)?" if "採択" not in row else ""), status):
-                if row.get("採択") == "":
-                    self.problem(name, line, "採択欠落 " + number)
+            elif answered:
+                continue
             else:
                 self.problem(name, line, "依頼の状態未確認 %s %s" % (number, status))
 
@@ -1480,12 +1563,13 @@ class HandoffLocal:
                 print("  %s %s %s" % (label, reason, origin))
                 continue
             root = self.worktrees.get(name)
-            if (name, path) in changed:
-                measured, reason = None, "根拠変更・再確認"
-            proof = self.proofs.get((name, path)) if isinstance(path, str) else None
-            if isinstance(path, str) and (len(self.log_uses[root, PurePosixPath(path)]) > 1
-                                          or (proof and len(self.log_content[proof[0]]) > 1)):
-                measured, reason = None, "ログの使い回し"
+            if isinstance(path, str):
+                key = name, str(PurePosixPath(path))
+                proof = self.proofs.get(key)
+                if key in changed:
+                    measured, reason = None, "根拠変更・再確認"
+                elif len(self.log_uses[root, PurePosixPath(path)]) > 1 or (proof and len(self.log_content[proof[0]]) > 1):
+                    measured, reason = None, "ログの使い回し"
             if reason:
                 self.holds[name].add("試験の根拠に要確認あり")
             source = "%s / %s" % (origin, quote(path)) if path else origin
@@ -1509,30 +1593,33 @@ class HandoffLocal:
 
     def stage_evidence(self, name, head):
         root = self.worktrees.get(name)
-        if root is None:
-            return
         unit = self.units.get(name)
-        present = self.artifacts[name]
         if unit is None:
-            print("  %s 確認材料 %s HEAD=%s upstream=%s" % (
-                name, quote({path: snapshot[0] for path, (snapshot, _) in present.items()}),
-                full_oid(git_value(root, "rev-parse", "HEAD")) or "不明",
-                full_oid(git_value(root, "rev-parse", "@{u}")) or "不明"))
+            if root is not None:
+                print("  %s 確認材料 %s HEAD=%s upstream=%s" % (
+                    name, quote({path: snapshot[0] for path, (snapshot, _) in self.artifacts[name].items()}),
+                    full_oid(git_value(root, "rev-parse", "HEAD")) or "不明",
+                    full_oid(git_value(root, "rev-parse", "@{u}")) or "不明"))
             return
         location = unit[1]["工程の現在地"]
         step, _, state = location.partition(": ")
         if location in ("未着手", "worktree 待ち", "対象外", "完了") or re.fullmatch(r"ユーザーの操作待ち（.+）", location):
             return
-        if step not in HANDOFF_STEPS or state not in ("済み", "作業中", "判断待ち", "枠待ち", "確認中"):
-            self.holds[name].add("未知の現在地")
+        stage = self.stages[name]
+        steps = STEPS_BY_STAGE_TYPE[stage.get("型", "")]
+        valid_state = (state in ("済み", "判断待ち")
+                       or (state == "確認中" and step == "checks")
+                       or (state in ("作業中", "枠待ち") and step in WORKER_STEPS))
+        if step not in steps or not valid_state:
+            self.problem(name, unit[0], "未知の現在地")
             return
         if state in ("判断待ち", "枠待ち"):
             self.holds[name].add(state)
-        if state != "済み" or step not in ("design", "checks", "review"):
+        if root is None or state != "済み" or step not in ("design", "checks", "review"):
             return
         record = self.attempts_by_step.get((name, step))
         path = HANDOFF_ARTIFACTS[step]
-        snapshot, data = present[path]
+        snapshot, data = self.artifacts[name][path]
         line, row = record or (unit[0], {})
         start = read_time(row.get("起動時刻", ""))
         matches = bool(data and row.get("worktree") == str(root))
@@ -1542,13 +1629,17 @@ class HandoffLocal:
         else:
             matches = bool(matches and start and row.get("成否") == "成功"
                            and snapshot[1] / 1e9 > start.timestamp())
+        if matches and step == "design" and has_no_pr(stage):
+            lines = split_lines(data.decode("utf-8", "replace"))
+            outside, _ = scan_fences(lines)
+            matches = any(visible and line.rstrip() == "## 下書きの構成" for line, visible in zip(lines, outside))
         print("  %s %s %s %s / series-run.md:L%d" % (name, step, "証拠一致" if matches else "証拠の欠落・不一致", path, line))
         if not matches:
             self.holds[name].add("完了の証拠不一致")
 
     def finish(self, heads, incomplete_reviews, series_changed):
         state_changed = handoff_snapshot(self.path)[0] != self.snapshot
-        changed = set()
+        changed = self.changed_proofs.copy()
         if series_changed or state_changed:
             reason = "シリーズ変更" if series_changed else "状態変更"
             self.holds[None].add(reason + "・再確認")
@@ -1557,12 +1648,13 @@ class HandoffLocal:
             for (name, path), snapshot in self.proofs.items():
                 if handoff_snapshot(path, self.worktrees[name])[0] != snapshot:
                     changed.add((name, path))
-                    self.holds[name].add("根拠変更・再確認 " + quote(path))
+            for name, path in changed:
+                self.holds[name].add("根拠変更・再確認 " + quote(path))
             print(self.message)
             self.print_requests()
             self.print_measurements(changed)
         changed_stages = {name for name, _ in changed}
-        for name, stage in self.stages.items():
+        for name in self.stages:
             if not (series_changed or state_changed):
                 unit = self.units.get(name)
                 if unit:
@@ -1572,8 +1664,6 @@ class HandoffLocal:
                 if name not in changed_stages:
                     self.stage_evidence(name, heads.get(name))
             reasons = self.holds[name] | self.holds[None]
-            if stage.get("handoff", "").endswith("不正"):
-                reasons.add(stage["handoff"])
             if self.message not in ("状態あり", "状態なし"):
                 reasons.add(self.message)
             if name in incomplete_reviews:
@@ -1592,7 +1682,7 @@ def cmd_handoff(args):
     except UnicodeError:
         print("シリーズ読取不能（UTF-8 不正）")
         return 1
-    stages, problems = handoff_stages(series)
+    stages, unavailable, problems = handoff_stages(series)
     for _, line, reason in problems:
         print("series.md:L%d %s" % (line, quote(reason)))
     if not stages:
@@ -1602,8 +1692,11 @@ def cmd_handoff(args):
         local.holds[name].add("シリーズの段の記録を再確認")
     keys = defaultdict(list)
     for name, stage in stages.items():
-        if "handoff" in stage:
-            print(name, stage["handoff"])
+        if name in unavailable:
+            reason = unavailable[name]
+            print(name, reason)
+            if reason.endswith("不正"):
+                local.holds[name].add(reason)
         else:
             keys[stage["リポジトリ"].lower(), stage["PR"]].append(name)
     heads, incomplete = {}, set()

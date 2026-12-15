@@ -1526,9 +1526,10 @@ def run(*args):
                           env=env, capture_output=True, text=True)
 
 
-def write_series(rows):
-    series.write_text("## 段\n\n| " + " | ".join(m.STAGE_COLUMNS + ["型"]) + " |\n| "
-                      + " | ".join(["---"] * 9) + " |\n" + "\n".join(rows) + "\n", encoding="utf-8")
+def write_series(rows, extra_columns=()):
+    header = m.STAGE_COLUMNS + ["型", *extra_columns]
+    series.write_text("## 段\n\n| " + " | ".join(header) + " |\n| "
+                      + " | ".join(["---"] * len(header)) + " |\n" + "\n".join(rows) + "\n", encoding="utf-8")
 
 
 def row(stage, repo, number, kind=""):
@@ -1626,6 +1627,50 @@ result = run()
 for expected in ("レビュー総数保留", "同じIDの異なる引用", "IDの欠けた引用", "ID 欠落"):
     assert expected in result.stdout, (expected, result.stdout)
 assert run("extra").returncode == 2
+
+write_series([row("catalog", "example/catalog", 17) + "無関係 |",
+              row("billing", "example/billing", 17) + " |",
+              "| profile | example/profile | | main | 1 | | | 17 |",
+              row("waiting", "example/catalog", ""),
+              "| duplicate | example/catalog | | main | 1 | | | 17 |",
+              row("duplicate", "example/catalog", 17) + "余白 |",
+              row("extra", "example/catalog", 17) + "値 | 過剰 |",
+              row("missing", "", 17)], ["handoff"])
+calls_log.write_text("")
+out = run().stdout
+for key in ("catalog", "billing", "profile"):
+    assert f"{key} example/{key}#17 取得時点" in out, out
+for expected in ("waiting PR未登録", "duplicate", "段の行の列数不正", "missing リポジトリ不正"):
+    assert expected in out, out
+assert "duplicate example/" not in out and "extra example/" not in out, out
+assert len(calls_log.read_text().splitlines()) == 7  # catalog の review 追加ページを含む
+
+write_series([row("catalog", "example/catalog", 17)])
+def partial_threads(nodes, errors):
+    payload = pr(headRefOid=head, reviews=connection(review("ok")), reviewThreads=connection(*nodes))
+    payload["errors"] = [{"path": base + ["reviewThreads", "nodes", index, "comments"], "message": reason}
+                         for index, reason in errors]
+    fixture("First_example_catalog_17", payload)
+    calls_log.write_text("")
+    result = run()
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+out = partial_threads([thread(None, connection(comment("unknown-parent"), comment("same"),
+                                              cursor="無効な追加照会", more=True)),
+                       thread("t1", connection(comment("same")))], [(0, "親不明の子の部分応答")])
+for expected in ("本文付き承認1", "スレッド総数保留・既知 スレッド1", "行コメント総数保留・既知 行コメント2",
+                 '引用"unknown-parent"', "親不明の子の部分応答"):
+    assert expected in out, out
+assert "HandoffComments" not in calls_log.read_text(), calls_log.read_text()
+
+for index in (4, "0", False, -1, 0.0):
+    out = partial_threads([thread("t1", connection(comment("kept")))], [(index, "子に渡らないエラー")])
+    assert "スレッド 部分取得" in out and "子に渡らないエラー" in out, out
+    assert "行コメント総数保留・既知 行コメント1" in out and '引用"kept"' in out, out
+out = partial_threads([thread("t1", connection(comment("kept")))], [(0, "子だけのエラー")])
+assert "スレッド 取得完了" in out and '行コメント 親 "t1" 未解決 部分取得' in out, out
+assert "子だけのエラー" in out and "行コメント総数保留・既知 行コメント1" in out, out
 PYEOF
     then
         pass "AC-6: 承認本文・ページ送り・部分応答・対象版"
@@ -1748,7 +1793,7 @@ def state_text(*, version="format: 2\n", source=series, extra="", modern=True, a
     if modern or active:
         answered = "回答済み（2000-01-01・覆した）" + ("" if modern else ": 旧表の回答")
         requests += [request("Q-5", "③", "回答済み", answered, "採択")]
-        requests += [request("Q-6", "③", "推奨", "推奨で進めた（2000-01-01）", "採択")]
+        requests += [request("Q-6", "③", "推奨", "推奨で進めた（2000-01-01）")]
         requests += [request("Q-7", "③", "取り下げ", "取り下げ"), request("R-8", "④", "操作", "済み")]
         if active:
             requests.append(request("Q-12", "③", "採択の確認", "回答済み（2000-01-01）"))
@@ -1828,6 +1873,122 @@ with contextlib.redirect_stdout(io.StringIO()) as handoff:
     assert m.main(["handoff", str(series)]) == 0
 assert "未測定" in handoff.getvalue() and "実測8" not in handoff.getvalue()
 assert len(reads) == 2 and log.read_bytes() == a
+
+m.handoff_open = real_open
+worker_spec = sync.parents[2] / "series-run/reference/worker-spec.md"
+template = worker_spec.read_text(encoding="utf-8").split("```", 2)[1]
+for expected in ("試験={", "完全なコミット SHA", "ログ先頭", "SHA-256", "件数", "不明", "未測定", "未実施"):
+    assert expected in template, expected
+instructions = (worker_spec.parents[1] / "SKILL.md").read_text(encoding="utf-8")
+entry = instructions[instructions.index("### 0."):instructions.index("### 1.")]
+assert "series_sync.py handoff" in entry
+assert entry.index("series_sync.py handoff") < entry.index("| ある | 無い |") < entry.index("| ある | ある |")
+assert "書き込み・送り直し・起動を行わない" in entry
+
+for modern in (True, False):
+    split = "| Q-13 | ③ | catalog | 後続の質問 | 推奨 |" + (" 根拠 | |" if modern else "") + " 未回答 |"
+    fenced = split.replace("Q-13", "Q-14")
+    source = state_text(modern=modern, active=False, history=[design])
+    source = source.replace("\n### 写し", f"\n```md\n{fenced}\n```\n\n{split}\n\n### 写し")
+    source = source.replace("| 写し | 推奨 |", "| 写し | 推奨 |" + (" 根拠 | |" if modern else ""))
+    state.write_text(source)
+    split_line = source.splitlines().index(split) + 1
+    out = run()
+    assert f"series-run.md:L{split_line}" in out and "表の分断" in out, out
+    assert "Q-13 未回答 回答を待つ" in out and "Q-14" not in out and "Q-99" not in out, out
+
+rec = sync.parents[2] / "series-run/scripts/series_record.py"
+state.write_text(state_text(active=False, history=[design]).replace("\n## ユーザーへの依頼", """
+### thread の判断
+
+### 外部への返信の下書き
+
+## ユーザーへの依頼""").replace("\n### 写し", """
+## ユーザー向け: 質問と回答の一覧
+
+### 待っているもの
+
+### 答えが出たもの
+
+### 写し"""))
+question = subprocess.run([sys.executable, "-B", str(rec), "question", "--state", str(state), "--now", epoch,
+                           "--unit", "catalog", "--content", "架空の選択", "--recommend", "進める",
+                           "--premise", "架空の条件::cmd:true", "--auto"], capture_output=True, text=True)
+assert question.returncode == 0, question.stderr
+number = question.stdout.strip()
+written = state.read_text()
+assert number.startswith("Q-") and "採択欠落" not in run(), question.stdout
+out = run()
+assert "再開候補 要確認" in out and "表の分断" not in out, out
+decision_header = ["日付", "内容", "効く作業単位", "配布済み"]
+decision = table(decision_header, [["2000-01-01", f"{number}（覆した）: 別の答え", "catalog", ""]])
+for section, pending in (("写し", False), ("ユーザーの決定", True)):
+    state.write_text(written + f"\n## {section}\n\n" + decision)
+    out = run()
+    assert (f"採択欠落 {number}" in out) == pending, out
+interrupted = written.replace("推奨で進めた（2000-01-01） |", "未回答 |")
+state.write_text(interrupted + "\n## ユーザーの決定\n\n" + decision)
+out = run()
+assert f"採択欠落 {number}" in out and f"{number} 未回答 回答を待つ" not in out, out
+k_header = ["番号", "作業単位", "出どころ", "指摘の要旨", "直さない理由", "根拠", "PR 本文"]
+for source, status, pending in ((f"推奨で進めた {number}", "未（推奨）", False),
+                                (f"③ {number}（推奨を確かめた）", "未", True)):
+    state.write_text(written + "\n## 直さないと決めた指摘\n\n" +
+                     table(k_header, [["K-1", "catalog", source, "指摘", "理由", number, status]]))
+    assert (f"採択欠落 {number}" in run()) == pending
+
+for kind in ("", "kaizen-draft"):
+    series.write_text("## 段\n\n" + table(m.STAGE_COLUMNS + ["型"], [stage[:7] + ["" if kind else "17", kind]]))
+    state.write_text(state_text(active=False, history=[design]))
+    for doc, has_heading in (("通常の計画\n", False), ("```md\n## 下書きの構成\n```\n", False),
+                             ("## 下書きの構成\n\n- ## 提出内容\n", True)):
+        plan.write_text(doc)
+        out = run()
+        assert ("design 証拠一致" in out) == (not kind or has_heading), out
+    for location, invalid in (("review: 確認中", True), ("review: 作業中", bool(kind)),
+                              ("draft: 枠待ち", not kind), ("checks: 確認中", bool(kind)),
+                              ("verify: 済み", True), ("design: 作業中", False)):
+        state.write_text(state_text(active=False, history=[design]).replace("design: 済み", location))
+        out = run()
+        assert ("未知の現在地" in out) == invalid, out
+
+other = ["billing", "example/billing", "", "main", "2", "", "", ""]
+series.write_text("## 段\n\n" + table(m.STAGE_COLUMNS, [stage, other]))
+deep, _ = trial("deep", 20, 4, 4, create=False)
+deep_data = ("試験=" + "[" * 20000 + "0" + "]" * 20000 + "\nTests  4 passed (4)\n").encode()
+(tmp / "deep.log").write_bytes(deep_data)
+deep[-1] = "根拠=" + json.dumps([{"run": "deep", "log": "tmp/deep.log",
+                                  "sha256": hashlib.sha256(deep_data).hexdigest()}])
+state.write_text(state_text(active=False, history=[design, deep, trials[0]]))
+out = run()
+assert '実行"deep" 申告4 rc=0 未測定' in out and "billing 再開候補" in out, out
+assert '実行"unit-before" 申告12 rc=0 実測12' in out, out
+
+record, a = trial("shared-path", 21, 7, 7, filename="plan.md")
+b = a.replace(b"7 passed", b"8 passed").replace(b"m7)", b"m8)")
+stable_state = state_text(active=False, history=[design, record])
+state.write_text(stable_state)
+out = run()
+assert '実行"shared-path" 申告7 rc=0 実測7' in out and "根拠変更" not in out, out
+state.write_text(stable_state.replace(hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest())
+                 .replace("tmp/plan.md\"","tmp/./plan.md\""))
+reads = []
+@contextlib.contextmanager
+def open_shared_path(path, root=None):
+    with real_open(path, root) as (stream, info):
+        if root is not None and pathlib.PurePosixPath(path) == pathlib.PurePosixPath("tmp/plan.md"):
+            reads.append(path)
+            if len(reads) == 2:
+                yield io.BytesIO(b), info
+                return
+        yield stream, info
+
+m.handoff_open = open_shared_path
+with contextlib.redirect_stdout(io.StringIO()) as handoff:
+    assert m.main(["handoff", str(series)]) == 0
+out = handoff.getvalue()
+assert '実行"shared-path" 申告7 rc=0 未測定' in out and "catalog 再開候補 保留" in out, out
+assert "根拠変更" in out and "実測8" not in out and plan.read_bytes() == a, out
 PYEOF
     then
         pass "AC-7: 試行と証拠・旧表と現行表・再開時の再照合"
