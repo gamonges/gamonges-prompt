@@ -299,6 +299,8 @@ f13_setup() {  # $1=名前
     printf '%s\n' '---' 'name: demo' 'description: demo' '---' >"$dir/shared/skills/demo/SKILL.md"
     printf '%s\n' '{}' >"$dir/claude/settings.json"
     : >"$dir/shared/global-rules.md"
+    mkdir -p "$dir/shared/scripts"
+    cp "$REPO_ROOT/shared/scripts/heavy-watch.py" "$dir/shared/scripts/"  # install が plist の中身を聞く
     F13_SHA_NEW="$(f13_commit "$dir" 'echo v2')"
     F13_SHA_NEW2="$(f13_commit "$dir" 'echo v3')"
 }
@@ -390,6 +392,7 @@ wr_setup() {
     printf '%s\n' 'echo a' >"$dir/shared/scripts/hook-a.sh"
     : >"$dir/shared/global-rules.md"
     : >"$dir/shared/worker-rules/demo.md"
+    cp "$REPO_ROOT/shared/scripts/heavy-watch.py" "$dir/shared/scripts/"  # install が plist の中身を聞く
     WR_SHA_V1="$(wr_commit "$dir" v1)"
     WR_SHA_V2="$(wr_commit "$dir" v2)"
 }
@@ -2109,6 +2112,8 @@ done
 GF="$WORK/genfail"
 mkdir -p "$GF/shared/skills/demo" "$GF/shared/agents/x" "$GF/claude" "$GF/codex"
 cp "$SETUP" "$GF/setup.sh"
+mkdir -p "$GF/shared/scripts"
+cp "$REPO_ROOT/shared/scripts/heavy-watch.py" "$GF/shared/scripts/"  # 失敗の理由を agents の生成だけにする
 cp "$REPO_ROOT/codex/gen-agents.py" "$REPO_ROOT/codex/codex-rules.md" "$GF/codex/"
 printf '%s\n' '---' 'name: demo' 'description: demo' '---' >"$GF/shared/skills/demo/SKILL.md"
 printf '%s\n' '{}' >"$GF/claude/settings.json"
@@ -2583,18 +2588,23 @@ EOF
 cat >"$LBIN/launchctl" <<'EOF'
 #!/bin/bash
 echo "$*" >>"$FAKE_LAUNCHCTL_LOG"
-st="$FAKE_LAUNCHCTL_STATE"
+# 登録の状態は名前ごとに持つ（print・bootout は gui/<uid>/<名前>、bootstrap は plist のパスで渡る）
+name="$(basename "${@: -1}" .plist)"
+st="$FAKE_LAUNCHCTL_STATE.$name"
 case "$1" in
     print)
         [ -e "$st" ] || exit 113
         n="$(cat "$st")"
         [ "$n" = loaded ] && exit 0
         if [ "$n" -gt 0 ]; then echo $((n - 1)) >"$st"; exit 0; fi
-        rm -f "$st"; exit 113 ;;
+        rm -f "$st"
+        # 外れた瞬間に、見張りのスクリプトがまだ在ったか（解除がスクリプトの削除より先かを見る）
+        [ -e "$HOME/.claude/scripts/heavy-watch.py" ] && echo "$name" >>"$FAKE_LAUNCHCTL_LOG.unloaded-with-script"
+        exit 113 ;;
     bootout)
         [ -e "$st" ] || exit 3
-        # 外せない状態（FAKE_LAUNCHCTL_BOOTOUT_FAIL=1）: 登録は残ったまま、bootout は失敗で返る
-        [ "${FAKE_LAUNCHCTL_BOOTOUT_FAIL:-0}" = 1 ] && exit 5
+        # 外せない状態（FAKE_LAUNCHCTL_BOOTOUT_FAIL=1 なら全部、名前ならそれだけ）: 登録は残ったまま、bootout は失敗で返る
+        case "${FAKE_LAUNCHCTL_BOOTOUT_FAIL:-0}" in 1 | "$name") exit 5 ;; esac
         echo 2 >"$st"; exit 0 ;;
     bootstrap) [ -e "$st" ] && exit 5; echo loaded >"$st"; exit 0 ;;
 esac
@@ -2618,7 +2628,7 @@ else
             run_setup "$h" "$@"
         )
     }
-    lc_log() { cat "$WORK/launchctl-$(basename "$1").log" 2>/dev/null; }
+    lc_log() { grep -F -- "${2:-local.gamonges-prompt.disk-cleanup}" "$WORK/launchctl-$(basename "$1").log" 2>/dev/null; }  # $1=HOME, $2=名前（既定はディスク掃除）
     HL="$(new_home launchd)"
     PL="$HL/Library/LaunchAgents/local.gamonges-prompt.disk-cleanup.plist"
 
@@ -2652,7 +2662,7 @@ else
     # T-L4 で plist を消したので、先に install して plist をそろえてから、登録だけを外す
     run_launchd_setup "$HL" "$HL" install
     assert_eq "前提: T-L6 の plist がある" "yes" "$([[ -e "$PL" ]] && echo yes || echo no)"
-    rm -f "$WORK/launchctl-$(basename "$HL").state"
+    rm -f "$WORK/launchctl-$(basename "$HL").state.local.gamonges-prompt.disk-cleanup"
     : >"$WORK/launchctl-$(basename "$HL").log"
     run_launchd_setup "$HL" "$HL" install
     assert_eq "前提: T-L6 の install は成功する" "0" "$(last_rc)"
@@ -2677,10 +2687,54 @@ else
     # 「HOME と同じ」と判定してしまう（空を弾く検査が要る経路）
     (cd "$HL5" && run_launchd_setup "$HL5" "" install)
     assert_eq "前提: T-L5 の install は成功する" "0" "$(last_rc)"
-    assert_eq "T-L5 本物のホームを引けなければ launchctl を 1 回も呼ばない" "" "$(lc_log "$HL5")"
+    assert_eq "T-L5 本物のホームを引けなければ launchctl を 1 回も呼ばない" "" "$(cat "$WORK/launchctl-$(basename "$HL5").log" 2>/dev/null)"
     assert_contains "T-L5 登録を省いたことを出す" "$(last_out)" "launchctl への登録は省略します"
+
+    # --- T-W: 重い処理の見張りの LaunchAgent（登録・解除の関数はディスク掃除と同じもの） ---
+    WL="local.gamonges-prompt.heavy-watch"
+    HW="$(new_home launchd-watch)"
+    PW="$HW/Library/LaunchAgents/$WL.plist"
+    SW="$HW/.claude/scripts/heavy-watch.py"
+    wlog="$WORK/launchctl-$(basename "$HW").log"
+
+    run_launchd_setup "$HW" "$HW" install
+    assert_eq "前提: T-W1 の install は成功する" "0" "$(last_rc)"
+    assert_eq "T-W1 見張りを 1 回だけ登録する" "1" "$(lc_log "$HW" "$WL" | grep -c '^bootstrap ')"
+    assert_eq "T-W1 plist は plutil -lint を通る" "0" "$(plutil -lint "$PW" >/dev/null 2>&1; echo $?)"
+    assert_eq "T-W1 置いたスクリプトを /usr/bin/python3 で run する" "/usr/bin/python3 $SW run" \
+        "$(for k in 0 1 2; do plutil -extract "ProgramArguments.$k" raw -o - "$PW" 2>/dev/null; done | paste -sd ' ' -)"
+    assert_eq "T-W1 落ちても起き直し、ログインで起き、CPU を絞られない" "true true Interactive" \
+        "$(for k in KeepAlive RunAtLoad ProcessType; do plutil -extract "$k" raw -o - "$PW" 2>/dev/null; done | paste -sd ' ' -)"
+
+    : >"$wlog"
+    run_launchd_setup "$HW" "$HW" install
+    assert_eq "前提: T-W2 の install は成功する" "0" "$(last_rc)"
+    assert_eq "T-W2 変わっていなければ登録し直さない" "" "$(lc_log "$HW" "$WL" | grep -E '^(bootout|bootstrap) ')"
+
+    # 外せなかった回に plist だけ新しくすると、次の install が「変更なし・登録済み」になり、古い中身で動き続ける
+    echo "<!-- changed -->" >>"$PW"
+    : >"$wlog"
+    (export FAKE_LAUNCHCTL_BOOTOUT_FAIL="$WL"; run_launchd_setup "$HW" "$HW" install)
+    assert_eq "T-W3 前の登録が外れなければ install は失敗で終わる" "1" "$(last_rc)"
+    assert_contains "T-W3 失敗した段として一覧する" "$(last_out)" "  - 重い処理の見張り"
+    assert_eq "T-W3 登録しない" "0" "$(lc_log "$HW" "$WL" | grep -c '^bootstrap ')"
+    run_launchd_setup "$HW" "$HW" install
+    assert_eq "T-W3 次の install で登録し直す" "0 1" "$(last_rc) $(lc_log "$HW" "$WL" | grep -c '^bootstrap ')"
+
+    # KeepAlive の常駐は、スクリプトが先に消えると起き直しを繰り返す。外せないときはスクリプトも残す
+    (export FAKE_LAUNCHCTL_BOOTOUT_FAIL="$WL"; run_launchd_setup "$HW" "$HW" uninstall)
+    assert_contains "T-W4 外せなければ、外すコマンドを出す" "$(last_out)" "launchctl bootout gui/$(id -u)/$WL"
+    assert_eq "T-W4 見張りの plist とスクリプトを残す" "yes yes" "$([[ -e "$PW" ]] && echo yes) $([[ -e "$SW" ]] && echo yes)"
+    assert_contains "T-W4 ほかの段は最後まで進む" "$(last_out)" "削除完了"
+    assert_eq "T-W4 ほかのスクリプトとディスク掃除の plist は消す" "" \
+        "$(ls "$HW/.claude/scripts/heavy-lock.sh" "$HW/Library/LaunchAgents/local.gamonges-prompt.disk-cleanup.plist" 2>/dev/null)"
+
+    rm -f "$wlog.unloaded-with-script"
+    run_launchd_setup "$HW" "$HW" uninstall
+    assert_eq "T-W5 もう一度 uninstall すると、見張りの plist とスクリプトも消える" "0" "$(ls "$PW" "$SW" 2>/dev/null | wc -l | tr -d ' ')"
+    assert_eq "T-W5 スクリプトを消すのは、登録が外れた後" "$WL" "$(cat "$wlog.unloaded-with-script" 2>/dev/null)"
 fi
-echo "T-L（毎晩のディスク掃除の LaunchAgent）の失敗: $((fail_count - L_FAIL_BEFORE)) 件"
+echo "T-L・T-W（LaunchAgent）の失敗: $((fail_count - L_FAIL_BEFORE)) 件"
 
 echo ""
 echo "$pass_count passed / $fail_count failed"

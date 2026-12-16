@@ -73,6 +73,7 @@ cd gamonges-prompt
 | Scripts | `~/.claude/scripts/`（**実体コピー**。編集・pull したら `./setup.sh install` を再実行する） | （共通。Codex の hook も同じスクリプトを実行する） |
 | Worker rules | `~/.claude/worker-rules/`（`shared/worker-rules/*.md` の**実体コピー**。Kaka の worker の指示書に写す禁止事項で、`worker-spec.py` が `--rules-dir` を省くと読む。編集したら `./setup.sh install` を再実行する。手で直したファイルは `.backup.*` に、repo から消えた md は `.orphan-backup.*/` に退避する） | （共通） |
 | 毎晩のディスク掃除 | `~/Library/LaunchAgents/local.gamonges-prompt.disk-cleanup.plist`（macOS だけ。HOME が本物のホームのときだけ launchd に登録する。中身と止め方は「毎晩のディスク掃除（macOS）」） | （共通） |
+| 重い処理の見張り | `~/Library/LaunchAgents/local.gamonges-prompt.heavy-watch.plist`（macOS だけ。登録の条件は上と同じ。中身と休ませ方は「重い処理の見張り（macOS）」） | （共通） |
 
 install が失敗したとき・並行して実行したとき:
 
@@ -116,6 +117,7 @@ bash shared/scripts/tests/test-kaizen-registry.sh  # 有効性の確認の登録
 bash shared/scripts/tests/test-stg-preflight.sh  # STG 検証の前の preflight CLI（stg-preflight.py。偽の Redash gateway・偽の gh。python3 と /usr/bin/python3）。stg-preflight.py か、series-run の worker-spec.md の preflight の手順を編集したら（テストが worker-spec の preflight の項目の語の存在を確かめる）
 bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル検査の hook（偽の gh・実物と同じ構成の偽のロック。/bin/bash 3.2）。hook-pr-local-checks.sh を編集したら
 bash shared/scripts/tests/test-heavy-lock.sh     # マシン全体の重い処理のロック（偽の処理 sleep・repo 側のロックと同じ取り方の偽の持ち主）。heavy-lock.sh を編集したら
+bash shared/scripts/tests/test-heavy-watch.sh    # 重い処理の見張り（模擬の処理・偽の通知。/usr/bin/python3。約 80 秒）。heavy-watch.py を編集したら。launchd の下での確認は heavy-watch-launchd.sh（一時の名前で登録し、終わったら外す。手で流す）
 bash shared/scripts/tests/test-pr-explain-overview.sh  # pr-explain の図解の流し込み（埋め込みのエスケープ・データの検証。python3 と /usr/bin/python3）。render_overview.py か図解の雛形を編集したら
 bash shared/scripts/tests/test-pr-visual.sh      # create-pr の図解（pr_visual.py。偽の gh。検査・描画の重なり・投稿と本文の案内。python3 と /usr/bin/python3）と skill の配線。create-pr/scripts/ か、create-pr・stack-pr-submit の手順・雛形・pr-visual.md を編集したら
 bash shared/scripts/tests/test-release-video.sh  # release-video の補助スクリプト（偽の ffmpeg・ffprobe・say・VOICEVOX。python3 と /usr/bin/python3）。scripts か雛形を編集したら
@@ -130,6 +132,8 @@ bash shared/scripts/tests/test-sync-claude-to-worktree.sh  # worktree 同期の 
 ```
 
 毎晩のディスク掃除の LaunchAgent も、launchd の登録を外して plist を消す（plist を手で消していても、登録が残っていれば外す）。状態（`~/.local/state/disk-cleanup/`）とログは残す。
+
+重い処理の見張りの LaunchAgent は、スクリプトを消す前に外す。外せなければ plist と `~/.claude/scripts/heavy-watch.py` を残し、外すコマンドを出してほかの段を続ける（外してからもう一度 uninstall する）。状態とログは残す。
 
 ### 旧形式からの移行（他端末で旧バージョンを install していた場合）
 
@@ -237,6 +241,28 @@ AI が付けた記号（案 B・P-2・X-7 など）の意味を忘れ、長い�
 - **手動で流す**: `DISK_CLEANUP_FORCE=1 ~/.claude/scripts/disk-cleanup.sh`（時間帯と「今日は実行済み」を無視する。止めるファイルは無視しない）。入れた直後に 1 回流し、通知が出ることを確かめる（通知は「スクリプトエディタ」の名義で出るので、その通知がオフだと出ない。結果はログの `notify` の行で分かる）
 - **止める・再開する**: `mkdir -p ~/.local/state/disk-cleanup && touch ~/.local/state/disk-cleanup/disabled` で止まる（install し直しても止まったまま）。ファイルを消せば再開する。登録ごと外すなら `./setup.sh uninstall`
 - **launchctl への登録は HOME が本物のホーム（`dscl` で引く）のときだけ**。setup のテストは HOME を差し替えて install を流すので、登録まですると偽の HOME を指すジョブが残る。plist が変わらず登録済みなら登録し直さない（走っているジョブを打ち切らないため）
+
+### 重い処理の見張り（macOS）
+
+`shared/scripts/heavy-watch.py` を launchd で常駐させ、2 秒ごとに自分のプロセスを**見て、記録して、知らせる**。プロセスを止めたり、信号を送ったりはしない。Mac が固まりかけたときに原因を後から言うためと、「重い処理の重なりを自動で止める仕組みが要るか」を数で決めるために置く。
+
+| 残すもの | いつ |
+|---|---|
+| 重い処理（型検査・型情報を使う lint・vitest・build）の重なり | 2 本以上が同時に動いている間。種類・メモリ・起動元・ロックの印・外側の時間の上限（PR のローカル検査・`timeout`） |
+| 1 つで 4GB を超えたプロセス | 超えた瞬間と終わり |
+| Mac のメモリが危なくなった瞬間 | 使える割合が 20% 以下か、OS の段階が 4 の状態が 2 巡続いたとき。上位のプロセスと、その瞬間の重い処理の本数。**通知も出す**（10 分に 1 回まで） |
+
+```bash
+~/.claude/scripts/heavy-watch.py status             # 動いているか・最後の巡から何秒か
+~/.claude/scripts/heavy-watch.py summary --days 7   # 集計
+~/.claude/scripts/heavy-watch.py off                # 休ませる（install し直しても休んだまま）。戻すのは on
+```
+
+- **`summary` の読み方**: 見るのは「メモリが危なくなった」回数のうち、重い処理が 2 本以上だった回数。1 回でもあれば、重なりを止める仕組みに意味がありうる。0 なら、重なりが原因だった例は見つかっていない。止めて待たせると時間切れになりえたかは「実際の秒＋重なった秒が上限に届く」件数で見る
+- **記録**: `~/Library/Logs/heavy-watch.log`（1 行 1 件の JSON・自分だけが読める・5MB で `.1` へ 1 世代）。引数と環境変数の値は書かない。書くのは道具・実行ファイル・スクリプトの名前、作業場所、セッションの ID だけ
+- **既知の制限**: 2 秒より短い重なりは見えないことがある。30 秒の間 CPU をほとんど使わない処理（監視に残った vitest・ロックの順番待ち）は「休み」として重なりに数えず、そのメモリは重なりの合計に入らない。「ロックの印」は、ロックの中から起動されたという印で、枠を持っている証明ではない。ローカル検査の設定が複数あって上限が違うと、外側の上限は不明になる。20%・4GB は仮の線で、記録を見て直す
+- **通知を目で確かめる**: 通知は「スクリプトエディタ」の名義で出る。`osascript -e 'display notification "test"'` で画面に出なければ、システム設定の通知を許可する
+- **更新**: `./setup.sh install` でスクリプトの中身が変わると、見張りが自分で気づいて新しい版で起き直す。launchd が出す起動の失敗は `~/Library/Logs/heavy-watch.launchd.log`
 
 ### PR 作成後のローカル検査（型検査・起動スモーク）
 
