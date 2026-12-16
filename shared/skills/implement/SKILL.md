@@ -182,6 +182,7 @@ UI 変更がある場合は Phase 6 のレビュー観点に「WCAG 2.1 AA 準�
 - verification.md の実行結果（該当時）: 実行した Driving 行数と、`draft:` が残る未検証行の件数
 - 業務シナリオの DoD（該当時）: 未回答のまま開発者判断でクローズした `S-n` の件数とその理由、および **「Notion 反映」が未記入のまま進めた `S-n` の件数とその理由**（`draft:` 残件と同じ扱いで、閉じ方を報告に残す）
 - テスト監査の記録（`./reference/test-audit-flow.md` を読んだ実行のみ）: 同ファイルの「Phase 7 に足す項目」(1)–(5)
+- 図解の載せ直し（fix-plan の実装で、今のブランチに open の PR があり、`../create-pr/reference/pr-visual.md` の「載せ直す場合」に当たるときだけ）: 「push の後に `/create-pr --visual <PR>` で載せ直す」の 1 行
 - 残存課題（あれば）
 
 ### Phase 7.5: PR 本文の既知の軽い点（fix-plan のときだけ）

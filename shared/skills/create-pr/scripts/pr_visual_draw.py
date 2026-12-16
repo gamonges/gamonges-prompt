@@ -1,0 +1,967 @@
+"""検査済みのデータから、PR の図解の HTML を作る。pr_visual.py からだけ呼ぶ。
+
+ファイルにもネットワークにも触れない。同じ入力からは、いつも同じバイト列を作る（投稿の前に sha256 で照らすため。
+時計・乱数の種・辞書の順に依らない）。図を重ならずに描けないときは DrawError を投げ、崩れた図は返さない。
+
+箱を行と列に置き、矢印は箱の間の線路だけを通す。書き手（モデル）が決めるのは箱の並び順だけで、座標は持たない。
+"""
+
+import heapq
+import html
+import random
+
+TAG = {"new": "新規", "mod": "変更", "other": "別の PR", "ext": "差分の外", "same": "既存", "gone": "廃止"}
+CHANGE = {"new": "新規", "mod": "変更", "": "前から"}
+# 領域をまたぐ結合: (線の上の語, 表の語, 線の形)。{adapter} は adapter_name に替わる。
+# 正典 reference/pr-visual.md の「結合の種類」の表と同じ語にする（test-pr-visual.sh が一致を見る）
+VIA = {
+    "adapter": ("{adapter}", "相手の {adapter} を呼ぶ（同期）", "solid"),
+    "event": ("Event", "相手の Event を受け取る（非同期）", "dash"),
+    "shared": ("共有", "共有の部分を使う", "dot"),
+    "implements": ("実装", "相手のインターフェースを実装する", "dot"),
+    "internal": ("中を直接", "{adapter} を通らず、相手の中のコードを使う", "double"),
+    "read": ("テーブルを読む", "相手のテーブルを直接読む", "double"),
+    "write": ("テーブルに書く", "相手のテーブルに直接書く", "double"),
+    "fk": ("外部キー", "相手のテーブルへの外部キーを持つ", "double"),
+}
+PALETTE = {
+    "bg": "#1b2027", "panel": "#222932", "band1": "#27303a", "band2": "#2d3743", "box": "#1b2129", "head": "#343f4d",
+    "fg": "#dbe1e8", "mu": "#a3afbd", "line": "#8c9bab", "rule": "#4a5664",
+    "new": "#79b8ff", "mod": "#f0a85c", "other": "#c8a5f5", "ext": "#a3afbd", "fail": "#ff9a92",
+}
+MAX_WIDTH = 1086  # 幅 1,120 の画面の枠に収まる図の幅
+
+
+class DrawError(Exception):
+    def __init__(self, where, message):
+        Exception.__init__(self, message)
+        self.where = where
+        self.message = message
+
+
+def esc(s):
+    return html.escape(s, quote=True)
+
+
+# ---------- 文字 ----------
+def units(s):
+    """文字の幅の見積もり（全角 = 1）。フォントを測れないので、少し広めに見る"""
+    n = 0
+    for c in s:
+        n += 1 if ord(c) > 0x2E7F else (.72 if c.isupper() or c in "MWmw@%" else .58)
+    return n
+
+
+def _latin(c):
+    return c.isascii() and c.isalnum()
+
+
+def _break(s, px, size, n):
+    """n 行までに折り返す。戻り値は（行の並び, 入りきらなかったか）"""
+    out, cur = [], ""
+    for ch in s:
+        if units(cur + ch) * size > px:
+            if ch in "、。）」？ー" and len(cur) > 1:  # 行頭に来ると読みにくい字は、前の字ごと次の行へ送る
+                cur, ch = cur[:-1], cur[-1] + ch
+            elif len(out) < n - 1 and _latin(ch):  # 英単語の途中では折り返さない（1 行より長い単語は除く）
+                k = len(cur)
+                while k and _latin(cur[k - 1]):
+                    k -= 1
+                if k:
+                    cur, ch = cur[:k], cur[k:] + ch
+            out.append(cur)
+            cur = ch
+            if len(out) == n:
+                out[-1] = out[-1][:-1] + "…"
+                return out, True
+        else:
+            cur += ch
+    return (out + [cur] if cur else out), False
+
+
+def wrap(s, px, size, n):
+    """折り返し、入りきらなければ … で切る（全文は <title> に持つ箱だけに使う）"""
+    out, cut = _break(s, px, size, n)
+    while len(out) > 1 and units(out[-1]) < 3.2 and not cut and px > size * 4:  # 最後の行が短すぎるときは長さをそろえる
+        px -= size / 2
+        t, over = _break(s, px, size, n)
+        if len(t) != len(out) or over:
+            break
+        out = t
+    return out
+
+
+def fit(where, s, px, size, n):
+    """折り返し、入りきらなければ止める（説明を黙って切らないため）"""
+    if _break(s, px, size, n)[1]:
+        raise DrawError(where, "長すぎて図に入らない（全角で %d 字ほどまで）" % int(px / size * n))
+    return wrap(s, px, size, n)
+
+
+def text(x, y, lines, cls, size, lh=0, anchor="start"):
+    return "".join('<text class="%s" x="%g" y="%g" font-size="%g" text-anchor="%s">%s</text>'
+                   % (cls, x, y + i * lh, size, anchor, esc(t)) for i, t in enumerate(lines))
+
+
+def svg(w, h, title, body, y=0, x0=0):
+    # 幅の狭い画面では、主な道が最初に見える位置から始める（対応しないブラウザでは左端から）
+    at = '<i class="at" style="left:%gpx"></i>' % x0 if x0 else ""
+    return ('<div class="wrap">' + at + '<svg role="img" aria-label="' + esc(title)
+            + '" viewBox="0 %g %g %g" width="%g" height="%g">' % (y, w, h - y, w, h - y) + body + "</svg></div>")
+
+
+def note_list(marks, notes):
+    if not notes:
+        return ""
+    return '<p class="lg">%s</p>' % "".join("<span><em>%s</em>%s</span>" % (m, esc(t)) for m, t in zip(marks, notes))
+
+
+# ---------- 線路 ----------
+def hit(a, b, m=0):
+    return a[0] < b[2] + m and b[0] < a[2] + m and a[1] < b[3] + m and b[1] < a[3] + m
+
+
+def rect(a, b):
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+
+
+def sign(v):
+    return (v > 0) - (v < 0)
+
+
+class Path:
+    """引いた矢印 1 本。key が同じものだけが合流してよい（同じ行き先。領域をまたぐ矢印は 1 本ずつ別）"""
+
+    def __init__(self, edge, pts, key):
+        self.src, self.dst, self.label, self.cls = edge
+        self.pts, self.key = pts, key
+
+    def segments(self):
+        return list(zip(self.pts, self.pts[1:]))
+
+
+class Grid:
+    """箱を行と列に置き、矢印を列の隙間・行の隙間の線路に通す"""
+
+    def __init__(self, cols, rows, gx, gy, left=0, top=0, xt=None, yt=None, prefer="v", tries=40):
+        self.cols, self.rows, self.prefer, self.tries = cols, rows, prefer, tries
+        self.X, self.Y, self.vx, self.hy = [], [], set(), set()
+        xt = xt or list(range(12, gx - 9, 10))
+        yt = yt or list(range(14, gy - 11, 10))
+        x = left
+        for w in cols:
+            self.vx.update(x + t for t in xt)
+            x += gx
+            self.X.append(x)
+            self.vx.update(x + w * f for f in (.25, .5, .75))
+            x += w
+        self.vx.update(x + t for t in xt)
+        self.w = x + gx
+        y = top
+        for h in rows:
+            self.hy.update(y + t for t in yt)
+            y += gy
+            self.Y.append(y)
+            self.hy.update(y + h * f for f in (.28, .5, .72))
+            y += h
+        self.hy.update(y + t for t in yt)
+        self.h = y + gy
+        self.box, self.centered = {}, set()
+        self.rules, self.frames, self.heads = [], [], []  # 帯の境目（横）・領域の枠（縦）・文字を置かない見出し
+        self.cross = {}                                   # またぐ矢印の印 → 結合
+        self.near, self.paths, self.used = {}, [], []
+        self.labels, self.notes, self.pills = [], [], []
+
+    def put(self, i, r, c, centered=False):
+        self.box[i] = (self.X[c], self.Y[r], self.X[c] + self.cols[c], self.Y[r] + self.rows[r])
+        if centered:
+            self.centered.add(i)
+
+    # ----- 道を探す -----
+    def ports(self, i):
+        x1, y1, x2, y2 = self.box[i]
+        w, h = x2 - x1, y2 - y1
+        out = []
+        for f in (.5,) if i in self.centered else (.5, .25, .75):
+            p = 0 if f == .5 else 6
+            out += [(x1 + w * f, y2, 0, 1, p), (x1 + w * f, y1, 0, -1, p)]
+        for f in (.5,) if i in self.centered else (.5, .28, .72):
+            p = 0 if f == .5 else 6
+            out += [(x2, y1 + h * f, 1, 0, p), (x1, y1 + h * f, -1, 0, p)]
+        return out
+
+    def taken(self, joining):
+        """使い終わった口。合流してよい矢印の入り口だけは分け合える"""
+        return [p for q in self.paths for p in ((q.pts[0],) if joining and q.key == self.key else (q.pts[0], q.pts[-1]))]
+
+    def seg_cost(self, a, b, src, dst):
+        s = rect(a, b)
+        near = self.near.get((a, b))
+        if near is None:
+            near = self.near[(a, b)] = [i for i, r in self.box.items() if hit(s, r, 6)]
+        for i in near:
+            if i not in (src, dst) or hit(s, self.box[i], -.5):
+                return None
+        cost, vert = s[2] - s[0] + s[3] - s[1], s[0] == s[2]
+        for u, uv, key in self.used:
+            same = key == self.key
+            if uv == vert:
+                k = 0 if vert else 1
+                far = 0 if same else 1  # 別の線とは、端どうしで触れるのも不可（1 本に見える）。別の線の上で曲がる形も、曲がった先が重なるのでここで外れる
+                if abs(u[k] - s[k]) < 6 and u[1 - k] < s[3 - k] + far and s[1 - k] < u[3 - k] + far:
+                    if not same or abs(u[k] - s[k]) > .1:
+                        return None
+                    cost += 25
+            elif hit(s, u, .01):
+                # 別の線の曲がり角・端の上は通らない（交わってよいのは、線の途中どうしだけ）
+                k = 0 if uv else 1
+                if not same and min(abs(s[1 - k] - u[1 - k]), abs(s[1 - k] - u[3 - k])) < 6:
+                    return None
+                cost += 45
+        return cost
+
+    def route(self, src, dst):
+        out, into = self.taken(False), self.taken(True)
+        starts, ends = {}, {}
+        for x, y, dx, dy, p in self.ports(src):
+            if not any(abs(x - q[0]) < 1 and abs(y - q[1]) < 1 for q in out):
+                side = (dx != 0) == (self.prefer == "v")
+                starts[(x, y)] = (dx, dy, p + (12 if side and src not in self.centered else 0) + (60 if dy < 0 else 0))
+        for x, y, dx, dy, p in self.ports(dst):
+            if not any(abs(x - q[0]) < 1 and abs(y - q[1]) < 1 for q in into):
+                side = (dx != 0) == (self.prefer == "v")
+                ends[(x, y)] = (-dx, -dy, p + (12 if side else 0) + (60 if dy > 0 else 0))
+        xs = sorted(self.vx | {p[0] for p in list(starts) + list(ends)})
+        ys = sorted(self.hy | {p[1] for p in list(starts) + list(ends)})
+        xi = {v: i for i, v in enumerate(xs)}
+        yi = {v: i for i, v in enumerate(ys)}
+        cache, seen, queue, n = {}, {}, [], 0
+        for p, (dx, dy, c) in sorted(starts.items()):
+            heapq.heappush(queue, (c, n, p, (dx, dy), None))
+            n += 1
+        while queue:
+            c, _, p, d, prev = heapq.heappop(queue)
+            if (p, d) in seen:
+                continue
+            seen[(p, d)] = prev
+            if p in ends and ends[p][:2] == d and prev:
+                pts, k = [], (p, d)
+                while k:
+                    pts.append(k[0])
+                    k = seen[k]
+                return self.clean(pts[::-1])
+            for dx, dy in ((0, 1), (1, 0), (0, -1), (-1, 0)):
+                if (dx, dy) == (-d[0], -d[1]) or (prev is None and (dx, dy) != d):
+                    continue
+                i, j = xi[p[0]] + dx, yi[p[1]] + dy
+                if not (0 <= i < len(xs) and 0 <= j < len(ys)):
+                    continue
+                q = (xs[i], ys[j])
+                key = (p, q) if p < q else (q, p)
+                if key not in cache:
+                    cache[key] = self.seg_cost(key[0], key[1], src, dst)
+                step = cache[key]
+                if step is None:
+                    continue
+                extra = ends[q][2] if q in ends and ends[q][:2] == (dx, dy) else 0
+                heapq.heappush(queue, (c + step + (28 if (dx, dy) != d else 0) + extra, n, q, (dx, dy), (p, d)))
+                n += 1
+        return None
+
+    @staticmethod
+    def clean(pts):
+        out = [pts[0]]
+        for i in range(1, len(pts) - 1):
+            a, b, c = out[-1], pts[i], pts[i + 1]
+            if not (a[0] == b[0] == c[0] or a[1] == b[1] == c[1]):
+                out.append(b)
+        return out + [pts[-1]]
+
+    def draw(self, edges, where):
+        """edges = (from, to, 文字, class) の並び。通せない・文字を置けない矢印は、先頭に回して引き直す。
+        回数だけで打ち切る（時計で打ち切ると、描くたびに結果が変わりうる）"""
+        todo, mix, why = list(edges), random.Random(0), ""
+        for turn in range(self.tries):
+            self.used, self.paths = [], []
+            if turn and turn % 6 == 0:  # 同じ並びを行き来しないよう混ぜる。種を固定しているので、毎回同じ図になる
+                mix.shuffle(todo)
+            for k, edge in enumerate(todo):
+                self.key = (edge[1], edge[2]) if edge[2] in self.cross else edge[1]
+                pts = self.route(edge[0], edge[1])
+                if pts is None:
+                    why = "矢印 %s → %s の通り道が無い" % edge[:2]
+                    todo.insert(0, todo.pop(k))
+                    break
+                path = Path(edge, pts, self.key)
+                self.paths.append(path)
+                self.used += [(rect(p, q), p[0] == q[0], self.key) for p, q in path.segments()]
+            else:
+                miss = self.place()
+                if miss is None:
+                    return
+                why = "矢印 %s → %s の%sを置く場所が無い" % (miss.src, miss.dst, "番号" if miss.label in self.cross else "文字")
+                todo.insert(0, todo.pop(next(i for i, x in enumerate(todo) if x == (miss.src, miss.dst, miss.label, miss.cls))))
+        raise DrawError(where, why + "。重ならずに描けないので、図を分ける")
+
+    # ----- 文字と番号を置く -----
+    def busy(self, q, m=1):
+        return any(hit(q, b, m) for b in self.box.values()) or any(hit(q, r[0]) for r in self.labels)
+
+    def blocked(self, q):
+        return q[0] < 2 or q[2] > self.w - 2 or q[1] < 0 or q[3] > self.h or any(hit(q, r) for r in self.heads)
+
+    def others(self, q, path, m):
+        return any(hit(q, rect(a, b), m) for p in self.paths if p is not path for a, b in p.segments())
+
+    def place(self):
+        """置けない矢印を返す。全部置けたら None"""
+        self.labels, self.notes, self.pills = [], [], []
+        cross = [p for p in self.paths if p.label in self.cross]
+        for full in (True, False):  # まず「番号 + 種類」、置けなければ番号だけ（種類は下の表にある）
+            for p in cross:
+                if not any(x[1] is p for x in self.pills):
+                    q = self.pill(p, full)
+                    if q:
+                        self.pills.append((q, p, full))
+                        self.labels.append((q, "", p, -1))
+        for p in cross:
+            if not any(x[1] is p for x in self.pills):
+                return p
+        for p in self.paths:
+            if p.label and p.label not in self.cross:
+                r = self.words(p)
+                if r is None:
+                    return p
+                self.labels.append(r)
+        return None
+
+    def long_first(self, p):
+        return sorted(p.segments(), key=lambda q: -(abs(q[0][0] - q[1][0]) + abs(q[0][1] - q[1][1])))
+
+    def pill_name(self, c, full):
+        return c["no"] + (" " + c["word"] if full and c["word"] else "")
+
+    def head_free(self, q):
+        """番号が矢じりに重なると、どちら向きか読めない"""
+        for p in self.paths:
+            if p.label in self.cross:
+                (ax, ay), (bx, by) = p.pts[-2:]
+                if hit(q, rect((bx, by), (bx + sign(ax - bx) * 14, by + sign(ay - by) * 14)), 2):
+                    return False
+        return True
+
+    def pill(self, p, full):
+        w = max(20, units(self.pill_name(self.cross[p.label], full)) * 11 + 14)
+        for a, b in self.long_first(p):
+            if abs(a[0] - b[0]) + abs(a[1] - b[1]) < (w + 16 if a[1] == b[1] else 34):
+                continue
+            for t in (.5, .42, .58, .34, .66, .26, .74, .18, .82, .1, .9):
+                x, y = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+                q = (x - w / 2, y - 9, x + w / 2, y + 9)
+                if not self.blocked(q) and not self.busy(q) and not self.others(q, p, 3) and self.head_free(q):
+                    return q
+        return None
+
+    def words(self, p):
+        w, best = units(p.label) * 11.5 + 8, None
+        # 流れの図では、分岐の文字を分かれ目の近くに置く
+        for a, b in p.segments() if self.near_start else self.long_first(p):
+            for t in (.5, .35, .65, .2, .8, .1, .9):
+                x, y = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+                spots = [(x + 5, y - 8), (x - 5 - w, y - 8)] if a[0] == b[0] else [(x - w / 2, y - 18), (x - w / 2, y + 3)]
+                for cx, cy in spots:
+                    q = (cx, cy, cx + w, cy + 16)
+                    if self.blocked(q) or self.busy(q) or any(hit(q, u[0], 1.5) for u in self.used):
+                        continue
+                    n = sum(1 for v in self.rules if q[1] < v < q[3]) + sum(1 for v in self.frames if q[0] < v < q[2])
+                    if best is None or n < best[0]:
+                        best = (n, q)
+        if best:
+            return (best[1], p.label, p, 0)
+        for a, b in self.long_first(p):
+            if abs(a[0] - b[0]) + abs(a[1] - b[1]) <= 22:
+                continue
+            for t in (.5, .4, .6, .3, .7, .2, .8):
+                x, y = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+                q = (x - 9, y - 9, x + 9, y + 9)
+                if not self.blocked(q) and not self.busy(q, 0) and not self.others(q, p, 3):
+                    self.notes.append(p.label)
+                    return (q, p.label, p, len(self.notes))
+        return None
+
+    near_start = False
+
+    # ----- SVG にする -----
+    def marks(self):
+        """図の下に並べる文字の印。またぐ結合の番号と混ざらないよう、その図では英字にする"""
+        return [chr(97 + i) if self.cross else str(i + 1) for i in range(len(self.notes))]
+
+    def span(self):
+        ys = [v for b in self.box.values() for v in (b[1], b[3])] + [p[1] for q in self.paths for p in q.pts]
+        ys += [v for r in self.labels for v in (r[0][1], r[0][3])]
+        return min(ys), max(ys)
+
+    @staticmethod
+    def curve(pts):
+        d = "M%g,%g" % pts[0]
+        for (ax, ay), (bx, by), (cx, cy) in zip(pts, pts[1:], pts[2:]):
+            r = min(6, (abs(ax - bx) + abs(ay - by)) / 2, (abs(cx - bx) + abs(cy - by)) / 2)
+            d += "L%g,%gQ%g,%g %g,%g" % (bx - sign(bx - ax) * r, by - sign(by - ay) * r, bx, by,
+                                        bx + sign(cx - bx) * r, by + sign(cy - by) * r)
+        return d + "L%g,%g" % pts[-1]
+
+    def svg_edges(self):
+        s = []
+        for p in sorted(self.paths, key=lambda p: p.label in self.cross):
+            d = self.curve(p.pts)
+            c = self.cross.get(p.label)
+            if not c:
+                end = {"ed nw": "an", "ed fl": "af", "ed im": "ao"}.get(p.cls, "ar")
+                s.append('<path class="%s" d="%s" marker-end="url(#%s)"/>' % (p.cls, d, end))
+                continue
+            k = c["change"] or "old"
+            # 下に地の色の太い線を敷き、交わったところで手前の線が分かるようにする
+            s.append('<path class="cs" d="%s"/><path class="x x-%s v-%s" d="%s"/>' % (d, k, c["shape"], d))
+            if c["shape"] == "double":
+                s.append('<path class="core" d="%s"/>' % d)
+            s.append('<path class="tip" d="%s" marker-end="url(#x%s)"/>' % (d, k))
+        return "".join(s)
+
+    def svg_labels(self):
+        s, marks = [], self.marks()
+        for r, t, p, no in self.labels:
+            if no > 0:
+                s.append('<circle class="no" cx="%g" cy="%g" r="9"/>' % (r[0] + 9, r[1] + 9))
+                s.append(text(r[0] + 9, r[1] + 13, [marks[no - 1]], "nt b", 10.5, 0, "middle"))
+            elif no == 0:
+                s.append(text(r[0] + 4, r[1] + 12, [t], ("el " + p.cls.replace("ed", "").strip()).strip(), 11.5))
+        for q, p, full in self.pills:
+            c = self.cross[p.label]
+            s.append('<g class="p-%s%s"><rect class="pl" x="%g" y="%g" width="%g" height="18" rx="9"/>'
+                     % (c["change"] or "old", " bad" if c["bad"] else "", q[0], q[1], q[2] - q[0]))
+            s.append(text((q[0] + q[2]) / 2, q[1] + 13, [self.pill_name(c, full)], "pt b", 11, 0, "middle") + "</g>")
+        return "".join(s)
+
+
+# ---------- 処理の流れ ----------
+LANES = {"side": "別の道", "main": "主な道", "fail": "失敗したとき"}
+
+
+def flow(d, where):
+    """別の道を左・主な道を中央・失敗を右に置く。行は、書いた順と矢印の向きから決める"""
+    nodes, edges = d["nodes"], d["edges"]
+    by = {n["id"]: n for n in nodes}
+    order = {n["id"]: i for i, n in enumerate(nodes)}
+    lane = {n["id"]: "fail" if n["type"] == "fail" else n.get("lane", "main") for n in nodes}
+    lanes = [x for x in LANES if x in lane.values()]
+    row, last, texts = {}, {}, {}
+    for i, n in enumerate(nodes):
+        r = last.get(lane[n["id"]], -1) + 1
+        for ed in edges:
+            if ed["to"] == n["id"] and order[ed["from"]] < i:
+                p = ed["from"]
+                beside = by[p]["type"] == "decision" and lane[p] != lane[n["id"]]
+                r = max(r, row[p] + (0 if beside else 1))
+        row[n["id"]] = last[lane[n["id"]]] = r
+        at = "%s.nodes[%d]" % (where, i)
+        px, lines = {"start": (196, 1), "end": (196, 1), "decision": (146, 2), "step": (152, 2), "fail": (206, 2)}[n["type"]]
+        label = fit(at + ".label", ("✕ " if n["type"] == "fail" else "") + n["label"], px, 13, lines)
+        texts[n["id"]] = (label, fit(at + ".body", n.get("body", ""), 206, 11.5, 3))
+
+    def high(n):
+        a, b = texts[n["id"]]
+        return {"start": 40, "end": 48, "decision": 92}.get(n["type"], 20 + 16 * len(a) + 16 * len(b))
+
+    hs = [max(high(n) for n in nodes if row[n["id"]] == r) for r in range(max(row.values()) + 1)]
+    g = Grid([232] * len(lanes), hs, 84, 46, top=14 if len(lanes) > 1 else 0)
+    g.near_start = True
+    for n in nodes:
+        g.put(n["id"], row[n["id"]], lanes.index(lane[n["id"]]), n["type"] in ("decision", "start", "end"))
+        x1, y1, x2, y2 = g.box[n["id"]]
+        m, half = (y1 + y2) / 2, high(n) / 2
+        g.box[n["id"]] = (x1, m - half, x2, m + half)
+        g.hy.add(m)
+    if len(lanes) > 1:
+        g.heads = [(0, 0, g.w, 26)]
+        g.hy = {y for y in g.hy if y > 30}
+    # 主な道を先に通し、戻る矢印を最後にする
+    rank = lambda ed: (order[ed["to"]] < order[ed["from"]], lane[ed["from"]] != lane[ed["to"]])
+    g.draw([(x["from"], x["to"], x.get("label", ""), "ed fl" if lane[x["to"]] == "fail" else "ed")
+            for x in sorted(edges, key=rank)], where)
+    s = []
+    if len(lanes) > 1:
+        s += [text(g.X[i] + 116, 18, [LANES[x]], "mu", 12, 0, "middle") for i, x in enumerate(lanes)]
+    s.append(g.svg_edges())
+    for n in nodes:
+        x1, y1, x2, y2 = g.box[n["id"]]
+        cx, cy, t, k = (x1 + x2) / 2, (y1 + y2) / 2, n["type"], n.get("kind", "ext")
+        label, body = texts[n["id"]]
+        s.append('<g class="n %s t-%s"><title>%s</title>' % (k, t, esc((n["label"] + " " + n.get("body", "")).strip())))
+        if t in ("start", "end"):
+            s.append('<rect x="%g" y="%g" width="%g" height="%g" rx="%g"/>' % (x1, y1, x2 - x1, y2 - y1, (y2 - y1) / 2))
+            if t == "end":
+                s.append('<rect class="in" x="%g" y="%g" width="%g" height="%g" rx="%g"/>'
+                         % (x1 + 4, y1 + 4, x2 - x1 - 8, y2 - y1 - 8, (y2 - y1) / 2 - 4))
+            s.append(text(cx, cy + 4.5, label, "fg b", 13, 0, "middle"))
+        elif t == "decision":
+            s.append('<path d="M%g,%gL%g,%gL%g,%gL%g,%gz"/>' % (cx, y1, x2, cy, cx, y2, x1, cy))
+            s.append(text(cx, cy + .5 - (len(label) - 1) * 8, label, "fg b", 13, 16, "middle"))
+            s.append(text(cx, cy + 28, [TAG[k]], "tg", 10.5, 0, "middle"))
+        elif t == "fail":
+            c = 12
+            s.append('<path d="M%g,%gH%gL%g,%gV%gL%g,%gH%gL%g,%gV%gL%g,%gz"/>' % (
+                x1 + c, y1, x2 - c, x2, y1 + c, y2 - c, x2 - c, y2, x1 + c, x1, y2 - c, y1 + c, x1 + c, y1))
+            s.append(text(x1 + 14, y1 + 21, label, "fl b", 13, 16))
+            s.append(text(x1 + 14, y1 + 22 + 16 * len(label), body, "fg", 11.5, 16))
+        else:
+            s.append('<rect x="%g" y="%g" width="%g" height="%g" rx="4"/>' % (x1, y1, x2 - x1, y2 - y1))
+            s.append(text(x1 + 12, y1 + 21, label, "fg b", 13, 16))
+            s.append(text(x2 - 10, y1 + 20, [TAG[k]], "tg", 10.5, 0, "end"))
+            s.append(text(x1 + 12, y1 + 22 + 16 * len(label), body, "fg", 11.5, 16))
+        s.append("</g>")
+    s.append(g.svg_labels())
+    shapes = [("s-pill", "始まり・終わり（二重線が終わり）"), ("s-rect", "処理")]
+    shapes += [("s-dia", "判断")] if any(n["type"] == "decision" for n in nodes) else []
+    shapes += [("s-oct", "失敗の行き先")] if "fail" in lanes else []
+    legend = '<p class="lg">%s</p>' % "".join('<span><i class="%s"></i>%s</span>' % x for x in shapes)
+    low, high_y = g.span()
+    return (legend + svg(g.w, high_y + 12, "処理の流れ", "".join(s), 0 if len(lanes) > 1 else low - 12,
+                         g.X[lanes.index("main")] - 60) + note_list(g.marks(), g.notes))
+
+
+# ---------- モジュールのつながり ----------
+def count_tag(n):
+    return TAG[n["kind"]] + (" · %d ファイル" % n["files"] if n.get("files") else "")
+
+
+def first_path(paths):
+    return paths[0] + (" ほか" if len(paths) > 1 else "") if paths else "差分の外"
+
+
+def layer_view(d, view, where):
+    """領域の無い repo の図。層を横の帯にして上から並べる"""
+    names = [x for x in d["layers"] if any(n["layer"] == x["id"] for n in view["nodes"])]
+    head, rows, pos = 172, [], {}
+    for x in names:
+        ns = [n for n in view["nodes"] if n["layer"] == x["id"]]
+        for i, n in enumerate(ns):
+            pos[n["id"]] = (len(rows) + i // 4, n.get("col", i % 4))
+        rows += [x] * -(-len(ns) // 4)
+    ncol = max(c for _, c in pos.values()) + 1
+    room = MAX_WIDTH - head - 36
+    w = 186 if ncol * (186 + 36) <= room else 160
+    # 横に並ぶ箱どうしの矢印に文字があれば、枠に収まる範囲で列の間を広げる（足りなければ番号になる）
+    side = [units(ed.get("label", "")) * 11.5 + 24 for ed in view["edges"] if pos[ed["from"]][0] == pos[ed["to"]][0]]
+    gx = int(min(max([36] + side), room // ncol - w))
+    g = Grid([w] * ncol, [72] * len(rows), gx, 62, left=head - gx + 36, top=-14)
+    g.hy = {y for y in g.hy if y > 6}
+    for i, p in pos.items():
+        g.put(i, *p)
+    g.rules = [g.Y[i] - 31 for i in range(1, len(rows)) if rows[i] is not rows[i - 1]]
+    g.heads = [(0, 0, head, g.h)]
+    far = lambda ed: tuple(abs(pos[ed["from"]][i] - pos[ed["to"]][i]) for i in (0, 1))
+    g.draw([(x["from"], x["to"], x.get("label", ""), "ed im" if x.get("type") == "implements" else "ed")
+            for x in sorted(view["edges"], key=far)], where)
+    s, r, bottom = [], 0, g.h - 14
+    for i, x in enumerate(names):
+        y1 = g.Y[r] - 30 if i else 2
+        r += sum(1 for v in rows if v is x)
+        y2 = g.Y[r] - 32 if r < len(rows) else bottom
+        s.append('<g class="layer"><title>%s</title><rect class="bd%d" x="2" y="%g" width="%g" height="%g" rx="6"/>'
+                 % (esc(x["name"] + " " + "・".join(x["paths"])), i % 2 + 1, y1, g.w - 4, y2 - y1))
+        s.append('<rect class="hd" x="2" y="%g" width="6" height="%g" rx="3"/>' % (y1, y2 - y1))
+        name = wrap(x["name"], 148, 13, 2)
+        cy = (y1 + y2) / 2 - 4
+        s.append(text(18, cy - (len(name) - 1) * 8, name, "fg b", 13, 17))
+        s.append(text(18, cy + 18 + (len(name) - 1) * 9, wrap(first_path(x["paths"]), 146, 10.5, 2), "mu", 10.5, 13) + "</g>")
+    s.append(g.svg_edges())
+    for n in view["nodes"]:
+        x1, y1, _, y2 = g.box[n["id"]]
+        s.append('<g class="n %s"><title>%s</title><rect x="%g" y="%g" width="%g" height="72" rx="5"/>'
+                 % (n["kind"], esc(n["label"]), x1, y1, w))
+        s.append(text(x1 + 10, y1 + 20, wrap(n["label"], w - 18, 12.5, 2), "fg b", 12.5, 16))
+        s.append(text(x1 + 10, y2 - 9, [count_tag(n)], "tg", 11) + "</g>")
+    s.append(g.svg_labels())
+    return svg(g.w, bottom + 4, view["title"], "".join(s)) + note_list(g.marks(), g.notes)
+
+
+def number_cross(view, adapter):
+    """領域をまたぐ矢印に番号を振る（書いた順）。印は文字の欄に入れて運ぶ（改行で始める。
+    検査済みの文字には改行が無いので、書き手の文字と混ざらない）"""
+    cross = {}
+    for ed in view["edges"]:
+        if ed.get("via"):
+            no = str(len(cross) + 1)
+            word, phrase, shape = VIA[ed["via"]]
+            cross["\n" + no] = {"no": no, "from": ed["from"], "to": ed["to"], "label": ed["label"], "change": ed.get("change", ""),
+                               "bad": ed["bad"], "allowed": ed.get("allowed", ""), "via": ed["via"], "shape": shape,
+                               "word": word.format(adapter=adapter), "phrase": phrase.format(adapter=adapter)}
+    return cross
+
+
+def domain_view(d, view, where, adapter):
+    """領域を列・層を行にした表の形。列を広く取って描けなければ、箱を縦に積んだ置き方でやり直す"""
+    cross = number_cross(view, adapter)
+    least = max(len({n["domain"] for n in view["nodes"]}), 2)
+    for cols in range(5, least - 1, -1):
+        try:
+            return _domain_view(d, view, where, cols, cross), cross
+        except DrawError as x:
+            last = x
+    raise last
+
+
+def _domain_view(d, view, where, cols, cross):
+    nodes = view["nodes"]
+    names = [x for x in d["layers"] if any(n["layer"] == x["id"] for n in nodes)]
+    doms = [x for x in d["domains"] if any(n["domain"] == x["id"] for n in nodes)]
+    ids = [x["id"] for x in doms]
+    cell = lambda layer, x: [n for n in nodes if n["layer"] == layer["id"] and n["domain"] == x]
+    most = {x: max(len(cell(layer, x)) for layer in names) for x in ids}
+    wide = {x: 1 for x in ids}
+    while sum(wide.values()) < cols and any(most[x] > wide[x] for x in ids):  # 箱の多い領域から列を増やす
+        wide[max(ids, key=lambda x: most[x] / wide[x])] += 1
+    first, ncol = {}, 0
+    for x in ids:
+        first[x] = ncol
+        ncol += wide[x]
+    rows, pos = [], {}
+    for layer in names:
+        for x in ids:
+            for i, n in enumerate(cell(layer, x)):
+                pos[n["id"]] = (len(rows) + i // wide[x], first[x] + i % wide[x])
+        rows += [layer] * max(-(-len(cell(layer, x)) // wide[x]) for x in ids)
+    head = 118
+    gx = 50 if ncol > 4 else 56 if ncol == 4 else 70
+    w = min(186, int((MAX_WIDTH - 2 - head - (ncol + 1) * gx) / ncol))
+    # 領域の枠線と同じ位置には線路を置かない
+    g = Grid([w] * ncol, [72] * len(rows), gx, 64, left=head - 14, top=12, tries=24,
+             xt=[6] + list(range(18, gx - 16, 7)) + [gx - 6], yt=list(range(10, 58, 8)))
+    g.cross = cross
+    for i, p in pos.items():
+        g.put(i, *p)
+    g.hy = {y for y in g.hy if y > g.Y[0] - 22}
+    g.rules = [g.Y[i] - 32 for i in range(1, len(rows)) if rows[i] is not rows[i - 1]]
+    left = {x: g.X[first[x]] - 12 for x in ids}
+    right = {x: g.X[first[x] + wide[x] - 1] + w + 12 for x in ids}
+    top = g.Y[0] - 26
+    g.heads = [(0, 0, g.w, top), (0, 0, head - 6, g.h)]
+    g.frames = [v for x in ids for v in (left[x], right[x])]
+    marks = iter(cross)
+    edges = [(ed, next(marks) if ed.get("via") else ed.get("label", "")) for ed in view["edges"]]
+    far = lambda x: (x[1] in cross, sum(abs(pos[x[0]["from"]][i] - pos[x[0]["to"]][i]) for i in (0, 1)))
+    g.draw([(ed["from"], ed["to"], mark, "ed im" if ed.get("type") == "implements" else "ed") for ed, mark in sorted(edges, key=far)], where)
+    s, r, bottom = [], 0, g.h - 16
+    for i, layer in enumerate(names):
+        y1 = g.Y[r] - 30 if i else top
+        r += sum(1 for v in rows if v is layer)
+        y2 = g.Y[r] - 34 if r < len(rows) else bottom
+        for a, b in [(left[x], right[x]) for x in ids] + [(2, head - 8)]:
+            s.append('<rect class="bd%d" x="%g" y="%g" width="%g" height="%g"/>' % (i % 2 + 1, a, y1, b - a, y2 - y1))
+        s.append('<g class="layer"><title>%s</title><rect class="hd" x="2" y="%g" width="5" height="%g" rx="2.5"/>'
+                 % (esc(layer["name"] + " " + "・".join(layer["paths"])), y1, y2 - y1))
+        name = wrap(layer["name"], 92, 13, 3)
+        s.append(text(15, (y1 + y2) / 2 + 4 - (len(name) - 1) * 8, name, "fg b", 13, 17) + "</g>")
+    for x in doms:
+        a, span = left[x["id"]], right[x["id"]] - left[x["id"]]
+        s.append('<g class="domain"><title>%s</title><path class="dt" d="M%g,%gv-41q0,-7 7,-7h%gq7,0 7,7v41z"/>'
+                 % (esc(x["name"] + " " + "・".join(x["paths"])), a, top, span - 14))
+        s.append('<rect class="dh%s" x="%g" y="2" width="%g" height="%g" rx="7"/>' % (" sh" if x.get("shared") else "", a, span, bottom - 2))
+        s.append(text(a + 12, 23, wrap(x["name"], span - 20, 15, 1), "fg b", 15))
+        s.append(text(a + 12, 40, wrap(first_path(x["paths"]), span - 20, 10.5, 1), "mu", 10.5) + "</g>")
+    s.append(g.svg_edges())
+    for n in nodes:
+        x1, y1, _, y2 = g.box[n["id"]]
+        s.append('<g class="n %s"><title>%s</title><rect x="%g" y="%g" width="%g" height="72" rx="5"/>'
+                 % (n["kind"], esc(n["label"]), x1, y1, w))
+        s.append(text(x1 + 10, y1 + 20, wrap(n["label"], w - 16, 12.5, 2), "fg b", 12.5, 16))
+        s.append(text(x1 + 10, y2 - 8, [count_tag(n)], "tg", 10.5) + "</g>")
+    s.append(g.svg_labels())
+    return svg(g.w, bottom + 2, view["title"], "".join(s)) + note_list(g.marks(), g.notes)
+
+
+def overview(d, view, cross, where):
+    """領域どうしの関係だけの図。同じ 2 つの領域の同じ向きの結合は 1 本に束ねる（書き手は何も足さない）"""
+    doms = [x for x in d["domains"] if any(n["domain"] == x["id"] for n in view["nodes"])]
+    dom = {n["id"]: n["domain"] for n in view["nodes"]}
+    pairs = {}
+    for c in cross.values():
+        pairs.setdefault((dom[c["from"]], dom[c["to"]]), []).append(c)
+    up = (len(doms) + 1) // 2
+    g = Grid([210] * up, [56] * 2, 116, 96, left=-70, top=-40, xt=list(range(18, 100, 9)), yt=list(range(14, 84, 9)), tries=24)
+    for i, x in enumerate(doms):
+        g.put(x["id"], i // up, i % up)
+    edges = []
+    for i, ((a, b), cs) in enumerate(pairs.items()):
+        changes = {c["change"] for c in cs}
+        g.cross["\n%d" % i] = {"no": "・".join(c["no"] for c in cs), "word": cs[0]["word"] if len(cs) == 1 else "",
+                              "change": "new" if "new" in changes else "mod" if "mod" in changes else "", "bad": any(c["bad"] for c in cs),
+                              "shape": cs[0]["shape"] if len({c["shape"] for c in cs}) == 1 else "solid"}
+        edges.append((a, b, "\n%d" % i, "ed"))
+    g.draw(edges, where)
+    s = [g.svg_edges()]
+    for x in doms:
+        x1, y1, _, _ = g.box[x["id"]]
+        files = sum(n.get("files", 0) for n in view["nodes"] if n["domain"] == x["id"])
+        s.append('<rect class="ob%s" x="%g" y="%g" width="210" height="56" rx="7"/>' % (" sh" if x.get("shared") else "", x1, y1))
+        s.append(text(x1 + 14, y1 + 24, wrap(x["name"], 180, 15, 1), "fg b", 15))
+        s.append(text(x1 + 14, y1 + 43, ["この PR で %d ファイル" % files if files else "差分の外"], "mu", 11.5))
+    s.append(g.svg_labels())
+    low, high = g.span()
+    return svg(g.w, high + 12, "領域どうしの関係", "".join(s), low - 12)
+
+
+def sample(shape, k="old"):
+    core = '<path class="core" d="M1,5H33"/>' if shape == "double" else ""
+    return '<svg class="ls" width="34" height="10" aria-hidden="true"><path class="x x-%s v-%s" d="M1,5H33"/>%s</svg>' % (k, shape, core)
+
+
+def cross_table(d, view, cross):
+    name = {x["id"]: x["name"] for x in d["domains"]}
+    by = {n["id"]: n for n in view["nodes"]}
+    rows = []
+    for c in cross.values():
+        a, b, k = by[c["from"]], by[c["to"]], c["change"] or "old"
+        mark = '<small class="w">規約の外</small>' if c["bad"] else "<small>例外: %s</small>" % esc(c["allowed"]) if c["allowed"] else ""
+        rows.append('<tr class="p-%s%s"><td><span class="pn">%s</span></td>' % (k, " bad" if c["bad"] else "", c["no"])
+                    + "<td><b>%s</b> → <b>%s</b><small>%s → %s</small></td>"
+                    % tuple(esc(v) for v in (name[a["domain"]], name[b["domain"]], a["label"], b["label"]))
+                    + "<td>%s%s%s</td>" % (sample(c["shape"], k), esc(c["phrase"]), mark)
+                    + '<td>%s</td><td class="ch">%s</td></tr>' % (esc(c["label"]), CHANGE[c["change"]]))
+    return ('<div class="wrap tb"><table><thead><tr><th></th><th>依存する側 → される側</th><th>結合のしかた</th><th>何のため</th>'
+            "<th>この PR</th></tr></thead><tbody>%s</tbody></table></div>" % "".join(rows))
+
+
+def view_legend(view, cross):
+    kinds = [k for k in ("new", "mod", "other", "ext") if any(n["kind"] == k for n in view["nodes"])]
+    out = '<span>色 = %s</span>' % "".join('<i class="k-%s"></i>%s' % (k, TAG[k]) for k in kinds)
+    inner = [ed for ed in view["edges"] if not ed.get("via")]
+    if any(ed.get("type") != "implements" for ed in inner):
+        out += '<span><i class="l-old"></i>%s</span>' % ("領域の中の呼び出し" if cross else "呼び出し")
+    if any(ed.get("type") == "implements" for ed in inner):
+        out += '<span><i class="l-as"></i>インターフェースの実装（先が白抜き）</span>'
+    out = '<p class="lg">%s<span>矢印 = 依存する側 → される側</span></p>' % out
+    if cross:
+        seen = {}
+        for c in cross.values():
+            seen.setdefault(c["via"], c)
+        out += '<p class="lg"><span>領域をまたぐ結合（番号は下の表）:</span>%s%s%s</p>' % (
+            "".join("<span>%s%s</span>" % (sample(seen[v]["shape"]), esc(seen[v]["word"])) for v in VIA if v in seen),
+            "<span>Event は、受け取る側 → 出す側。データの流れとは逆</span>" if "event" in seen else "",
+            '<span class="rd">赤い縁 = 規約の外</span>' if any(c["bad"] for c in cross.values()) else "")
+    return out
+
+
+def connection(d, view, where, warn):
+    if not d.get("domains"):
+        return view_legend(view, {}) + layer_view(d, view, where)
+    adapter = d.get("adapter_name") or "Adapter"
+    body, cross = domain_view(d, view, where, adapter)
+    out = view_legend(view, cross)
+    if cross and len({n["domain"] for n in view["nodes"]}) >= 4:
+        try:
+            out += "<h3>領域どうしの関係</h3>" + overview(d, view, cross, where) + "<h3>領域と層</h3>"
+        except DrawError as x:
+            # 同じ内容が下の表にあるので、この図だけのために全体を止めない
+            warn.append("%s: 領域どうしの関係の図は省いた（%s）" % (where, x.message.split("。")[0]))
+    return out + body + (cross_table(d, view, cross) if cross else "")
+
+
+# ---------- 状態の移り変わり ----------
+def states(d, where):
+    nodes, edges = d["nodes"], d["edges"]
+    rank = {n["id"]: 0 for n in nodes if n.get("initial")}
+    todo = list(rank)
+    while todo:
+        a = todo.pop(0)
+        for ed in edges:
+            if ed["from"] == a and ed["to"] not in rank:
+                rank[ed["to"]] = rank[a] + 1
+                todo.append(ed["to"])
+    lanes = {}
+    for n in nodes:
+        lanes.setdefault(rank[n["id"]], []).append(n["id"])
+    nrank, most, w, h = len(lanes), max(len(v) for v in lanes.values()), 168, 62
+    wide = nrank <= 4  # 移る段が少なければ左から右へ、多ければ上から下へ並べる
+    g = Grid([w] * nrank, [h] * most, 86, 44, left=-34, prefer="h") if wide else Grid([w] * most, [h] * nrank, 70, 50)
+    for r, ids in lanes.items():
+        for i, x in enumerate(ids):
+            g.put(x, *((i, r) if wide else (r, i)))
+    near = lambda x: (abs(rank[x["to"]] - rank[x["from"]] - 1), rank[x["from"]])
+    g.draw([(x["from"], x["to"], x["label"], "ed nw" if x.get("new") else "ed") for x in sorted(edges, key=near)], where)
+    s = [g.svg_edges()]
+    for i, n in enumerate(nodes):
+        x1, y1, x2, _ = g.box[n["id"]]
+        at = "%s.nodes[%d]" % (where, i)
+        s.append('<g class="n %s st"><title>%s</title><rect x="%g" y="%g" width="%g" height="%g" rx="20"/>' % (n["kind"], esc(n["value"]), x1, y1, w, h))
+        if n.get("final"):
+            s.append('<rect class="in" x="%g" y="%g" width="%g" height="%g" rx="16"/>' % (x1 + 4, y1 + 4, w - 8, h - 8))
+        s.append(text((x1 + x2) / 2, y1 + 23, fit(at + ".label", n["label"], 140, 13, 1), "fg b", 13, 0, "middle"))
+        s.append(text((x1 + x2) / 2, y1 + 38, fit(at + ".value", n["value"], 148, 10.5, 1), "mu", 10.5, 0, "middle"))
+        edge = "始まり · " if n.get("initial") else "終わり · " if n.get("final") else ""
+        s.append(text((x1 + x2) / 2, y1 + 52, [edge + TAG[n["kind"]]], "tg", 10.5, 0, "middle") + "</g>")
+    s.append(g.svg_labels())
+    legend = ('<p class="lg"><span><i class="l-new"></i>この PR で足した移り変わり</span><span><i class="l-old"></i>前からある移り変わり</span>'
+              "%s</p>" % ("<span>二重線の枠 = 終わりの状態</span>" if any(n.get("final") for n in nodes) else ""))
+    low, high = g.span()
+    return legend + svg(g.w, high + 12, d["title"], "".join(s), low - 12) + note_list(g.marks(), g.notes)
+
+
+# ---------- 処理の順番 ----------
+def sequence(d, where):
+    """線路は探さず、主体ごとの縦線の間の決まった位置に置く"""
+    actors, steps = d["actors"], d["steps"]
+    n = len(actors)
+    colw, note = max(140, min(190, 730 // n)), 244
+    x = {a["id"]: 40 + colw * i + colw / 2 for i, a in enumerate(actors)}
+    right, y, ys, labels, whys = 40 + colw * n, 106, [], [], []
+    for i, st in enumerate(steps):
+        at = "%s.steps[%d]" % (where, i)
+        apart = abs(x[st["from"]] - x[st["to"]])
+        label = fit(at + ".label", st["label"], apart - 28 if apart else colw - 52, 12, 2)
+        why = fit(at + ".reason", st["reason"], note - 24, 11.5, 3) if st.get("after") else []
+        y += (len(label) - 1) * 15
+        ys.append(y)
+        labels.append(label)
+        whys.append(why)
+        y += max(46 if apart else 56, 32 + len(why) * 15 if why else 0)
+    bottom = y - 18
+    s = ['<path class="ll" d="M%g,70V%g"/>' % (x[a["id"]], bottom) for a in actors]
+    for i, st in enumerate(steps):
+        a, b, yy, label = x[st["from"]], x[st["to"]], ys[i], labels[i]
+        cls = {"call": "ed", "async": "ed as", "reply": "ed rp"}[st.get("type", "call")]
+        if a == b:
+            q = -1 if a == max(x.values()) else 1  # 右端の主体は、右の約束の欄に当たるので左へ折り返す
+            s.append('<path class="%s" marker-end="url(#ar)" d="M%g,%gh%dv16h%d"/>' % (cls, a + 10 * q, yy, 20 * q, -20 * q))
+            s.append(text(a + 36 * q, yy + 12 - (len(label) - 1) * 8, label, "fg hl", 12, 15, "start" if q > 0 else "end"))
+        else:
+            s.append('<path class="%s" marker-end="url(#ar)" d="M%g,%gH%g"/>' % (cls, a + (12 if b > a else -12), yy, b))
+            s.append(text((a + b) / 2, yy - 6 - (len(label) - 1) * 15, label, "fg hl", 12, 15, "middle"))
+        s.append('<circle class="no" cx="%g" cy="%g" r="10"/>' % (a, yy))
+        s.append(text(a, yy + 4, [str(i + 1)], "nt b", 11, 0, "middle"))
+    s.append(text(right + 34, 30, ["順番の約束（入れ替えると困る）"], "mu", 12))
+    for i, st in enumerate(steps):
+        if st.get("after"):
+            s.append('<rect class="rn" x="%g" y="%g" width="%g" height="%g" rx="5"/>' % (right + 30, ys[i] - 15, note, 26 + 15 * len(whys[i])))
+            s.append(text(right + 40, ys[i] + 2, ["%s の後に %d" % ("・".join(str(v) for v in st["after"]), i + 1)], "fl b", 12))
+            s.append(text(right + 40, ys[i] + 18, whys[i], "fg", 11.5, 15))
+    for i, a in enumerate(actors):
+        label = fit("%s.actors[%d].label" % (where, i), a["label"], colw - 24, 12.5, 2)
+        s.append('<g class="n %s"><rect x="%g" y="8" width="%g" height="62" rx="5"/>' % (a["kind"], x[a["id"]] - colw / 2 + 6, colw - 12))
+        s.append(text(x[a["id"]], 34 - (len(label) - 1) * 8, label, "fg b", 12.5, 16, "middle"))
+        s.append(text(x[a["id"]], 61, [TAG[a["kind"]]], "tg", 10.5, 0, "middle") + "</g>")
+    used = {st.get("type", "call") for st in steps}
+    words = [("call", "l-old", "呼び出し（終わるまで待つ）"), ("async", "l-as", "依頼だけ（待たない）"), ("reply", "l-rp", "返事")]
+    legend = '<p class="lg">%s<span>数字 = 起きる順</span></p>' % "".join(
+        '<span><i class="%s"></i>%s</span>' % (c, t) for k, c, t in words if k in used)
+    return legend + svg(right + 30 + note + 8, bottom + 4, d["title"], "".join(s))
+
+
+# ---------- ページ ----------
+CSS = """
+*{box-sizing:border-box}html{background:var(--bg);color:var(--fg);color-scheme:dark}
+body{margin:0 auto;max-width:1120px;padding:24px 16px 48px;font:15px/1.65 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif}
+h1{font-size:22px;line-height:1.4;margin:0 0 4px;overflow-wrap:anywhere}h2{font-size:17px;margin:32px 0 8px}h3{font-size:14px;margin:14px 0 4px}
+p{margin:6px 0}.mt{color:var(--mu);font-size:13px;overflow-wrap:anywhere}
+.at{position:absolute;top:0;width:1px;height:1px;scroll-initial-target:nearest}
+.wrap{position:relative;overflow-x:auto;background:var(--panel);border:1px solid var(--rule);border-radius:8px;padding:10px 0}
+svg{display:block;margin:0 auto}svg text{font-family:inherit}svg.df{position:absolute}
+.row{display:flex;gap:8px;align-items:stretch}.row>.c{flex:1 1 0;min-width:0;background:var(--box);border:1px solid var(--rule);border-radius:6px;padding:10px 12px;overflow-wrap:anywhere}
+.c b{display:block}.c ol{margin:4px 0 0;padding-left:20px}.c.goal{border-color:var(--new);border-width:2px}.c.prob{border-color:var(--fail);border-width:2px}.a{align-self:center;color:var(--mu)}
+.fg{fill:var(--fg)}.mu{fill:var(--mu)}.fl{fill:var(--fail)}.b{font-weight:600}
+.n rect,.n path{fill:var(--box);stroke:var(--c);stroke-width:2}.n .in{fill:none;stroke-width:1.2}.n .tg{fill:var(--c)}
+.new{--c:var(--new)}.mod{--c:var(--mod)}.other{--c:var(--other)}.ext,.same{--c:var(--ext)}.gone{--c:var(--fail)}.n.t-fail{--c:var(--fail)}
+.n.ext rect,.n.ext path{stroke-dasharray:5 4;stroke-width:1.4}.n.same rect{stroke-width:1.4}.n.gone rect{stroke-dasharray:2 3}
+.n.t-start rect,.n.t-end rect{stroke:var(--fg);stroke-dasharray:none;stroke-width:1.6}.n.t-end .in{stroke-width:1}.n.t-fail path{stroke-dasharray:none;stroke-width:2}
+.ed{fill:none;stroke:var(--line);stroke-width:1.4}.ed.nw{stroke:var(--new);stroke-width:2.4}.ed.fl{stroke:var(--fail)}.ed.im,.ed.as{stroke-dasharray:6 4}.ed.rp{stroke-dasharray:2 3}
+.el{fill:var(--fg)}.el.nw{fill:var(--new);font-weight:600}.el.fl{fill:var(--fail)}.hl{paint-order:stroke;stroke:var(--panel);stroke-width:5px;stroke-linejoin:round}
+.bd1{fill:var(--band1)}.bd2{fill:var(--band2)}.hd{fill:var(--mu)}
+.ll{stroke:var(--rule);stroke-width:1.5;stroke-dasharray:4 4;fill:none}.no{fill:var(--fg)}.nt{fill:var(--bg)}.rn{fill:var(--box);stroke:var(--fail);stroke-width:1.2}
+.ah{fill:var(--line)}.an{fill:var(--new)}.af{fill:var(--fail)}.ao{fill:var(--panel);stroke:var(--line);stroke-width:1.4}
+.x{fill:none;stroke-width:2.6}.x-new{stroke:var(--new)}.x-mod{stroke:var(--mod)}.x-old{stroke:var(--fg)}.tip{fill:none;stroke:none}
+.v-dash{stroke-dasharray:9 5}.v-dot{stroke-dasharray:1 6;stroke-linecap:round;stroke-width:3.6}.v-double{stroke-width:6}
+.core{fill:none;stroke:var(--panel);stroke-width:2.4}.cs{fill:none;stroke:var(--band1);stroke-width:9}
+.mx-new{fill:var(--new)}.mx-mod{fill:var(--mod)}.mx-old{fill:var(--fg)}
+.pl{stroke-width:1.6;fill:var(--box)}.p-new .pl{fill:var(--new);stroke:var(--new)}.p-mod .pl{fill:var(--mod);stroke:var(--mod)}.p-old .pl{stroke:var(--fg)}
+.p-new .pt,.p-mod .pt{fill:var(--bg)}.p-old .pt{fill:var(--fg)}.bad .pl{stroke:var(--fail);stroke-width:3}
+.dh{fill:none;stroke:var(--mu);stroke-width:1.6}.dt{fill:var(--head)}.ob{fill:var(--head);stroke:var(--mu);stroke-width:1.6}.dh.sh,.ob.sh{stroke-dasharray:7 4}
+.tb{margin-top:8px;padding:0}table{border-collapse:collapse;width:100%;min-width:760px;font-size:13px;line-height:1.5}
+th,td{text-align:left;padding:6px 10px;border-top:1px solid var(--rule);vertical-align:top}th{color:var(--mu);font-weight:600;border-top:0}
+td small{display:block;color:var(--mu)}td small.w{color:var(--fail);font-weight:600}
+.pn{display:inline-block;min-width:22px;text-align:center;border-radius:10px;border:1.6px solid var(--fg);font-weight:600;line-height:18px;font-size:12px}
+.p-new .pn{background:var(--new);border-color:var(--new);color:var(--bg)}.p-mod .pn{background:var(--mod);border-color:var(--mod);color:var(--bg)}
+.bad .pn{border-color:var(--fail);box-shadow:0 0 0 1.4px var(--fail)}.p-new .ch{color:var(--new);font-weight:600}.p-mod .ch{color:var(--mod);font-weight:600}
+svg.ls{display:inline-block;margin:0 8px 0 0;vertical-align:middle}.rd{color:var(--fail)}
+.lg{display:flex;flex-wrap:wrap;gap:4px 18px;color:var(--mu);font-size:12.5px;margin:4px 0 8px}.lg span{display:inline-flex;align-items:center;gap:6px}
+.lg em{font-style:normal;font-size:11px;font-weight:600;background:var(--fg);color:var(--bg);border-radius:9px;min-width:18px;text-align:center}
+.lg i{display:inline-block;width:22px;height:13px;border:1.6px solid var(--fg)}.lg .s-pill{border-radius:8px}.lg .s-rect{border-radius:2px}.lg .s-dia{width:12px;height:12px;transform:rotate(45deg);margin:0 5px}.lg .s-oct{border-color:var(--fail);border-radius:5px}
+.lg .k-new{border-color:var(--new)}.lg .k-mod{border-color:var(--mod)}.lg .k-other{border-color:var(--other)}.lg .k-ext{border-color:var(--ext);border-style:dashed}
+.lg .l-new,.lg .l-old,.lg .l-as,.lg .l-rp{height:0;border:0;border-top:2.4px solid var(--new)}.lg .l-old{border-top:1.7px solid var(--line)}.lg .l-as{border-top:1.7px dashed var(--line)}.lg .l-rp{border-top:1.7px dotted var(--line)}
+details{margin:10px 0}summary{cursor:pointer;font-weight:600}li{overflow-wrap:anywhere}code{font-size:12.5px}
+@media(max-width:600px){.row{flex-direction:column}.row .a{transform:rotate(90deg)}svg{margin:0}}
+"""
+
+
+def markers():
+    def one(i, size, cls):
+        return ('<marker id="%s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="%d" markerHeight="%d" markerUnits="userSpaceOnUse" orient="auto">'
+                '<path class="%s" d="M0.5,0.5L9.5,5L0.5,9.5z"/></marker>' % (i, size, size, cls))
+    inner = [one("ar", 10, "ah"), one("an", 11, "an"), one("af", 10, "af"), one("ao", 13, "ao")]
+    inner += [one("x" + k, 14, "mx-" + k) for k in ("new", "mod", "old")]
+    return '<svg class="df" width="0" height="0" aria-hidden="true"><defs>%s</defs></svg>' % "".join(inner)
+
+
+SOURCE = {"plan": "計画と差分から書いた", "plans": "段ごとの計画と差分から書いた", "diff": "計画なし。コミットと差分から書いた"}
+REST_MAX = 200
+
+
+def rest_section(rest):
+    """1 枚目の図に入らなかったファイル。箱の数と合わせて、差分の全部が 1 回ずつ数えられる"""
+    if not rest:
+        return ""
+    groups = {}
+    for f in rest:
+        groups.setdefault("/".join(f.split("/")[:-1][:3]) + "/" if "/" in f else "（直下）", []).append(f)
+    out = '<details class="rest"><summary>図に入れていないファイル %d 件</summary><p class="mt">%s</p><ul>%s</ul>' % (
+        len(rest), esc("・".join("%s %d 件" % (k, len(v)) for k, v in sorted(groups.items()))),
+        "".join("<li><code>%s</code></li>" % esc(f) for f in rest[:REST_MAX]))
+    return out + ("<p>ほか %d 件</p>" % (len(rest) - REST_MAX) if len(rest) > REST_MAX else "") + "</details>"
+
+
+def why_section(d):
+    arrow = '<span class="a" aria-hidden="true">→</span>'
+    how = "".join("<li>%s%s</li>" % (esc(m["title"]), "<br>" + esc(m["body"]) if m.get("body") else "") for m in d["method"])
+    boxes = ['<div class="c prob"><b>課題</b>%s</div>' % esc(d["why"]["problem"])] if d["why"]["problem"] else []
+    boxes += ['<div class="c"><b>解決の方法</b><ol>%s</ol></div>' % how, '<div class="c goal"><b>目的</b>%s</div>' % esc(d["why"]["goal"])]
+    return '<div class="row">%s</div>' % arrow.join(boxes)
+
+
+def folded(items):
+    """1 枚目だけを開いておき、残りは畳む"""
+    return "".join(h if i == 0 else "<details><summary>%s</summary>%s</details>" % (esc(t), h) for i, (t, h) in enumerate(items))
+
+
+def render(d, pr):
+    """d = 検査済みのデータ、pr = PR の情報。戻り値は（HTML, 添える文の並び）"""
+    warn = []
+    body = ["<h1>%s</h1>" % esc(pr["title"]),
+            '<p class="mt">%s #%d · 対象コミット <span title="%s">%s</span> · 変更 %d ファイル · %s%s</p>' % (
+                esc(pr["repo"]), pr["number"], pr["head_sha"], pr["head_sha"][:7], pr["total"], SOURCE[d["source"]],
+                "（%s）" % esc(d["source_note"]) if d.get("source_note") else ""),
+            "<h2>課題から目的まで</h2>", why_section(d), "<h2>処理の流れ</h2>", flow(d["flow"], "flow"), "<h2>モジュールのつながり</h2>"]
+    body.append(folded([(v["title"], connection(d, v, "views[%d]" % i, warn)) for i, v in enumerate(d["views"])]))
+    basis = ["層の決め方: " + d["layer_basis"]]
+    basis += ["領域の決め方: " + d["domain_basis"]] if d.get("domains") else []
+    basis += ["規約の外の基準: " + d["domain_rule"]["basis"]] if d.get("domain_rule") else []
+    body.append('<p class="mt">%s</p>' % " ／ ".join(esc(b) for b in basis))
+    for key, name, draw in (("states", "状態の移り変わり", states), ("sequences", "処理の順番", sequence)):
+        items = [(x["title"], draw(x, "%s[%d]" % (key, i))) for i, x in enumerate(d[key])]
+        if items:
+            body.append("<h2>%s: %s</h2>" % (name, esc(items[0][0])) + folded(items))
+    if d["changes_from_plan"]:
+        body.append("<h2>計画から変えたこと</h2><ul>%s</ul>" % "".join("<li>%s</li>" % esc(x) for x in d["changes_from_plan"]))
+    body.append(rest_section(pr["rest"]))
+    css = ":root{%s}" % ";".join("--%s:%s" % kv for kv in PALETTE.items()) + CSS
+    return ('<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
+            "<title>" + esc(pr["title"]) + "</title><style>" + css + "</style></head><body>" + markers() + "\n".join(body) + "</body></html>\n"), warn
