@@ -29,7 +29,7 @@ disable-model-invocation: true
 
 - 番号なら、`gh pr view <番号> --json url --jq .url` で URL にする。後ろに series.md か `flow.json` のパスが添えられていれば、正典の「topic の PR の計画の集め方」「スタックの PR」で使う
 - 下の Execution Conditions（「PR が既にある」で止まる条件を含む）は、この入口には当てない
-- `--require-marker` は付けない（既存の PR の本文は、人が書いたものとして変えない）。create-pr・stack-pr-submit が作った PR の案内が抜けたときだけ付ける
+- `--require-marker` は付けない（既存の PR の本文は、人が書いたものとして変えない）。create-pr・stack-pr-submit が作った PR の案内が抜けたときだけ付ける。rc=7 の後のやり直しは、正典の「rc=7 の理由と次の行動」に従う
 
 ## Notion Page ID によるリファレンス付与
 
@@ -267,7 +267,7 @@ PR 本文の構成と Notion Page ID の挿入位置は `./reference/pr-descript
 - 全体像の図は入れない（シリーズの PR は Phase 6.5 の同期が、ほかの PR は Phase 6.6 の図解が受け持つ）。冒頭の 3 つは本文の先頭（ref 行があればその下）に置く
 - Notion Page IDが指定されていた場合、関連リンクにも記載する
 
-関連リンクは手動で追加する必要があることをユーザーに通知します。
+載せる関連リンクがあれば、PR 概要に行を手動で足す必要があることをユーザーに通知します。
 
 ### Phase 6: Create Pull Request
 
@@ -330,11 +330,11 @@ gh pr view --web
 - 全体像（シリーズの PR だけ）:
   - シリーズの PR: 登録した段と同期の結果（`../series-sync/SKILL.md` の「同期の手順」の手順 7 の項目: 書いた PR・unchanged・skipped・mismatch・failed・error・plan の DIR）。キャンセルしたなら「後で `/series-sync` を実行すれば全体像が入る」
   - 登録しなかった・できなかった・series.md が無かった: その旨と、後から `/series-sync` で登録・同期する手順
-- 図解（Phase 6.6）: 図解の URL。作らなかったなら理由を 1 行。失敗したなら理由と、やり直しの 1 行（`/create-pr --visual <PR の URL>`）。`omitted` に書いた理由も 1 行ずつ
+- 図解（Phase 6.6）: 図解の URL。作らなかったなら理由を 1 行。失敗したなら理由と、やり直しの 1 行（`/create-pr --visual <PR の URL>`。rc=7 なら、正典の「rc=7 の理由と次の行動」の表から）。stderr の「警告:」の行と、`omitted` に書いた理由も 1 行ずつ
 - 意味のカード（Phase 4.5.4）: 読んだか。`head` が今の HEAD と違えば「カードが古い（<head> の時点）」
 - 報告ファイルの検査（Phase 4.5.5）: 報告ファイルが無かったなら「報告ファイルなし（テストで確かめたことを省いた）」の 1 行。欠けのまま作ったなら、その件数。冒頭の 3 つ・テストで確かめたことのどれかを省いた・行番号を書かずに作ったなら、その理由を 1 行
 - 次のステップ:
-  - 関連リンクを追加する
+  - 載せる関連リンクがあれば、PR 概要に行を足す
   - 動作確認チェックリストを確認する
   - ドラフトを解除して公開する（`READY_ON_PASS=1` でない repo だけ。ローカル検査の設定がある repo では、作成後に head が変わっていると `gh pr ready` が止められる。理由の文の `--pre-ready` を 1 回流してから打ち直す）
   - レビュアーをアサインする
@@ -348,7 +348,7 @@ PR #123: Add user authentication
 URL: https://github.com/organization/repo/pull/123
 
 📝 次のステップ:
-1. PRの「関連リンク」セクションに関連するIssueやドキュメントを追加してください
+1. 関連する Issue やドキュメントがあれば、PR 概要に「関連リンク」の行を足してください
 2. 動作確認チェックリストを確認してください
 3. 準備ができたら、ドラフトを解除して公開してください
 4. レビュアーをアサインしてください

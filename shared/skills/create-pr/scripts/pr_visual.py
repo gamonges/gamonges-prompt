@@ -92,6 +92,10 @@ def gh(endpoint, *args, **kw):
     return r.stdout.decode("utf-8", "replace")
 
 
+def misshapen(what):
+    raise Stop(4, what, "GitHub から読めない: 応答の形が違う")
+
+
 def read(what, endpoint, *args):
     """読み取りの失敗は、どれも「前提を確かめられない」（rc=4）。読めなかったものを「無い」とみなさない"""
     try:
@@ -105,18 +109,20 @@ def read(what, endpoint, *args):
 
 def read_pages(what, endpoint):
     pages = read(what, endpoint, "--paginate", "--slurp")
-    if not isinstance(pages, list) or not all(isinstance(p, list) for p in pages):
-        raise Stop(4, what, "GitHub から読めない: 応答の形が違う")
+    if not isinstance(pages, list) or not all(isinstance(p, list) and all(isinstance(x, dict) for x in p) for p in pages):
+        misshapen(what)
     return [x for p in pages for x in p]
 
 
 def read_pr(root):
     p = read("PR", root)
     try:
+        if not isinstance(p["body"], (str, type(None))):
+            misshapen("PR")
         return {"state": p["state"], "title": p["title"], "body": p["body"] or "", "changed": p["changed_files"], "head_sha": p["head"]["sha"],
                 "head_ref": p["head"]["ref"], "base_sha": p["base"]["sha"], "base_ref": p["base"]["ref"]}
     except (KeyError, TypeError):
-        raise Stop(4, "PR", "GitHub から読めない: 応答の形が違う")
+        misshapen("PR")
 
 
 FILE_KEYS = ("filename", "status", "additions", "deletions", "sha", "previous_filename")
@@ -124,6 +130,8 @@ FILE_KEYS = ("filename", "status", "additions", "deletions", "sha", "previous_fi
 
 def read_files(root):
     files = [{k: f.get(k) for k in FILE_KEYS} for f in read_pages("差分の一覧", root + "/files?per_page=100")]
+    if not all(isinstance(f["filename"], str) for f in files):
+        misshapen("差分の一覧")
     return sorted(files, key=lambda f: f["filename"])
 
 
@@ -133,17 +141,36 @@ def read_merge_base(repo, pr):
     try:
         return c["merge_base_commit"]["sha"]
     except (KeyError, TypeError):
-        raise Stop(4, "分岐元", "GitHub から読めない: 応答の形が違う")
+        misshapen("分岐元")
 
 
 # ---------------------------------------------------------------- facts
-def read_content(repo, path, sha, may_lack):
+def listing_like(text, path):
+    """ディレクトリかサブモジュールを読んだときに返る JSON の形か。同じ形の中身を持つファイルもありうる"""
     try:
-        return gh("repos/%s/contents/%s?ref=%s" % (repo, quote(path), sha), "-H", "Accept: application/vnd.github.raw+json")
+        v = json.loads(text)
+    except ValueError:
+        return False
+    if isinstance(v, dict):
+        return v.get("type") == "submodule" and v.get("path") == path
+    return isinstance(v, list) and bool(v) and all(isinstance(x, dict) and str(x.get("path")).startswith(path + "/") for x in v)
+
+
+def read_content(repo, path, sha, may_lack):
+    url = "repos/%s/contents/%s?ref=%s" % (repo, quote(path), sha)
+    try:
+        text = gh(url, "-H", "Accept: application/vnd.github.raw+json")
     except GhError as x:
         if x.status == 404:
             return None if may_lack else False
         raise Stop(4, "--state-file", "%s を読めない: %s" % (path, x.message))
+    if listing_like(text, path):
+        got = read("--state-file", url, "-H", "Accept: application/vnd.github.object+json")
+        if not isinstance(got, dict) or "type" not in got:
+            misshapen("--state-file")
+        if got["type"] != "file":
+            raise Stop(2, "--state-file", "%s はファイルではない" % path)
+    return text
 
 
 def state_file(repo, path, files, head, base):
@@ -177,7 +204,8 @@ def read_plan(path, files):
             text = f.read()
     except (OSError, ValueError) as x:
         raise Stop(2, "--plan", "%s を読めない（%s）" % (path, type(x).__name__))
-    m = re.search(r"\A---\n(?:.*\n)*?title: *(.+)\n(?:.*\n)*?---\n", text) or re.search(r"^# +(.+)$", text, re.M)
+    front = re.match(r"---\n(.*?\n)??---\n", text, re.S)
+    m = front and re.search(r"^title: *(.+)$", front.group(1) or "", re.M) or re.search(r"^# +(.+)$", text[front.end() if front else 0:], re.M)
     return {"path": path, "title": m.group(1).strip().strip("\"'") if m else "", "matched": sum(mentioned(f["filename"], text) for f in files), "files": len(files)}
 
 
@@ -195,6 +223,8 @@ def cmd_facts(a):
     m = PR_URL.match(a.pr)
     if not m:
         raise Stop(2, "--pr", "https://github.com/<owner>/<repo>/pull/<番号> の形で渡す")
+    if any(not p or p.endswith("/") for p in a.state_file):
+        raise Stop(2, "--state-file", "ファイルのパスを渡す（空と、/ で終わるパスは使えない）")
     repo, number = m.group(1) + "/" + m.group(2), int(m.group(3))
     root = "repos/%s/pulls/%d" % (repo, number)
     pr = read_pr(root)
@@ -240,6 +270,7 @@ def load_facts(path):
         shas = [f["head_sha"], f["merge_base"]]
         ok = m and all(re.match(r"[0-9a-f]{40}\Z", s) for s in shas) and all(isinstance(x["filename"], str) for x in f["files"])
         ok = ok and isinstance(f["title"], str) and f["base_ref"] and all("head" in s and "base" in s for s in f["state_files"])
+        ok = ok and isinstance(f["plans"], list) and all(isinstance(p["matched"], int) for p in f["plans"])
     except (KeyError, TypeError):
         ok = False
     if not ok:
@@ -370,7 +401,7 @@ VIEW = O({"title": LABEL,
                         "at": L(path, 1, 5), "allowed": S(80)}), 0, 16)})
 STATES = O({"title": LABEL, "files": L(path, 1, 5),
             "nodes": L(O({"id": ident, "label": LABEL, "value": LABEL}, {"initial": B, "final": B}), 2, 8),
-            "edges": L(O({"from": ident, "to": ident, "label": LABEL}, {"new": B}), 1, 12)})
+            "edges": L(O({"from": ident, "to": ident, "label": LABEL}, {"new": B, "skip": B}), 1, 12)})
 SEQUENCE = O({"title": LABEL, "actors": L(O({"id": ident, "label": LABEL, "kind": E(*KINDS)}), 2, 5),
               "steps": L(O({"from": ident, "to": ident, "label": LABEL},
                            {"type": E("call", "async", "reply"), "after": L(N(1, 12), 1, 5), "reason": LINE}), 2, 12)})
@@ -694,6 +725,10 @@ def check_states(d, facts, notes):
         for j, ed in enumerate(st["edges"]):
             if by[ed["from"]].get("final"):
                 bad("%s.edges[%d]" % (where, j), "final の状態からは出られない")
+            if ed.get("skip") and ed.get("new"):
+                bad("%s.edges[%d]" % (where, j), "new と skip は一緒に書けない。skip は間の状態を省いた印で、実在する移り変わりではない")
+            if ed.get("skip") and "一部" not in st["title"]:
+                bad(where + ".title", "間の状態を省いた（skip）ので、題名に「一部」と書く")
         seen = reach(first, [(ed["from"], ed["to"]) for ed in st["edges"]])
         for j, n in enumerate(st["nodes"]):
             if n["id"] not in seen:
@@ -762,6 +797,8 @@ def make(facts_path, data_path):
     # 題名とファイル名は PR の画面に既に出ている。URL の形は誤検知になるので、秘密だけを見る
     scan({"title": facts["title"], "files": [f["filename"] for f in facts["files"]]}, "facts", secret)
     check_shape(data)
+    if data["source"] != "diff" and not any(p["matched"] for p in facts["plans"]):
+        bad("source", "差分に当たる計画を facts に渡していない。計画を渡すか、diff にする")
     files = {f["filename"]: f for f in facts["files"]}
     rest = check_views(data, files)
     notes = ["図に入っているファイル: %d / %d" % (len(files) - len(rest), len(files))]
@@ -821,6 +858,46 @@ def with_link(body, url):
     return body[:i] + link + body[j:]
 
 
+EDITS = ("query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) "
+         "{ pullRequest(number: $number) { userContentEdits(first: 10) { nodes { diff } } } } }")
+
+
+def overwrote(root, body, new):
+    """body を読んでから new を書くまでの間に入った編集を、消したか。履歴から決まらなければ None"""
+    _, owner, name, _, number = root.split("/")
+    try:
+        got = json.loads(gh("graphql", data={"query": EDITS, "variables": {"owner": owner, "name": name, "number": int(number)}}))
+        seen = [x["diff"] for x in got["data"]["repository"]["pullRequest"]["userContentEdits"]["nodes"]]  # 新しい順。diff は各版の全文
+    except (GhError, ValueError, KeyError, TypeError):
+        return None
+    if new not in seen or not all(isinstance(x, str) for x in seen):
+        return None
+    older = seen[seen.index(new) + 1:]
+    return older[0] != body if body in older else None
+
+
+def put_body(root, body, new):
+    """PR の更新には条件つきの書き込みが無く、最後の読み取りとの間に入った編集は防げない。消したことを、履歴から伝える"""
+    why = ""
+    try:
+        gh(root, "--method", "PATCH", data={"body": new})
+        if read_pr(root)["body"] != new:
+            why = "書いた後に読み直すと、内容が違う"
+    except GhError as x:
+        why = "更新に失敗した: %s" % x.message
+        if x.status and x.status < 500:  # 断られたので、何も書かれていない
+            raise Stop(7, "PR の本文", why)
+    except Stop as x:
+        why = x.message
+    lost, unsure = overwrote(root, body, new), "別の編集を上書きしていないかは、確かめられなかった"
+    if lost:  # 同じ publish の再実行は rc=0 になるので、ここで伝えないと気づけない
+        raise Stop(7, "PR の本文", "書く直前に入った別の編集を上書きした。PR の本文の編集履歴から、消えた分を戻す" + ("。" + why if why else ""))
+    if why:
+        raise Stop(7, "PR の本文", why + ("。" + unsure if lost is None else ""))
+    if lost is None:
+        say("警告: " + unsure)
+
+
 def write_link(root, url, must):
     try:
         body = read_pr(root)["body"]
@@ -833,15 +910,10 @@ def write_link(root, url, must):
                 return
             if new == body:
                 return
-            now = read_pr(root)["body"]  # 書く直前にもう一度読み、人の編集を上書きしない
+            now = read_pr(root)["body"]  # 書く直前にもう一度読み、その間の編集は取り込んでから書く
             if now == body:
-                gh(root, "--method", "PATCH", data={"body": new})
-                if read_pr(root)["body"] != new:
-                    raise Stop(7, "PR の本文", "書いた後に読み直すと、内容が違う")
-                return
+                return put_body(root, body, new)
             body = now
-    except GhError as x:
-        raise Stop(7, "PR の本文", "更新に失敗した: %s" % x.message)
     except Stop as x:
         raise Stop(7, x.where, x.message)
     raise Stop(7, "PR の本文", "続けて書き換えられているので、上書きしなかった")
@@ -854,8 +926,12 @@ PUT_HINT = {404: "Pull Request Artifacts の preview が無効か、権限が無
 def check_owner(root):
     """同じ名前の図解が別の人のものなら触らない。戻り値は、自分の図解が既にあるか"""
     listed = read_pages("図解の一覧", root + "/artifacts?commit_oid=all&per_page=100")
-    me = read("ログイン名", "user").get("login")
-    mine = [x for x in listed if x.get("name") == NAME]
+    user = read("ログイン名", "user")
+    if not isinstance(user, dict):
+        misshapen("ログイン名")
+    me, mine = user.get("login"), [x for x in listed if x.get("name") == NAME]
+    if not all(isinstance(x.get("creator"), (dict, type(None))) for x in mine):
+        misshapen("図解の一覧")
     if not me or any((x.get("creator") or {}).get("login") != me for x in mine):
         raise Stop(4, "図解の一覧", "同じ名前の図解の投稿者が、今のログインと違う（か分からない）")
     return bool(mine)
@@ -896,7 +972,7 @@ def cmd_publish(a):
     for n in notes:
         say(n)
     url = "https://github.com/%s/pull/%d/artifacts/%d" % (repo, facts["number"], number)
-    print(url)
+    print(url, flush=True)  # 続きの読み取りの途中で止められても、投稿した先は分かるようにする
     say("図解を%sした" % ("更新" if had else "作成"))
     write_link(root, url, a.require_marker)
 

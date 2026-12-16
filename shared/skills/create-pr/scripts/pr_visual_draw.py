@@ -9,6 +9,7 @@
 import heapq
 import html
 import random
+import unicodedata
 
 TAG = {"new": "新規", "mod": "変更", "other": "別の PR", "ext": "差分の外", "same": "既存", "gone": "廃止"}
 CHANGE = {"new": "新規", "mod": "変更", "": "前から"}
@@ -45,10 +46,10 @@ def esc(s):
 
 # ---------- 文字 ----------
 def units(s):
-    """文字の幅の見積もり（全角 = 1）。フォントを測れないので、少し広めに見る"""
+    """文字の幅の見積もり（全角 = 1）。フォントを測れないので、少し広めに見る。丸数字や矢印は、和文のフォントで全角になる"""
     n = 0
     for c in s:
-        n += 1 if ord(c) > 0x2E7F else (.72 if c.isupper() or c in "MWmw@%" else .58)
+        n += 1 if ord(c) > 0x2E7F or unicodedata.east_asian_width(c) in "WFA" else (.72 if c.isupper() or c in "MWmw@%" else .58)
     return n
 
 
@@ -91,11 +92,12 @@ def wrap(s, px, size, n):
     return out
 
 
-def fit(where, s, px, size, n):
-    """折り返し、入りきらなければ止める（説明を黙って切らないため）"""
-    if _break(s, px, size, n)[1]:
-        raise DrawError(where, "長すぎて図に入らない（全角で %d 字ほどまで）" % int(px / size * n))
-    return wrap(s, px, size, n)
+def fit(where, s, px, size, n, lead=""):
+    """折り返し、入りきらなければ止める（説明を黙って切らないため）。lead は、描く側が頭に足す印"""
+    if _break(lead + s, px, size, n)[1]:
+        most = int(px / size - units(lead)) + int(px / size) * (n - 1)
+        raise DrawError(where, "長すぎて図に入らない（全角で %d 字まで）" % most)
+    return wrap(lead + s, px, size, n)
 
 
 def text(x, y, lines, cls, size, lh=0, anchor="start"):
@@ -130,7 +132,7 @@ def sign(v):
 
 
 class Path:
-    """引いた矢印 1 本。key が同じものだけが合流してよい（同じ行き先。領域をまたぐ矢印は 1 本ずつ別）"""
+    """引いた矢印 1 本。key が同じものだけが合流してよい（同じ行き先で同じ種類。領域をまたぐ矢印は 1 本ずつ別）"""
 
     def __init__(self, edge, pts, key):
         self.src, self.dst, self.label, self.cls = edge
@@ -286,7 +288,7 @@ class Grid:
             if turn and turn % 6 == 0:  # 同じ並びを行き来しないよう混ぜる。種を固定しているので、毎回同じ図になる
                 mix.shuffle(todo)
             for k, edge in enumerate(todo):
-                self.key = (edge[1], edge[2]) if edge[2] in self.cross else edge[1]
+                self.key = (edge[1], edge[2] if edge[2] in self.cross else edge[3])
                 pts = self.route(edge[0], edge[1])
                 if pts is None:
                     why = "矢印 %s → %s の通り道が無い" % edge[:2]
@@ -465,7 +467,7 @@ def flow(d, where):
         row[n["id"]] = last[lane[n["id"]]] = r
         at = "%s.nodes[%d]" % (where, i)
         px, lines = {"start": (196, 1), "end": (196, 1), "decision": (146, 2), "step": (152, 2), "fail": (206, 2)}[n["type"]]
-        label = fit(at + ".label", ("✕ " if n["type"] == "fail" else "") + n["label"], px, 13, lines)
+        label = fit(at + ".label", n["label"], px, 13, lines, "✕ " if n["type"] == "fail" else "")
         texts[n["id"]] = (label, fit(at + ".body", n.get("body", ""), 206, 11.5, 3))
 
     def high(n):
@@ -788,7 +790,7 @@ def states(d, where):
         for i, x in enumerate(ids):
             g.put(x, *((i, r) if wide else (r, i)))
     near = lambda x: (abs(rank[x["to"]] - rank[x["from"]] - 1), rank[x["from"]])
-    g.draw([(x["from"], x["to"], x["label"], "ed nw" if x.get("new") else "ed") for x in sorted(edges, key=near)], where)
+    g.draw([(x["from"], x["to"], x["label"], "ed nw" if x.get("new") else "ed rp" if x.get("skip") else "ed") for x in sorted(edges, key=near)], where)
     s = [g.svg_edges()]
     for i, n in enumerate(nodes):
         x1, y1, x2, _ = g.box[n["id"]]
@@ -801,8 +803,10 @@ def states(d, where):
         edge = "始まり · " if n.get("initial") else "終わり · " if n.get("final") else ""
         s.append(text((x1 + x2) / 2, y1 + 52, [edge + TAG[n["kind"]]], "tg", 10.5, 0, "middle") + "</g>")
     s.append(g.svg_labels())
-    legend = ('<p class="lg"><span><i class="l-new"></i>この PR で足した移り変わり</span><span><i class="l-old"></i>前からある移り変わり</span>'
-              "%s</p>" % ("<span>二重線の枠 = 終わりの状態</span>" if any(n.get("final") for n in nodes) else ""))
+    used = {"new" if x.get("new") else "rp" if x.get("skip") else "old" for x in edges}
+    words = (("new", "この PR で足した移り変わり"), ("old", "前からある移り変わり"), ("rp", "間の状態を省いた（直接の移り変わりではない）"))
+    legend = '<p class="lg">%s%s</p>' % ("".join('<span><i class="l-%s"></i>%s</span>' % x for x in words if x[0] in used),
+                                        "<span>二重線の枠 = 終わりの状態</span>" if any(n.get("final") for n in nodes) else "")
     low, high = g.span()
     return legend + svg(g.w, high + 12, d["title"], "".join(s), low - 12) + note_list(g.marks(), g.notes)
 
