@@ -62,7 +62,7 @@ disable-model-invocation: true
    - `changes: 0` で、それ以外の error がある → 確認せずに error を報告して終わる
 5. 一覧（PR・状態・insert／replace／migrate・error の理由）と、描画したブロックを 1 本分（`dir:` の DIR の `*.after.md` のどれか）見せ、**1 回だけ**確認する: 「N 本の PR の全体像を書き換える／キャンセル」
    - マージ済みの PR も一覧に含まれる（同期はマージ済みの本文も書き換える）。止めたい PR があれば、ここで `--only` の対象から外せる
-   - `heading-only:` の error があり、`--migrate` 無しの plan だったとき: 同じ質問に「`--migrate` で plan をやり直し、その PR の既存の全体像も置き換える」を選択肢として足す（シリーズを作る前に `/create-pr` した単独の PR が、後から登録されたときに必ず通る）。選ばれたら手順 3 を `--migrate` でやり直し、手順 5 の確認をもう一度だけ行う
+   - `heading-only:` の error があり、`--migrate` 無しの plan だったとき: 同じ質問に「`--migrate` で plan をやり直し、その PR の既存の全体像も置き換える」を選択肢として足す（目印の無い全体像を本文に持つ以前の単独の PR が、後から登録されたときに通る）。選ばれたら手順 3 を `--migrate` でやり直し、手順 5 の確認をもう一度だけ行う
    - `markers:`・`migrate:`・`too-long:`・`gh:` の error は報告だけにする（本文を手で直してから、もう一度 `/series-sync`）
 6. 承認 → `$SYNC apply --plan <DIR>`（`<DIR>` は手順 3 の `dir:` の行の値をそのまま渡す。絶対パスなので cwd に依らない。`<DIR>/plan.json` を渡してもよい。一部だけなら `--only O/R#N` を並べる）。`skipped` は「plan の後に本文が変わったので、plan からやり直す」と案内する。`mismatch` は GitHub で本文を確かめるよう報告する。どちらも自動で再試行しない
 7. 報告: 書いた PR・unchanged・skipped・mismatch・failed・error と、plan の DIR（前の本文は DIR の `*.before.md` に残る）

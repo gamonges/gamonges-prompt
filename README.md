@@ -117,6 +117,7 @@ bash shared/scripts/tests/test-stg-preflight.sh  # STG 検証の前の preflight
 bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル検査の hook（偽の gh・実物と同じ構成の偽のロック。/bin/bash 3.2）。hook-pr-local-checks.sh を編集したら
 bash shared/scripts/tests/test-heavy-lock.sh     # マシン全体の重い処理のロック（偽の処理 sleep・repo 側のロックと同じ取り方の偽の持ち主）。heavy-lock.sh を編集したら
 bash shared/scripts/tests/test-pr-explain-overview.sh  # pr-explain の図解の流し込み（埋め込みのエスケープ・データの検証。python3 と /usr/bin/python3）。render_overview.py か図解の雛形を編集したら
+bash shared/scripts/tests/test-pr-visual.sh      # create-pr の図解（pr_visual.py。偽の gh。検査・描画の重なり・投稿と本文の案内。python3 と /usr/bin/python3）と skill の配線。create-pr/scripts/ か、create-pr・stack-pr-submit の手順・雛形・pr-visual.md を編集したら
 bash shared/scripts/tests/test-release-video.sh  # release-video の補助スクリプト（偽の ffmpeg・ffprobe・say・VOICEVOX。python3 と /usr/bin/python3）。scripts か雛形を編集したら
 bash shared/scripts/tests/test-review-adr-scripts.sh  # review-adr のスクリプト（観点の選択・Notion の本文の取り出し・入力のガード。python3 と /usr/bin/python3）。shared/skills/review-adr/scripts/ を編集したら
 bash shared/scripts/tests/test-sync-claude-to-worktree.sh  # worktree 同期の hook の挙動（偽の repo と linked worktree・偽の HOME）。sync-claude-to-worktree.sh を編集したら
@@ -475,7 +476,7 @@ Redash の MCP（redash-mcp-server）を、全セッションで共有する常�
 | `/implement` | 計画に基づき TDD で実装（テストの価値は基盤 skill `test-audit` と判定役 `test-auditor` で監査する） |
 | `/review` | PR レビュー（並列サブエージェント。観点ごとに読み取り専用の実行役 `pr-lens-reviewer` を起動し、TS の変更では基盤 skill `typescript-types` を渡す） |
 | `/fix` | 修正項目から fix-plan.md を生成 |
-| `/create-pr` | 既定ブランチ向けドラフト PR を作成（ベースは `gh repo view` から取得） |
+| `/create-pr` | 既定ブランチ向けドラフト PR を作成し（ベースは `gh repo view` から取得）、課題・処理の流れ・モジュールのつながりの図解を Pull Request Artifacts に載せる。`/create-pr --visual <PR>` は既にある PR に図解だけを載せる |
 | `/series-init` / `/series-sync` | 複数の PR に分けた対応の全体像。横断計画からシリーズの契約と引き継ぎを作り、各 PR の本文の全体像を同期する |
 | `/series-run` | シリーズの監督。series-init の手順の後、各 worktree に工程別の worker（design → plan-lgtm → implement → review → fix → recheck、CI・bot の指摘だけが残れば fix-light）を起動し、質問と完了報告を 1 つのセッションに集める（Orca の orchestration を使う。`/` 呼び出しのみ） |
 | `/spec-check` / `/spec-propose` / `/spec-archive` / `/document-spec` | OpenSpec 仕様管理 |
