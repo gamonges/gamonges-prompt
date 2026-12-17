@@ -47,7 +47,10 @@ INTERVAL = float(ENV("HEAVY_WATCH_INTERVAL", 2))
 BIG_MB = int(ENV("HEAVY_WATCH_BIG_MB", 4096))
 IDLE_SEC = float(ENV("HEAVY_WATCH_IDLE_SEC", 30))
 LEVEL_FILE = ENV("HEAVY_WATCH_LEVEL_FILE")
-CHECKS_DIR = ENV("HEAVY_WATCH_CHECKS_DIR", HOME + "/.config/gamonges-prompt/pr-local-checks")
+# hook-pr-local-checks.sh と同じ解決（空文字は無いのと同じ）。launchd の下ではシェルの環境を継がないので、
+# 常駐は既定の ~/.config を読む。hook だけが別の置き場所を使うと、常駐が記録する上限は既定の設定の値になる
+CHECKS_DIR = (ENV("HEAVY_WATCH_CHECKS_DIR") or ENV("PR_LOCAL_CHECKS_CONFIG_DIR")
+              or (ENV("XDG_CONFIG_HOME") or HOME + "/.config") + "/gamonges-prompt/pr-local-checks")
 IDLE_CPU = 0.3  # IDLE_SEC の間に、木全体の CPU 時間がこの秒数も進まなければ「休み」
 LOW, BACK = 20, 25  # 使える割合（%）。LOW 以下で危ない、BACK 以上で戻った
 NOTIFY_EVERY = 600
@@ -180,6 +183,8 @@ def words(av):
     name, i = base(av[0]), 0
     if " " in name:  # 自分の表示名を書き換えるもの（`npm run build` が 1 語になる）
         av = name.split() + av[1:]
+        if not av:  # 表示名が空白だけ
+            return "", []
         name = av[0]
     if name in ("node", "bun"):
         i = 1
@@ -383,6 +388,7 @@ class Watcher:
 
     def reset(self):
         self.jobs, self.big, self.outers = {}, {}, {}
+        self.overlap_outers = set()  # 前の巡で重なりに加わっていた外側。前の巡から今の巡までの区間はこれに足す
         self.overlap = self.low = self.first_low = None
         self.good = 0
         self.last = time.monotonic()
@@ -443,7 +449,10 @@ class Watcher:
             p.info = self.infos.get(key)
             if p.info is None:
                 av, _ = args_env(pid)
-                p.info = Info(av or [])
+                try:
+                    p.info = Info(av or [])
+                except Exception:  # 1 本の引数の解析の失敗で、巡全体を止めない
+                    p.info = Info([])
                 if av is None and time.time() - p.start < 10:  # 起動の途中は読めないことがある。次の巡で読み直す
                     key = None
             if key:
@@ -544,15 +553,21 @@ class Watcher:
 
     def track_outer(self, jobs, procs, now):
         """重なりを経験した外側の、実際の秒と重なった秒"""
+        # 足すのは前の巡で重なっていた外側。今の巡の jobs から探すと、重なりが終わった巡や、
+        # 外側の処理が先に終わった巡の区間が抜ける
+        self.add_overlap_sec(now)
+        self.overlap_outers = set()
         if self.overlap:
             for key, outer in {j.outer["key"]: j.outer for j in jobs if j.outer}.items():
-                if key in self.outers:
-                    self.outers[key]["overlap_sec"] += now - self.last
-                else:
-                    self.outers[key] = dict(outer, overlap_sec=0.0)
+                self.outers.setdefault(key, dict(outer, overlap_sec=0.0))
+                self.overlap_outers.add(key)
         for key in list(self.outers):
             if key[0] not in procs or procs[key[0]].key != key:
                 self.close_outer(key)
+
+    def add_overlap_sec(self, now):
+        for key in self.overlap_outers & self.outers.keys():
+            self.outers[key]["overlap_sec"] += now - self.last
 
     def close_outer(self, key, **cut):
         o = self.outers.pop(key)
@@ -609,6 +624,8 @@ class Watcher:
     def close_all(self):
         now = time.monotonic()
         self.close_overlap(now, cut=True)
+        self.add_overlap_sec(now)
+        self.overlap_outers = set()
         for key in list(self.outers):
             self.close_outer(key, cut=True)
         for key in list(self.big):
@@ -624,7 +641,7 @@ class Watcher:
         try:
             if 0 <= time.time() - os.stat(NOTIFIED).st_mtime < NOTIFY_EVERY:
                 return "suppressed"
-        except FileNotFoundError:
+        except OSError:  # 印が無い・読めないときは間引かない
             pass
         free = "不明" if low["level"] is None else f"{low['level']}%"
         biggest = "・".join(f"{b['name']} {b['mb'] / 1024:.1f}GB" for b in low["by_name"][:2])
@@ -637,8 +654,11 @@ class Watcher:
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             return "failed"
-        with open(NOTIFIED, "a"):
-            os.utime(NOTIFIED)
+        try:
+            with open(NOTIFIED, "a"):
+                os.utime(NOTIFIED)
+        except OSError:  # 書けなくても、次の通知が間引かれないだけ
+            pass
         return "started"
 
     def poll_notify(self):
@@ -722,8 +742,9 @@ def status():
     pid = age = None
     try:
         with open(BEAT) as f:
-            pid = int(f.read() or 0)
-        age = max(0, round(time.time() - os.stat(BEAT).st_mtime))
+            beat_pid = int(f.read() or 0)
+        # 読んだ直後に消えることがあるので、両方取れたときだけ採る
+        pid, age = beat_pid, max(0, round(time.time() - os.stat(BEAT).st_mtime))
     except (FileNotFoundError, ValueError):
         pass
     # PID は別のプロセスに使い回されうるので、引数に見張りの名前があることも確かめる
@@ -758,19 +779,36 @@ def read_rows(since):
                     yield t, row
 
 
+def _number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+# summary が後段で使う欄。欠けた行は、集計に途中まで入れずに飛ばす（read_rows が読めない行を飛ばすのと同じ方針）
+ROW_OK = {
+    "overlap": lambda r: "id" in r,
+    "overlap_end": lambda r: "id" in r and _number(r.get("sec")),
+    "outer_end": lambda r: isinstance(r.get("outer"), str) and "limit" in r and (r["limit"] is None or _number(r["limit"]))
+    and _number(r.get("sec")) and _number(r.get("overlap_sec")),
+    "big": lambda r: isinstance(r.get("name"), str),
+    "big_end": lambda r: isinstance(r.get("name"), str),
+}
+
+
 def summary(days):
     lows, notes, starts = [], collections.Counter(), 0
     overlaps, outers, bigs, levels = {}, collections.defaultdict(list), {}, []
     last_low, rows = None, 0
     for t, r in read_rows(time.time() - days * 86400):
-        rows += 1
         ev = r["ev"]
+        if not ROW_OK.get(ev, lambda _: True)(r):
+            continue
+        rows += 1
         levels.append(lowest(r.get("level"), r.get("level_min")))
         if ev == "start":
             starts += 1
         elif ev == "low":
             # 見張りが途中で切れて起き直すと、同じ 1 回が 2 行になる
-            if last_low is not None and t - last_low <= SAME_LOW_SEC:
+            if lows and last_low is not None and t - last_low <= SAME_LOW_SEC:
                 lows[-1] = max(lows[-1], r.get("n", 0))
             else:
                 lows.append(r.get("n", 0))

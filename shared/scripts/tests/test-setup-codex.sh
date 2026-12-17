@@ -2733,6 +2733,31 @@ else
     run_launchd_setup "$HW" "$HW" uninstall
     assert_eq "T-W5 もう一度 uninstall すると、見張りの plist とスクリプトも消える" "0" "$(ls "$PW" "$SW" 2>/dev/null | wc -l | tr -d ' ')"
     assert_eq "T-W5 スクリプトを消すのは、登録が外れた後" "$WL" "$(cat "$wlog.unloaded-with-script" 2>/dev/null)"
+
+    # regression: 登録は外れたが plist を消せない回にスクリプトまで消すと、RunAtLoad の plist が
+    # 次のログインで無いスクリプトを起こし続ける。plist を消せないときもスクリプトを残す
+    run_launchd_setup "$HW" "$HW" install
+    assert_eq "前提: T-W6 の install は成功する" "0" "$(last_rc)"
+    RMBIN="$WORK/rm-bin"
+    mkdir -p "$RMBIN"
+    cat >"$RMBIN/rm" <<'EOF'
+#!/bin/bash
+# FAKE_RM_FAIL に渡したパスを消すときだけ失敗する。ほかは本物に委ねる
+for a in "$@"; do
+    if [ -n "${FAKE_RM_FAIL:-}" ] && [ "$a" = "$FAKE_RM_FAIL" ]; then exit 1; fi
+done
+exec /bin/rm "$@"
+EOF
+    chmod +x "$RMBIN/rm"
+    (export PATH="$RMBIN:$PATH" FAKE_RM_FAIL="$PW"; run_launchd_setup "$HW" "$HW" uninstall)
+    assert_eq "T-W6 見張りの登録は外れる" "" "$([[ -e "$WORK/launchctl-$(basename "$HW").state.$WL" ]] && echo loaded)"
+    assert_eq "T-W6 plist を消せなければ、plist とスクリプトを残す" "yes yes" "$([[ -e "$PW" ]] && echo yes) $([[ -e "$SW" ]] && echo yes)"
+    assert_contains "T-W6 plist を消せないことを出す" "$(last_out)" "見張りの plist を消せない"
+    assert_not_contains "T-W6 登録が外れていないとは言わない" "$(last_out)" "見張りの登録が外れていないため"
+    assert_contains "T-W6 ほかの段は最後まで進む" "$(last_out)" "削除完了"
+    assert_eq "T-W6 ディスク掃除の plist は消す" "" "$(ls "$HW/Library/LaunchAgents/local.gamonges-prompt.disk-cleanup.plist" 2>/dev/null)"
+    run_launchd_setup "$HW" "$HW" uninstall
+    assert_eq "T-W6 消せる状態でもう一度 uninstall すると、plist とスクリプトも消える" "0" "$(ls "$PW" "$SW" 2>/dev/null | wc -l | tr -d ' ')"
 fi
 echo "T-L・T-W（LaunchAgent）の失敗: $((fail_count - L_FAIL_BEFORE)) 件"
 

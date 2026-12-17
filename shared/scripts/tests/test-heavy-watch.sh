@@ -375,6 +375,41 @@ def t_summary():
     rc, out = Watch("empty").cli("summary")
     check("記録が無ければそう言う", rc == 0 and "記録がありません" in out, (rc, out))
 
+    def summary_of(name, rows, *a):
+        w = Watch(name)
+        with open(w.log, "w") as f:
+            for ago, row in rows:
+                f.write(json.dumps(dict(t=time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now - ago)), **row)) + "\n")
+        rc, out = w.cli("summary", *a)
+        return rc, "\n".join(out.splitlines()[1:])  # 1 行目は記録の場所で、名前ごとに違う
+
+    # regression: 始まりの行が期間の外にある危ない間の、期間内の「切れた終わり」と続きの行
+    rc, out = summary_of("summary-edge", [(2 * day, dict(ev="low", n=2)), (80000, dict(ev="low_end", cut=True)),
+                                          (79990, dict(ev="start")), (79980, dict(ev="low", n=1, notify="suppressed"))], "--days", "1")
+    check("期間の境界: 前の行が無い続きは新しい 1 回", rc == 0 and "メモリが危なくなった: 1 回" in out, (rc, out[-300:]))
+
+    # regression: 欄の欠けた行は、集計に途中まで入れずに飛ばす（正常な行だけの集計と同じになる）
+    good = [(9000, dict(ev="start")), (8900, dict(ev="low", n=2, notify="started")), (8800, dict(ev="low_end")),
+            (5000, dict(ev="overlap", id="a", n=2)),
+            (4900, dict(ev="overlap_end", id="a", sec=100, max_mb=900, kinds="test+typecheck", via_lock=0)),
+            (2000, dict(ev="outer_end", outer="pr-checks", limit=1200, sec=100, overlap_sec=50)),
+            (1000, dict(ev="big", name="node", script="a.js", mb=4200)), (900, dict(ev="big_end", name="node", script="a.js", max_mb=5000))]
+    outer = dict(ev="outer_end", outer="timeout", limit=60, sec=61, overlap_sec=5)
+    broken = [(1500, {k: v for k, v in outer.items() if k != drop}) for drop in ("outer", "limit", "sec", "overlap_sec")] + [
+        (4800, dict(ev="overlap_end", id="z", max_mb=99999, kinds="build", via_lock=3)),
+        (4700, dict(ev="overlap_end", id="a", max_mb=99999, kinds="build", via_lock=3)),
+        (800, dict(ev="big", script="b.js", mb=99999)), (700, dict(ev="big_end", script="b.js", max_mb=99999)),
+        (4600, dict(ev="overlap", n=9)), (4500, dict(ev="overlap_end", id="a", sec="x", max_mb=99999, kinds="build", via_lock=3)),
+        (1400, dict(outer, sec="x")), (1300, dict(outer, overlap_sec=None)), (1200, dict(outer, limit="x")),
+        (1100, dict(outer, outer=1)), (600, dict(ev="big", name=1, script="c.js", mb=99999)),
+        (4400, dict(ev="overlap_end", sec=100, max_mb=99999, kinds="build", via_lock=3)),
+        (4300, dict(ev="overlap_end", id="a", sec=True, max_mb=99999, kinds="build", via_lock=3)),
+        (500, dict(ev="big_end", name=1, script="a.js", max_mb=99999))]
+    want = summary_of("summary-good", good)
+    got = summary_of("summary-broken", good + broken)
+    eq("欄の欠けた行を混ぜても、正常な行だけの集計と同じ", want, got)
+    check("前提: 正常な行だけの集計が出る", want[0] == 0 and "重なり: 1 回" in want[1], want)
+
 
 def t_status():
     """status・二重起動・版の入れ替え・記録の回し方（AC-9・12）"""
@@ -621,9 +656,160 @@ def t_low():
     w.stop()
 
 
+def t_parse_fail():
+    """regression: 1 本の引数の解析の失敗で、巡全体を止めない"""
+    m = load()
+    try:
+        i = m.Info(["   "])  # 表示名を空白で書き換えたプロセス。分けると 0 語になる
+        eq("空白だけの表示名は道具なし・重い処理に数えない", ("", None), (i.tool, i.kind))
+    except Exception as e:
+        check("空白だけの表示名で例外を出さない", False, repr(e))
+    # 自然には作れない解析の失敗を、目印の語のときだけ起こす。空と正常な引数は本物に委ねる
+    words = m.words
+
+    def failing(av):
+        if "hw-parse-fail" in av:
+            raise RuntimeError("解析の失敗の模擬")
+        return words(av)
+    bad, good = mock("vitest", 8, "hw-parse-fail"), mock("vitest", 8)
+    w = m.Watcher(os.getpid())
+    ready = until(lambda: all((m.args_env(p.pid)[0] or [""])[0] == "vitest" for p in (bad, good)))
+    check("前提: 模擬の引数が読める", ready)
+    m.words = failing
+    try:
+        procs = w.scan()
+        eq("解析に失敗したものは重い処理に数えない", None, procs[bad.pid].info.kind if bad.pid in procs else "見えない")
+        eq("後続の重い処理は読める", "test", procs[good.pid].info.kind if good.pid in procs else "見えない")
+    except Exception as e:
+        check("解析の失敗で scan が止まらない", False, repr(e))
+    finally:
+        m.words = words
+    bad.wait()
+    good.wait()
+
+
+def t_outer_overlap():
+    """regression: 外側の「重なった秒」に、重なりが終わった巡までの区間が入る"""
+
+    class J:  # 重い処理 1 本の偽物。track_overlap・track_outer が読む属性だけを持つ
+        def __init__(self, outer):
+            self.outer, self.kind, self.mb, self.via_lock = outer, "test", 100, False
+
+        def row(self):
+            return {"kind": self.kind}
+
+    class P:
+        def __init__(self, key):
+            self.key = key
+
+    def run(case):
+        m = load()
+        rows = []
+        w = m.Watcher(None)
+        w.write = lambda ev, durable=False, **f: rows.append(dict(f, ev=ev))
+        base = time.monotonic() - 100
+        x = {"kind": "timeout", "limit": 60, "start": 0, "key": (9001, 1.0)}
+        alive = {9001: P((9001, 1.0))}
+
+        def step(sec, jobs, procs):  # round() と同じ順で呼ぶ
+            w.track_overlap(jobs, None, base + sec)
+            w.track_outer(jobs, procs, base + sec)
+            w.last = base + sec
+        a, b, plain = J(x), J(x), J(None)
+        if case == "解消":
+            step(0, [a, b], alive), step(2, [a, b], alive), step(4, [a], alive), step(6, [], {})
+        elif case == "外側の処理が先に終わる":
+            step(0, [a, plain], alive), step(2, [a, plain], alive), step(4, [plain], {})
+        else:
+            step(0, [a, plain], alive), step(2, [a, plain], alive)
+            w.close_all()
+        get = lambda ev, k: [r[k] for r in rows if r["ev"] == ev]
+        return get("overlap_end", "sec"), get("outer_end", "overlap_sec")
+    eq("2 本 → 2 本 → 1 本で解消: 重なった秒は重なりと同じ", ([4.0], [4.0]), run("解消"))
+    eq("外側に包まれた処理が先に終わっても、最後の区間が入る", ([4.0], [4.0]), run("外側の処理が先に終わる"))
+    (sec,), (outer,) = run("途中で閉じる")
+    check("途中で閉じても、閉じた時刻までの区間が入る", sec >= 99 and abs(sec - outer) <= 0.2, (sec, outer))
+
+
+def t_notify_mark():
+    """regression: 通知の印を読めない・書けないときも、通知と記録を続ける"""
+    m = load()
+    m.OSASCRIPT = "/usr/bin/true"
+    low = {"level": 15, "n": 0, "by_name": []}
+    m.NOTIFIED = WORK + "/no-such-dir/notified"
+    w = m.Watcher(None)
+    try:
+        eq("印を書けなくても通知は出す", "started", w.notify(low))
+    except Exception as e:
+        check("印を書けなくても例外を出さない", False, repr(e))
+    if w.child:
+        w.child.wait()
+    m.NOTIFIED = WORK + "/loop-notified"
+    os.symlink(m.NOTIFIED, m.NOTIFIED)  # 自分を指す（読むと ELOOP）
+    rows = []
+    w = m.Watcher(None)
+    w.write = lambda ev, durable=False, **f: rows.append((ev, f.get("notify")))
+    try:
+        for _ in range(2):
+            w.memory((15, 1), [], [])
+        eq("印を読めなければ間引かずに通知し、危ない瞬間を残す", [("low", "started")], rows)
+    except Exception as e:
+        check("印を読めなくても例外を出さない", False, repr(e))
+    if w.child:
+        w.child.wait()
+
+
+def t_status_race():
+    """regression: status が beat を読んだ直後に消えても、落ちずに「動いていない」と返す"""
+    m = load()
+    os.makedirs(WORK + "/race")
+    m.BEAT = WORK + "/race/beat"
+    p = spawn([MOCK_PY, MOCK, "4", "/x/heavy-watch.py"])  # 引数の名前の照合を通る模擬
+    check("前提: 模擬の引数が読める", until(lambda: "/x/heavy-watch.py" in (m.args_env(p.pid)[0] or [])))
+    with open(m.BEAT, "w") as f:
+        f.write(str(p.pid))
+    with contextlib.redirect_stdout(open(os.devnull, "w")):
+        eq("前提: 差し替える前は動作中と読む", 0, m.status())
+    stat = m.os.stat
+
+    def gone(path, *a, **k):
+        if path == m.BEAT:
+            raise FileNotFoundError(path)
+        return stat(path, *a, **k)
+    m.os.stat = gone
+    try:
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            eq("beat が消えたら動いていない（終了 1）", 1, m.status())
+    except Exception as e:
+        check("beat が消えても例外を出さない", False, repr(e))
+    finally:
+        m.os.stat = stat
+    p.wait()
+
+
+def t_checks_dir():
+    """PR のローカル検査の設定の置き場所を hook と同じ順で決める"""
+    keys = ("HEAVY_WATCH_CHECKS_DIR", "PR_LOCAL_CHECKS_CONFIG_DIR", "XDG_CONFIG_HOME")
+    code = ("import importlib.util, sys\nspec = importlib.util.spec_from_file_location('h', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nprint(m.CHECKS_DIR)")
+
+    def got(**env):
+        base = {k: v for k, v in os.environ.items() if k not in keys}
+        r = subprocess.run([PY, "-c", code, HW], env=dict(base, **env), stdout=subprocess.PIPE, universal_newlines=True)
+        return r.stdout.strip()
+    tail = "/gamonges-prompt/pr-local-checks"
+    eq("PR_LOCAL_CHECKS_CONFIG_DIR があればそれ", "/p", got(PR_LOCAL_CHECKS_CONFIG_DIR="/p"))
+    eq("無ければ XDG_CONFIG_HOME の下", "/x" + tail, got(XDG_CONFIG_HOME="/x"))
+    eq("空文字は無いのと同じ", os.path.expanduser("~") + "/.config" + tail,
+       got(PR_LOCAL_CHECKS_CONFIG_DIR="", XDG_CONFIG_HOME="", HEAVY_WATCH_CHECKS_DIR=""))
+    eq("HEAVY_WATCH_CHECKS_DIR が最優先", "/h", got(HEAVY_WATCH_CHECKS_DIR="/h", PR_LOCAL_CHECKS_CONFIG_DIR="/p"))
+    eq("PR_LOCAL_CHECKS_CONFIG_DIR は XDG_CONFIG_HOME より先", "/p", got(PR_LOCAL_CHECKS_CONFIG_DIR="/p", XDG_CONFIG_HOME="/x"))
+
+
 try:
     only = os.environ.get("ONLY")
-    for f in (t_kinds, t_outer, t_names, t_no_signal, t_low_rounds, t_summary, t_status, t_alive, t_overlap, t_idle, t_big, t_low):
+    for f in (t_kinds, t_outer, t_names, t_no_signal, t_low_rounds, t_summary, t_status, t_alive, t_overlap, t_idle, t_big, t_low,
+              t_parse_fail, t_outer_overlap, t_notify_mark, t_status_race, t_checks_dir):
         if only and f.__name__ not in only.split(","):
             continue
         print(f"\n== {f.__doc__}", flush=True)

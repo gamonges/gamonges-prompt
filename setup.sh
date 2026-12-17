@@ -377,8 +377,8 @@ uninstall_launchd() {
     rm -f "$DISK_CLEANUP_PLIST" && log_success "  ✓ 削除: ${DISK_CLEANUP_PLIST}"
 }
 
-# 見張りを外す。外れたら 0。外せなければ plist を残して 1（呼び出し側はスクリプトも残す）。
-# 落ちても起き直す常駐なので、登録が残ったままスクリプトだけ消えると、失敗する起動を繰り返す
+# 見張りを外す。外れたら 0。外せなければ plist を残して 1、plist を消せなければ 2（どちらも呼び出し側はスクリプトを残す）。
+# 落ちても起き直す常駐なので、登録か plist が残ったままスクリプトだけ消えると、失敗する起動を繰り返す
 uninstall_heavy_watch() {
     local target
     target="$(launchd_target "$HEAVY_WATCH_LABEL")"
@@ -391,7 +391,11 @@ uninstall_heavy_watch() {
         log_success "  ✓ launchd から外しました: ${target}"
     fi
     if [[ -f "$HEAVY_WATCH_PLIST" ]]; then
-        rm -f "$HEAVY_WATCH_PLIST" && log_success "  ✓ 削除: ${HEAVY_WATCH_PLIST}"
+        if ! rm -f "$HEAVY_WATCH_PLIST" || [[ -e "$HEAVY_WATCH_PLIST" ]]; then
+            log_warning "  ⚠ 見張りの plist を消せないので、スクリプトを残します。消せる状態にしてから、もう一度 uninstall してください: ${HEAVY_WATCH_PLIST}"
+            return 2
+        fi
+        log_success "  ✓ 削除: ${HEAVY_WATCH_PLIST}"
     fi
     return 0
 }
@@ -1481,8 +1485,8 @@ uninstall() {
     log_info "インストールされた Scripts, Skills, Commands, Agents を削除しています..."
 
     # スクリプトを消すより先に、常駐を外す
-    local heavy_watch_removed=true
-    uninstall_heavy_watch || heavy_watch_removed=false
+    local heavy_watch_rc=0
+    uninstall_heavy_watch || heavy_watch_rc=$?
 
     # Commands の削除
     local commands_count=0
@@ -1519,8 +1523,12 @@ uninstall() {
         local name=$(basename "$script")
         local target_link="${scripts_target_dir}/${name}"
 
-        if [[ "$heavy_watch_removed" == false && "$target_link" == "$HEAVY_WATCH_SCRIPT" ]]; then
-            log_warning "  ! 残しました: ${name}（見張りの登録が外れていないため）"
+        if [[ "$heavy_watch_rc" != 0 && "$target_link" == "$HEAVY_WATCH_SCRIPT" ]]; then
+            if [[ "$heavy_watch_rc" == 2 ]]; then
+                log_warning "  ! 残しました: ${name}（見張りの plist を消せないため）"
+            else
+                log_warning "  ! 残しました: ${name}（見張りの登録が外れていないため）"
+            fi
         elif [[ -L "$target_link" ]]; then
             # 旧形式（symlink）: リンク先が本リポの場合のみ削除
             local link_target=$(readlink "$target_link")
