@@ -66,6 +66,10 @@ REPO_GEN_AGENTS="${SCRIPT_DIR}/codex/gen-agents.py"
 # 毎晩のディスク掃除（shared/scripts/disk-cleanup.sh）を起動する LaunchAgent
 DISK_CLEANUP_LABEL="local.gamonges-prompt.disk-cleanup"
 DISK_CLEANUP_PLIST="${HOME}/Library/LaunchAgents/${DISK_CLEANUP_LABEL}.plist"
+# 重い処理の見張り（shared/scripts/heavy-watch.py）を常駐させる LaunchAgent
+HEAVY_WATCH_LABEL="local.gamonges-prompt.heavy-watch"
+HEAVY_WATCH_PLIST="${HOME}/Library/LaunchAgents/${HEAVY_WATCH_LABEL}.plist"
+HEAVY_WATCH_SCRIPT="${CLAUDE_DIR}/scripts/heavy-watch.py"
 # gen-agents.py が出力する TOML の 1 行目の先頭。「自分が置いたもの」の目印（uninstall・orphan 判定）
 GEN_HEADER_PREFIX="# generated-by: gamonges-prompt setup.sh"
 # install の段のうち失敗したものの名前（run_stage が積む）
@@ -239,18 +243,58 @@ is_real_home() {
     [[ -n "$here" && "$here" == "$there" ]]
 }
 
-disk_cleanup_target() { echo "gui/$(id -u)/${DISK_CLEANUP_LABEL}"; }
-disk_cleanup_loaded() { launchctl print "$(disk_cleanup_target)" >/dev/null 2>&1; }
+launchd_target() { echo "gui/$(id -u)/$1"; }  # $1=名前
+launchd_loaded() { launchctl print "$(launchd_target "$1")" >/dev/null 2>&1; }  # $1=名前
 
 # bootout の直後の bootstrap が I/O error（5）で失敗する事例があるため、アンロードを待つ（最大 5 秒）
-disk_cleanup_bootout_and_wait() {
+launchd_bootout_and_wait() {  # $1=名前
     local i
-    launchctl bootout "$(disk_cleanup_target)" 2>/dev/null || true
+    launchctl bootout "$(launchd_target "$1")" 2>/dev/null || true
     for i in 1 2 3 4 5 6 7 8 9 10; do
-        disk_cleanup_loaded || return 0
+        launchd_loaded "$1" || return 0
         sleep 0.5
     done
     return 1
+}
+
+# plist を置いて登録する。plist を置き換えるのは、古い登録が外れたと分かってから。先に置き換えると、
+# 外せずに失敗した回の次の install が「変更なし・登録済み」になり、古い中身のまま動き続ける
+launchd_register() {  # $1=名前, $2=plist の置き場所, $3=新しい plist の一時ファイル（消す）, $4=登録できたときの説明
+    local label="$1" plist="$2" tmp="$3" changed=true
+    mkdir -p "$(dirname "$plist")"
+    if cmp -s "$tmp" "$plist" 2>/dev/null; then
+        changed=false
+        log_info "  - 変更なし: ${plist}"
+    fi
+    if is_real_home; then
+        # plist が変わらず登録済みなら登録し直さない（登録し直すと、走っているジョブを打ち切る）
+        if [[ "$changed" == false ]] && launchd_loaded "$label"; then
+            rm -f "$tmp"
+            log_info "  - 変更なし（登録済み）: $(launchd_target "$label")"
+            return 0
+        fi
+        if ! launchd_bootout_and_wait "$label"; then
+            rm -f "$tmp"
+            log_error "  ✗ 前の登録が外れません: $(launchd_target "$label")"
+            return 1
+        fi
+    fi
+    if [[ "$changed" == true ]]; then
+        mv "$tmp" "$plist" || return 1
+        log_success "  ✓ ${plist}"
+    else
+        rm -f "$tmp"
+    fi
+    if ! is_real_home; then
+        log_info "  - HOME が本物のホームではないので launchctl への登録は省略します"
+        return 0
+    fi
+    if launchctl bootstrap "gui/$(id -u)" "$plist"; then
+        log_success "  ✓ launchd に登録しました（$4）"
+    else
+        log_error "  ✗ launchctl bootstrap に失敗しました"
+        return 1
+    fi
 }
 
 # 毎晩のディスク掃除の LaunchAgent。1〜7 時の毎時 0 分に起動し、1 日 1 回にするのはスクリプト側の役目
@@ -266,7 +310,6 @@ install_launchd() {
     for h in 1 2 3 4 5 6 7; do
         hours+="        <dict><key>Hour</key><integer>${h}</integer><key>Minute</key><integer>0</integer></dict>"$'\n'
     done
-    mkdir -p "$(dirname "$DISK_CLEANUP_PLIST")"
     tmp="$(mktemp)"
     cat > "$tmp" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -299,47 +342,62 @@ ${hours}    </array>
 </dict>
 </plist>
 EOF
-    local changed=false
-    if cmp -s "$tmp" "$DISK_CLEANUP_PLIST" 2>/dev/null; then
+    launchd_register "$DISK_CLEANUP_LABEL" "$DISK_CLEANUP_PLIST" "$tmp" \
+        "1:00〜7:59 に 1 日 1 回。ログ: ~/Library/Logs/disk-cleanup.log"
+}
+
+# 重い処理の見張りの LaunchAgent（常駐）。plist の中身は、置いたスクリプト自身が出す
+install_heavy_watch() {
+    log_info "重い処理の見張り（LaunchAgent）をインストールしています..."
+    if [[ "$(uname)" != Darwin ]]; then
+        log_info "  - macOS ではないので省略します"
+        return 0
+    fi
+    local tmp
+    tmp="$(mktemp)"
+    if ! /usr/bin/python3 "$HEAVY_WATCH_SCRIPT" plist >"$tmp"; then
         rm -f "$tmp"
-        log_info "  - 変更なし: ${DISK_CLEANUP_PLIST}"
-    else
-        mv "$tmp" "$DISK_CLEANUP_PLIST"
-        changed=true
-        log_success "  ✓ ${DISK_CLEANUP_PLIST}"
-    fi
-    if ! is_real_home; then
-        log_info "  - HOME が本物のホームではないので launchctl への登録は省略します"
-        return 0
-    fi
-    # plist が変わらず登録済みなら登録し直さない（登録し直すと、走っているジョブを打ち切る）
-    if [[ "$changed" == false ]] && disk_cleanup_loaded; then
-        log_info "  - 変更なし（登録済み）: $(disk_cleanup_target)"
-        return 0
-    fi
-    if ! disk_cleanup_bootout_and_wait; then
-        log_error "  ✗ 前の登録が外れません: $(disk_cleanup_target)"
+        log_error "  ✗ plist を作れません: ${HEAVY_WATCH_SCRIPT} plist"
         return 1
     fi
-    if launchctl bootstrap "gui/$(id -u)" "$DISK_CLEANUP_PLIST"; then
-        log_success "  ✓ launchd に登録しました（1:00〜7:59 に 1 日 1 回。ログ: ~/Library/Logs/disk-cleanup.log）"
-    else
-        log_error "  ✗ launchctl bootstrap に失敗しました"
-        return 1
-    fi
+    launchd_register "$HEAVY_WATCH_LABEL" "$HEAVY_WATCH_PLIST" "$tmp" \
+        "常駐。確かめる: ${HEAVY_WATCH_SCRIPT} status"
 }
 
 # plist の有無に関わらず、登録が残っていれば外す（plist を手で消しても、登録は launchd に残る）
 uninstall_launchd() {
-    if is_real_home && disk_cleanup_loaded; then
-        if launchctl bootout "$(disk_cleanup_target)" 2>/dev/null; then
-            log_success "  ✓ launchd から外しました: $(disk_cleanup_target)"
+    if is_real_home && launchd_loaded "$DISK_CLEANUP_LABEL"; then
+        if launchctl bootout "$(launchd_target "$DISK_CLEANUP_LABEL")" 2>/dev/null; then
+            log_success "  ✓ launchd から外しました: $(launchd_target "$DISK_CLEANUP_LABEL")"
         else
-            log_warning "  ⚠ launchd から外せません: $(disk_cleanup_target)（launchctl bootout を手で流す）"
+            log_warning "  ⚠ launchd から外せません: $(launchd_target "$DISK_CLEANUP_LABEL")（launchctl bootout を手で流す）"
         fi
     fi
     [[ -f "$DISK_CLEANUP_PLIST" ]] || return 0
     rm -f "$DISK_CLEANUP_PLIST" && log_success "  ✓ 削除: ${DISK_CLEANUP_PLIST}"
+}
+
+# 見張りを外す。外れたら 0。外せなければ plist を残して 1、plist を消せなければ 2（どちらも呼び出し側はスクリプトを残す）。
+# 落ちても起き直す常駐なので、登録か plist が残ったままスクリプトだけ消えると、失敗する起動を繰り返す
+uninstall_heavy_watch() {
+    local target
+    target="$(launchd_target "$HEAVY_WATCH_LABEL")"
+    if is_real_home && launchd_loaded "$HEAVY_WATCH_LABEL"; then
+        if ! launchd_bootout_and_wait "$HEAVY_WATCH_LABEL"; then
+            log_warning "  ⚠ 見張りを launchd から外せないので、plist とスクリプトを残します。次を流してから、もう一度 uninstall してください:"
+            echo "      launchctl bootout ${target}"
+            return 1
+        fi
+        log_success "  ✓ launchd から外しました: ${target}"
+    fi
+    if [[ -f "$HEAVY_WATCH_PLIST" ]]; then
+        if ! rm -f "$HEAVY_WATCH_PLIST" || [[ -e "$HEAVY_WATCH_PLIST" ]]; then
+            log_warning "  ⚠ 見張りの plist を消せないので、スクリプトを残します。消せる状態にしてから、もう一度 uninstall してください: ${HEAVY_WATCH_PLIST}"
+            return 2
+        fi
+        log_success "  ✓ 削除: ${HEAVY_WATCH_PLIST}"
+    fi
+    return 0
 }
 
 # Neovim の設定のインストール（~/.config/nvim を repo 内 nvim/ への symlink にする）。
@@ -1426,6 +1484,10 @@ show_codex_status() {
 uninstall() {
     log_info "インストールされた Scripts, Skills, Commands, Agents を削除しています..."
 
+    # スクリプトを消すより先に、常駐を外す
+    local heavy_watch_rc=0
+    uninstall_heavy_watch || heavy_watch_rc=$?
+
     # Commands の削除
     local commands_count=0
     for cmd_file in "$REPO_COMMANDS_DIR"/*.md; do
@@ -1461,7 +1523,13 @@ uninstall() {
         local name=$(basename "$script")
         local target_link="${scripts_target_dir}/${name}"
 
-        if [[ -L "$target_link" ]]; then
+        if [[ "$heavy_watch_rc" != 0 && "$target_link" == "$HEAVY_WATCH_SCRIPT" ]]; then
+            if [[ "$heavy_watch_rc" == 2 ]]; then
+                log_warning "  ! 残しました: ${name}（見張りの plist を消せないため）"
+            else
+                log_warning "  ! 残しました: ${name}（見張りの登録が外れていないため）"
+            fi
+        elif [[ -L "$target_link" ]]; then
             # 旧形式（symlink）: リンク先が本リポの場合のみ削除
             local link_target=$(readlink "$target_link")
             if [[ "$link_target" == "$script" ]]; then
@@ -1804,6 +1872,8 @@ main() {
             run_stage "Neovim" install_nvim
             echo ""
             run_stage "毎晩のディスク掃除" install_launchd
+            echo ""
+            run_stage "重い処理の見張り" install_heavy_watch
             echo ""
             # CLAUDE.md の段で止まると install_codex に到達しないので、段として走らせる
             run_stage "Claude の共通規約" install_global_rules
