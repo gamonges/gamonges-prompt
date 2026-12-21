@@ -1122,6 +1122,10 @@ install_codex_agents() {
 #     リテラルの絶対パスなので、$HOME での前方一致にすると sandbox の HOME で 0 件になる）
 #   - 自前グループ = 自前の hook だけから成るグループ。各イベントの先頭から連続して置く
 #   - 先頭の自前グループの列を、settings.json から作った列で置き換える（数が同じなら位置は 1 つもずれない）
+#   - Claude にだけ置く hook（claudeonly。圧縮の前後の hook）は settings.json から作る列に入れない。Codex の
+#     PreCompact は plain stdout を捨て、圧縮の抜け対策は Claude Code だけで行うため。hooks.json 側の自前の
+#     判定（selfhook・codex_self_hook_count）は変えないので、混入していても先頭の自前グループの差し替えで消える。
+#     claudeonly の文字列は verify-skills.sh の check 12 と同じにする（check 7(1) が一致を見る）
 #   - 先頭以外に自前の hook がある（他者のグループに混ざる・途中にある）場合は、推測で並べ替えず失敗する
 # イベントの並びは元のファイルのまま保つ（keys / unique はソートするので使わない。信頼キーには影響しないが、
 # ユーザーのファイルの差分を最小にする）。settings.json にだけあるイベントは後ろに足す。
@@ -1129,11 +1133,13 @@ install_codex_agents() {
 # 出力は {doc: 新しい hooks.json, changed: 自前グループの数が変わったイベント}
 read -r -d '' CODEX_HOOKS_JQ <<'JQ' || true
 def selfhook: ((.command // "") | contains("/.claude/scripts/"));
+def claudeonly: ((.command // "") | test("/(hook-precompact-keep|hook-compact-state)\\.sh$"));
 def solely: ((.hooks // []) | ((length > 0) and all(.[]; selfhook)));
 def hasself: ((.hooks // []) | any(.[]; selfhook));
 def gen($settings):
   ($settings.hooks // {})
-  | with_entries(.value |= [ .[] | (.hooks // []) as $hs | select($hs | any(.[]; selfhook)) | .hooks = [ $hs[] | select(selfhook) ] ])
+  | with_entries(.value |= [ .[] | (.hooks // []) as $hs | select($hs | any(.[]; selfhook and (claudeonly | not)))
+                             | .hooks = [ $hs[] | select(selfhook and (claudeonly | not)) ] ])
   | with_entries(select(.value | length > 0));
 def lead($arr): ([ range(0; ($arr | length)) | select(($arr[.] | solely) | not) ] | first) // ($arr | length);
 
@@ -1168,6 +1174,11 @@ codex_hooks_transform() {  # $1=hooks.json の中身, $2=[settings.json の中�
 
 codex_self_hook_count() {  # $1=hooks.json の中身 → 自前の hook の数
     printf '%s' "$1" | jq '[.hooks[]?[]? | .hooks[]? | (.command // "") | select(contains("/.claude/scripts/"))] | length'
+}
+
+codex_settings_self_hook_count() {  # $1=settings.json の中身 → Codex に写す自前の hook の数（claudeonly を除く）
+    printf '%s' "$1" | jq 'def claudeonly: ((.command // "") | test("/(hook-precompact-keep|hook-compact-state)\\.sh$"));
+        [.hooks[]?[]? | .hooks[]? | select(((.command // "") | contains("/.claude/scripts/")) and (claudeonly | not))] | length'
 }
 
 install_codex_hooks() {
@@ -1213,7 +1224,7 @@ install_codex_hooks() {
     fi
     # settings.json 由来の自前 hook が 0 本なら撤去しない。撤去は uninstall の役目で、settings.json の
     # 読み損ないで全ガードを外さないため
-    if [[ "$(codex_self_hook_count "$settings_json")" -eq 0 ]] && [[ "$(codex_self_hook_count "$doc" 2>/dev/null)" -gt 0 ]]; then
+    if [[ "$(codex_settings_self_hook_count "$settings_json")" -eq 0 ]] && [[ "$(codex_self_hook_count "$doc" 2>/dev/null)" -gt 0 ]]; then
         log_error "  ✗ ${settings} に自前 hook が 1 本もありません。撤去は ./setup.sh uninstall の役目なので、何も書き込まずに中断します"
         rm -f "$err" "$snap"
         return 1

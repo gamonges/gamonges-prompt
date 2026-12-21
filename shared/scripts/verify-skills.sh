@@ -560,6 +560,13 @@ for self_file in "$REPO_ROOT/setup.sh" "${BASH_SOURCE[0]}"; do
         warn "$(basename "$self_file") に自前 hook の判定 contains(\"/.claude/scripts/\") がありません（setup.sh と check 12 は同じ基準で自前の hook を数える）"
     fi
 done
+# Codex に写さない hook の判定（claudeonly）も、setup.sh と check 12 で同じ文字列を使う
+CLAUDEONLY_PAT='test("/(hook-precompact-keep|hook-compact-state)\\.sh$")'
+for self_file in "$REPO_ROOT/setup.sh" "${BASH_SOURCE[0]}"; do
+    if ! grep -qF "$CLAUDEONLY_PAT" "$self_file"; then
+        warn "$(basename "$self_file") に claudeonly の判定 ${CLAUDEONLY_PAT} がありません（setup.sh と check 12 は同じ基準で Codex に写さない hook を除く）"
+    fi
+done
 
 if [ "$warn_count" -eq "$sym_warn_before" ]; then
     pass "対称性: 逆走査・glob 対・ask を返す 3 本の decide_ask_or_deny・自分のリンク・マーカーの並び・自前 hook の判定は揃っています（本体が一致）"
@@ -871,8 +878,11 @@ else
     codex_config="$HOME/.codex/config.toml"
     hook_warn_before=$warn_count
 
+    # Claude にだけ置く hook（claudeonly。圧縮の前後の hook）は Codex に写さない。settings.json から作る側（数・(a) の列）
+    # だけで除き、hooks.json の中の自前の判定は変えない。文字列は setup.sh と同じにする（check 7(1) が一致を見る）
     # settings.json に自前 hook が 1 本も無いと、(a) は何も検査せずに通る
-    settings_self=$(jq '[.hooks[]?[]? | .hooks[]? | (.command // "") | select(contains("/.claude/scripts/"))] | length' \
+    settings_self=$(jq 'def claudeonly: ((.command // "") | test("/(hook-precompact-keep|hook-compact-state)\\.sh$"));
+        [.hooks[]?[]? | .hooks[]? | select(((.command // "") | contains("/.claude/scripts/")) and (claudeonly | not))] | length' \
         "$REPO_CLAUDE/settings.json" 2>/dev/null || echo 0)
     if [ "${settings_self:-0}" -eq 0 ]; then
         warn "settings.json に自前 hook が 1 本もありません（check 12 は何も検査できない。settings.json を確かめてください）"
@@ -881,10 +891,12 @@ else
     # (a) 位置: 各イベントの先頭が、settings.json から作った自前グループの列と一致する
     if mismatched=$(jq -r --slurpfile s "$REPO_CLAUDE/settings.json" '
         def selfhook: ((.command // "") | contains("/.claude/scripts/"));
+        def claudeonly: ((.command // "") | test("/(hook-precompact-keep|hook-compact-state)\\.sh$"));
         . as $doc
         | ($s[0].hooks // {}) | to_entries[]
         | .key as $ev
-        | ([ .value[] | (.hooks // []) as $hs | select($hs | any(.[]; selfhook)) | .hooks = [ $hs[] | select(selfhook) ] ]) as $gen
+        | ([ .value[] | (.hooks // []) as $hs | select($hs | any(.[]; selfhook and (claudeonly | not)))
+             | .hooks = [ $hs[] | select(selfhook and (claudeonly | not)) ] ]) as $gen
         | select(($gen | length) > 0)
         | select(((($doc.hooks // {})[$ev] // [])[0:($gen | length)]) != $gen)
         | $ev' "$hooks_json" 2>/dev/null); then
@@ -894,6 +906,17 @@ else
         done <<< "$mismatched"
     else
         warn "hooks.json を解釈できません（壊れた JSON か、想定外の形）。check 12 (a) を判定できません"
+    fi
+
+    # (a2) Codex に写さない hook の混入。(a) は settings から作る列が空のイベント（PreCompact）を照合しないので、
+    # hooks.json 全体を別に見る。先頭の自前グループに居れば install し直すと差し替えで消える
+    if mixed=$(jq -r 'def claudeonly: ((.command // "") | test("/(hook-precompact-keep|hook-compact-state)\\.sh$"));
+        (.hooks // {}) | to_entries[] | .key as $e | (.value // [])[] | (.hooks // [])[]
+        | select(claudeonly) | "\($e) \(.command | split("/") | last)"' "$hooks_json" 2>/dev/null); then
+        while IFS= read -r row; do
+            [ -n "$row" ] || continue
+            warn "hooks.json に Codex に写さない hook があります（${row}。圧縮の前後の hook は Claude Code だけで動かす）— ./setup.sh install"
+        done <<< "$mixed"
     fi
 
     # (b) 信頼キー。config.toml は python3 で [hooks.state."…"] の見出しだけを拾う（3.9 には tomllib が無い）

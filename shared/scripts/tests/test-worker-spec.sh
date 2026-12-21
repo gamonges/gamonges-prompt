@@ -2682,7 +2682,7 @@ old_repo_items() {
 }
 # Kaka のメモ・オーナーの決定から足した項目（common は全 repo、backend は dresscode-backend だけ）。行頭の語で照らす
 ADDED_COMMON=('ブラウザは必ず headless で立てる。' 'PR を Ready にしない・--draft を外さない' '指示書で頼まれたとき以外は、ブランチ名を変えない'
-    'STG の挙動確認のブラウザは playwright-cli で立てる')
+    'STG の挙動確認のブラウザは playwright-cli で立てる' 'オーナーの決定・禁止を会話だけに置かない。')
 # STG の確認の行の本文に要る語。worker は指示書の文面だけで動くので、行頭だけ残って手段の決まりが欠けるのを捕まえる
 STG_RULE_WORDS=('-s=<名前>' 'open から close まで同じセッション' '--headed を付けず' 'Playwright MCP のプラグインは headed で立つので使わない'
     'Claude in Chrome はオーナーの普段の Chrome とログインを操作するので使わない' 'Flashwright は使わない')
@@ -2737,7 +2737,7 @@ run_migrated_rules() {
             want=0; [[ "$repo" == dresscode-backend ]] && want=1
             if [[ "$n" == "$want" ]]; then pass "G-1 ${repo} backend の項目が ${want} 行: ${it:0:20}"; else fail "G-1 ${repo} backend の項目が ${n} 行（期待 ${want}）: ${it}"; fi
         done
-        # 項目の総数 = CLI の push の 2 行 + 共通（移す前 9・足した 4）+ repo（移す前 + 足した backend の 6）
+        # 項目の総数 = CLI の push の 2 行 + 共通（移す前 9・足した 5）+ repo（移す前 + 足した backend の 6）
         want=$((2 + ${#OLD_COMMON[@]} + ${#ADDED_COMMON[@]} + $(old_repo_items "$repo" | grep -c .)))
         [[ "$repo" == dresscode-backend ]] && want=$((want + ${#ADDED_BACKEND[@]}))
         n="$(printf '%s\n' "$items" | grep -c .)"

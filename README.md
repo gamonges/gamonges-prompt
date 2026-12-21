@@ -115,6 +115,7 @@ bash shared/scripts/tests/test-predeploy-check.sh  # 配備の前の前提の照
 bash shared/scripts/tests/test-review-to-atlas-notes.sh  # review-to-atlas-notes.py の挙動（偽の gh・偽の atlas-notes。python3 と /usr/bin/python3）。スクリプトを編集したら
 bash shared/scripts/tests/test-disk-cleanup.sh   # disk-cleanup.sh の挙動（偽のコマンド。/bin/bash 3.2 でも）。disk-cleanup.sh を編集したら
 bash shared/scripts/tests/test-kaizen-registry.sh  # 有効性の確認の登録簿の CLI（kaizen-registry.py。偽の git repo。python3 と /usr/bin/python3）とセッション開始の表示の hook。CLI・hook・正典（series-retro/reference/registry.md）を編集したら
+bash shared/scripts/tests/test-compact-hooks.sh  # 圧縮の前後の hook（hook-precompact-keep.sh・hook-compact-state.sh。偽の git repo・ls-files だけ失敗する偽の git）。hook か正典（brief/reference/state-file.md）を編集したら
 bash shared/scripts/tests/test-stg-preflight.sh  # STG 検証の前の preflight CLI（stg-preflight.py。偽の Redash gateway・偽の gh。python3 と /usr/bin/python3）。stg-preflight.py か、series-run の worker-spec.md の preflight の手順を編集したら（テストが worker-spec の preflight の項目の語の存在を確かめる）
 bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル検査の hook（偽の gh・実物と同じ構成の偽のロック。/bin/bash 3.2）。hook-pr-local-checks.sh を編集したら
 bash shared/scripts/tests/test-heavy-lock.sh     # マシン全体の重い処理のロック（偽の処理 sleep・repo 側のロックと同じ取り方の偽の持ち主）。heavy-lock.sh を編集したら
@@ -359,6 +360,18 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 - **セッション開始の表示**: `hook-kaizen-due.sh`（SessionStart）が、確認日に届いた行・期日を過ぎた行の件数と先頭 3 件を知らせる。登録簿は書き換えない。壊れた登録簿は「読めない」の 1 行を出す
 - **入れたら**: Codex の hooks.json の SessionStart の自前グループに 1 本増える（グループの数は変わらないので、Orca・Muxy の位置は動かない）。Codex の `/hooks` で新しい 1 本を信頼する
 
+### 圧縮の前後の hook（Claude Code だけ）
+
+自動圧縮で、オーナーの決定・禁止・未決・今どこか・次の一手が要約から抜けないようにする。書式の正典は `shared/skills/brief/reference/state-file.md`。
+
+- **圧縮の前**: `hook-precompact-keep.sh`（PreCompact。手動の `/compact` と自動の圧縮の両方）が、要約の先頭に `## 圧縮で残す項目` の節を置いて 5 項目を書くよう指示する。stdout が要約の指示になる
+- **圧縮の後**: `hook-compact-state.sh`（SessionStart の自前グループ 0 の末尾。source が compact のときだけ動く）が、worktree の `tmp/state.md`（`git rev-parse --show-toplevel` の下）のパス・更新時刻・照合の案内・本文（先頭 6,000 字）を入れ直す。24 時間より古いときと、frontmatter の `branch:` が今のブランチと違う・無いとき（detached HEAD を含む）は注意の行を足す
+- **書く人**: 作業者。Kaka が立てる worker には `shared/worker-rules/common.md` の 1 行で届く（install で `~/.claude/worker-rules/` へ）。hook は読むだけ。規則の届かないセッションでも hook は動き、状態ファイルが無ければ「無い」の 1 行だけが入る
+- **止めない**: どちらも内部で何が失敗しても exit 0。exit 2・`decision:block` を出さない（自動の圧縮を止めると窓が溢れたまま作業が止まる）。失敗は `~/.claude/logs/hook-trace.log` に 1 行
+- **読み取りの境界**: hook の読み取りは Claude のファイルの検査を通らないので、symlink・repo の `tmp/` の外・git に追跡されたファイルは読まない。追跡の確認は `git ls-files --error-unmatch` の rc=1 だけを未追跡とし、git の失敗（128 など）では読まない
+- **Codex には写さない**: Codex の PreCompact は plain stdout を捨てる。`setup.sh` と `verify-skills.sh` の check 12 が同じ `claudeonly` の判定で 2 本を除き、hooks.json に入っていれば check 12 が warn する（`./setup.sh install` し直すと消える）。Codex の worker は再開・圧縮の後に状態ファイルを自分で Read する
+- **反映の確かめ方**: マージと `./setup.sh install` の後、Orca のプロファイル（`~/Library/Application Support/orca/claude-profiles/<id>/home/settings.json`）の `hooks.PreCompact` と SessionStart のグループ 0 が repo の版と同じかを JSON で比べる。Orca が `~/.claude/settings.json` から同期する時機は確かめていない。違えば worker を開き直してから比べ直す
+
 ### worker の起動の検査（手書きの指示書・段 P を飛ばした PR の後）
 
 Kaka の worker の手順（`worker-spec.py` の context・spec・gate・verify-spec・verify-cleanup。手順書は `shared/skills/brief/reference/worker-launch.md`）を、注意書きでなく仕組みで守らせる。`hook-require-worker-spec.sh`（PreToolUse・matcher `Bash`）が `orchestration worker-start` の `--spec-file` を `worker-spec.py launch-check` に通し、通らなければ deny して、回すべき手順を理由に出す。
@@ -539,7 +552,7 @@ Redash の MCP（redash-mcp-server）を、全セッションで共有する常�
 
 ## 🤖 SubAgents 一覧
 
-すべて `shared/agents/<カテゴリ>/` にあり、`~/.claude/agents/` に配置される。code-reviewer と qa-expert は、pr-review-toolkit の `code-reviewer` / `pr-test-analyzer` と比べて plugin 版を採用し、削除した（2026-09-30）。
+すべて `shared/agents/<カテゴリ>/` にあり、`~/.claude/agents/` に配置される。code-reviewer と qa-expert は、pr-review-toolkit の `code-reviewer` / `pr-test-analyzer` と比べて plugin 版を採用し、削除した（2026-09-30）。その plugin（pr-review-toolkit）と feature-dev も、最初から載る agent の説明を減らすため 2026-12-21 に無効にした。汎用のレビューは `/review` を使う。
 
 ### Core Development
 - `api-designer.md` - API 設計
