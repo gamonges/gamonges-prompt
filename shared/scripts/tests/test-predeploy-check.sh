@@ -285,19 +285,31 @@ run_deploy_tests() {
     gh_rules <<EOF
 [ $TAG_RULES,
   {"m": "^run list --repo o/be --workflow deploy\\\\.yaml --commit $S1 ", "out": [
-     {"databaseId": 7, "displayTitle": "Deploy production (migration:\`✓\`, seed:\`-\`)", "status": "completed", "conclusion": "success", "updatedAt": "2026-12-21T06:00:00Z", "url": "https://example.invalid/r/7", "headSha": "$S1"},
-     {"databaseId": 5, "displayTitle": "Deploy production (migration:\`-\`, seed:\`-\`)", "status": "completed", "conclusion": "failure", "updatedAt": "2026-12-20T06:00:00Z", "url": "https://example.invalid/r/5", "headSha": "$S1"}
+     {"databaseId": 7, "displayTitle": "Deploy production (migration:\`✓\`, seed:\`-\`)", "status": "completed", "conclusion": "success", "createdAt": "2026-12-21T06:00:00Z", "updatedAt": "2026-12-21T06:00:00Z", "url": "https://example.invalid/r/7", "headSha": "$S1"},
+     {"databaseId": 5, "displayTitle": "Deploy production (migration:\`-\`, seed:\`-\`)", "status": "completed", "conclusion": "failure", "createdAt": "2026-12-20T06:00:00Z", "updatedAt": "2026-12-20T06:00:00Z", "url": "https://example.invalid/r/5", "headSha": "$S1"}
   ]},
   {"m": "^run list --repo o/infra --workflow deploy\\\\.yaml --commit $S1 ", "out": [
      {"databaseId": 8, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "success", "updatedAt": "2026-12-21T06:50:00Z", "url": "https://example.invalid/r/8", "headSha": "$S1"}
   ]},
   {"m": "^run list --repo o/infra --workflow deploy\\\\.yaml --commit $S2 ", "out": []},
   {"m": "^run list --repo o/infra --workflow fail\\\\.yaml --commit $S1 ", "out": [
-     {"databaseId": 9, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "failure", "updatedAt": "2026-12-21T05:00:00Z", "url": "u9", "headSha": "$S1"},
-     {"databaseId": 3, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "success", "updatedAt": "2026-12-20T05:00:00Z", "url": "u3", "headSha": "$S1"}
+     {"databaseId": 9, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "failure", "createdAt": "2026-12-21T05:00:00Z", "updatedAt": "2026-12-21T05:00:00Z", "url": "u9", "headSha": "$S1"},
+     {"databaseId": 3, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "success", "createdAt": "2026-12-20T05:00:00Z", "updatedAt": "2026-12-20T05:00:00Z", "url": "u3", "headSha": "$S1"}
   ]},
   {"m": "^run list --repo o/infra --workflow prog\\\\.yaml --commit $S1 ", "out": [
      {"databaseId": 10, "displayTitle": "Manual Deploy prd", "status": "in_progress", "conclusion": "", "updatedAt": "2026-12-21T06:59:00Z", "url": "u10", "headSha": "$S1"}
+  ]},
+  {"m": "^run list --repo o/infra --workflow overlap\\\\.yaml --commit $S1 ", "out": [
+     {"databaseId": 20, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "success", "createdAt": "2026-12-21T05:00:00Z", "updatedAt": "2026-12-21T06:30:00Z", "url": "u20", "headSha": "$S1"},
+     {"databaseId": 21, "displayTitle": "Manual Deploy prd", "status": "in_progress", "conclusion": "", "createdAt": "2026-12-21T05:10:00Z", "updatedAt": "2026-12-21T05:10:00Z", "url": "u21", "headSha": "$S1"}
+  ]},
+  {"m": "^run list --repo o/infra --workflow reorder\\\\.yaml --commit $S1 ", "out": [
+     {"databaseId": 22, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "success", "createdAt": "2026-12-21T05:00:00Z", "updatedAt": "2026-12-21T06:30:00Z", "url": "u22", "headSha": "$S1"},
+     {"databaseId": 23, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "failure", "createdAt": "2026-12-21T05:10:00Z", "updatedAt": "2026-12-21T05:20:00Z", "url": "u23", "headSha": "$S1"}
+  ]},
+  {"m": "^run list --repo o/infra --workflow nocreated\\\\.yaml --commit $S1 ", "out": [
+     {"databaseId": 24, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "success", "createdAt": "2026-12-21T05:00:00Z", "updatedAt": "2026-12-21T05:30:00Z", "url": "u24", "headSha": "$S1"},
+     {"databaseId": 25, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "failure", "createdAt": "", "updatedAt": "2026-12-21T06:30:00Z", "url": "u25", "headSha": "$S1"}
   ]},
   {"m": "^run list --repo o/infra --workflow other\\\\.yaml --commit $S1 ", "out": [
      {"databaseId": 11, "displayTitle": "Manual Deploy prd", "status": "completed", "conclusion": "success", "updatedAt": "2026-12-21T06:00:00Z", "url": "u11", "headSha": "$S2"}
@@ -399,6 +411,30 @@ repo = o/infra
 workflow = other.yaml
 ref = v1
 title = prd
+
+[premise:d-overlap]
+label = 後続が進行中
+kind = deploy-run
+repo = o/infra
+workflow = overlap.yaml
+ref = v1
+title = prd
+
+[premise:d-reorder]
+label = 後続が失敗
+kind = deploy-run
+repo = o/infra
+workflow = reorder.yaml
+ref = v1
+title = prd
+
+[premise:d-nocreated]
+label = 作成の時刻が無い
+kind = deploy-run
+repo = o/infra
+workflow = nocreated.yaml
+ref = v1
+title = prd
 EOF
     run_cli
     expect_cell "migration" "確認済み" "PD-4a 解決した SHA の title に当たる最新の run が success なら確認済み"
@@ -412,6 +448,14 @@ EOF
     expect_cell "失敗した job" "食い違い" "PD-4i failure の job は食い違い"
     expect_cell "job が無い" "未確認" "PD-4j job が無ければ未確認"
     expect_cell "別の SHA の run" "未確認（run が無い）" "PD-4l run の headSha が解決した SHA と違えば数えない（gh の絞り込みに頼り切らない）"
+    expect_cell "後続が進行中" "未確認（進行中）" "PD-4m 同じ SHA の後続 run が進行中なら、先行 run の成功で確認済みにしない"
+    expect_cell "後続が失敗" "食い違い" "PD-4n 最新は作成の時刻で選ぶ（先行 run が後で終わって updatedAt が新しくても選ばない）"
+    expect_cell "作成の時刻が無い" "未確認（取得の失敗" "PD-4o 当たる run が 2 件以上で作成の時刻が欠けていれば、最新を決めず未確認"
+    if [[ "$(calls_count '"overlap.yaml", "--commit", "'"$S1"'", "--limit", "50", "--json", "[^"]*createdAt')" -gt 0 ]]; then
+        pass "PD-4p deploy-run の run list は --json に createdAt を求める"
+    else
+        fail "PD-4p deploy-run の run list は --json に createdAt を求める"
+    fi
     if grep -q -- '--commit' "$FAKE_DIR/calls.log" && ! grep -q -- '--branch' "$FAKE_DIR/calls.log"; then
         pass "PD-4k run list は --commit で絞る（--branch では引かない）"
     else
@@ -433,19 +477,26 @@ run_aws_tests() {
   {"m": "--subscription-arn ${SUB_ARN} --profile nopolicy ", "out": {"Attributes": {"Protocol": "sqs"}}},
   {"m": "--subscription-arn ${SUB_ARN} --profile badjson ", "out": "not json"},
   {"m": "--subscription-arn ${SUB_ARN} --profile expired ", "err": "Error when retrieving token from sso: Token has expired and refresh failed\n", "rc": 255},
+  {"m": "--subscription-arn ${SUB_ARN} --profile ssodenied ", "err": "An error occurred (AuthorizationError) when calling the GetSubscriptionAttributes operation: User: arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_ReadOnly_abc/user is not authorized to perform: SNS:GetSubscriptionAttributes\n", "rc": 254},
+  {"m": "--subscription-arn ${SUB_ARN} --profile bothdenied ", "err": "An error occurred (AccessDenied) when calling the GetSubscriptionAttributes operation: role session token has expired policy check (Token has expired)\n", "rc": 254},
+  {"m": "--subscription-arn ${SUB_ARN} --profile exptoken ", "err": "An error occurred (ExpiredToken) when calling the GetSubscriptionAttributes operation: The security token included in the request is expired\n", "rc": 254},
+  {"m": "--subscription-arn ${SUB_ARN} --profile ssosession ", "err": "The SSO session associated with this profile has expired or is otherwise invalid. To refresh this SSO session run aws sso login with the corresponding profile.\n", "rc": 255},
+  {"m": "--subscription-arn ${SUB_ARN} --profile ssoload ", "err": "Error loading SSO Token: Token for x does not exist\n", "rc": 255},
+  {"m": "--subscription-arn ${SUB_ARN} --profile ssoretrieve ", "err": "Error when retrieving token from sso: unknown\n", "rc": 255},
   {"m": "describe-services --cluster c1 --services s1 --profile ok ", "out": {"services": [{"deployments": [{"status": "PRIMARY", "taskDefinition": "arn:aws:ecs:ap-northeast-1:123456789012:task-definition/worker:12", "runningCount": 2, "rolloutState": "COMPLETED"}]}]}},
   {"m": "describe-services --cluster c1 --services s1 --profile oldonly ", "out": {"services": [{"deployments": [{"status": "PRIMARY", "taskDefinition": "arn:aws:ecs:ap-northeast-1:123456789012:task-definition/worker:11", "runningCount": 2, "rolloutState": "COMPLETED"}]}]}},
   {"m": "describe-services --cluster c1 --services s1 --profile oldrun ", "out": {"services": [{"deployments": [{"status": "PRIMARY", "taskDefinition": "arn:aws:ecs:ap-northeast-1:123456789012:task-definition/worker:12", "runningCount": 2, "rolloutState": "COMPLETED"}, {"status": "ACTIVE", "taskDefinition": "arn:aws:ecs:ap-northeast-1:123456789012:task-definition/worker:11", "runningCount": 1}]}]}},
   {"m": "describe-services --cluster c1 --services s1 --profile rolling ", "out": {"services": [{"deployments": [{"status": "PRIMARY", "taskDefinition": "arn:aws:ecs:ap-northeast-1:123456789012:task-definition/worker:12", "runningCount": 1, "rolloutState": "IN_PROGRESS"}]}]}},
   {"m": "describe-services --cluster c1 --services s1 --profile norollout ", "out": {"services": [{"deployments": [{"status": "PRIMARY", "taskDefinition": "arn:aws:ecs:ap-northeast-1:123456789012:task-definition/worker:12", "runningCount": 2}]}]}},
+  {"m": "describe-services --cluster c1 --services s1 --profile failedroll ", "out": {"services": [{"deployments": [{"status": "PRIMARY", "taskDefinition": "arn:aws:ecs:ap-northeast-1:123456789012:task-definition/worker:12", "runningCount": 2, "rolloutState": "FAILED"}]}]}},
   {"m": "describe-services --cluster c1 --services s1 --profile expired ", "err": "Unable to locate credentials\n", "rc": 253}
 ]
 EOF
     {
-        for p in ok miss anything otherkey body nopolicy badjson expired; do
+        for p in ok miss anything otherkey body nopolicy badjson expired ssodenied bothdenied exptoken ssosession ssoload ssoretrieve; do
             printf '[premise:sns-%s]\nlabel = sns %s\nkind = aws-sns-filter\nprofile = %s\nregion = ap-northeast-1\nsubscription_arn = %s\nkey = eventType\nprefixes =\n    urn:x:a:\n    urn:x:b:\n\n' "$p" "$p" "$p" "$SUB_ARN"
         done
-        for p in ok oldonly oldrun rolling norollout expired; do
+        for p in ok oldonly oldrun rolling norollout expired failedroll; do
             printf '[premise:ecs-%s]\nlabel = ecs %s\nkind = aws-ecs-old\nprofile = %s\nregion = ap-northeast-1\ncluster = c1\nservice = s1\ntask_definition = worker:12\n\n' "$p" "$p" "$p"
         done
         printf '[premise:ecs-empty]\nlabel = ecs 期待が空\nkind = aws-ecs-old\nprofile = ok\nregion = ap-northeast-1\ncluster = c1\nservice = s1\ntask_definition =\n'
@@ -459,11 +510,18 @@ EOF
     expect_cell "sns nopolicy" "食い違い" "PD-5f FilterPolicy が無ければ食い違い"
     expect_cell "sns badjson" "未確認（取得の失敗" "PD-5g aws の stdout が JSON でなければ未確認"
     expect_cell "sns expired" "未確認（資格なし）" "PD-5h SSO の期限切れは未確認（資格なし）"
+    expect_cell "sns ssodenied" "未確認（取得の失敗" "PD-18h 権限不足（SSO のロール名を含む）は資格なしにしない"
+    expect_cell "sns bothdenied" "未確認（取得の失敗" "PD-18i 権限不足の語があれば、資格の定型文を含んでも取得の失敗（権限不足を先に見る）"
+    expect_cell "sns exptoken" "未確認（資格なし）" "PD-5i ExpiredToken は資格なし"
+    expect_cell "sns ssosession" "未確認（資格なし）" "PD-5j SSO のセッションの期限切れは資格なし"
+    expect_cell "sns ssoload" "未確認（資格なし）" "PD-5k SSO のトークンが読めなければ資格なし"
+    expect_cell "sns ssoretrieve" "未確認（資格なし）" "PD-5l SSO からトークンを取れなければ資格なし"
     expect_cell "ecs ok" "確認済み" "PD-6a PRIMARY が期待の版・旧 0・COMPLETED なら確認済み"
     expect_cell "ecs oldonly" "食い違い" "PD-6b 旧版が唯一の PRIMARY なら食い違い"
     expect_cell "ecs oldrun" "食い違い" "PD-6c PRIMARY 以外が動いていれば食い違い"
     expect_cell "ecs rolling" "未確認（入れ替え中）" "PD-6d IN_PROGRESS は未確認（入れ替え中）"
-    expect_cell "ecs norollout" "未確認" "PD-6e rolloutState が無ければ未確認（COMPLETED とみなさない）"
+    expect_cell "ecs norollout" "未確認（取得の失敗" "PD-6e rolloutState が無ければ未確認（取得の失敗）（COMPLETED とみなさない）"
+    expect_cell "ecs failedroll" "食い違い" "PD-6i rolloutState が FAILED なら食い違い（取得の失敗にしない）"
     expect_cell "ecs expired" "未確認（資格なし）" "PD-6f 資格が無ければ未確認（資格なし）"
     expect_cell "ecs 期待が空" "未確認（対象が未確定）" "PD-6g 期待のタスク定義が空なら未確認（対象が未確定）"
 
@@ -860,6 +918,14 @@ importers:
   {"m": "^run view 83 --repo o/be --log$", "out": "Publish\tA\t2026-12-14T07:40:00Z Publishing 0.0.1 of @other/pkg\n"},
   {"m": "^run list --repo o/be --workflow named\\\\.yml ", "out": [{"databaseId": 84, "status": "completed", "conclusion": "success", "url": "u84"}]},
   {"m": "^run view 84 --repo o/be --log$", "out": "Publish\tA\t2026-12-14T07:40:00Z Publishing 0.0.1 of @other/pkg\nPublish\tB\t2026-12-14T07:41:00Z Publishing 0.0.12 of @s/api-contract\n"},
+  {"m": "^run list --repo o/be --workflow before\\\\.yml ", "out": [{"databaseId": 85, "status": "completed", "conclusion": "success", "url": "u85"}]},
+  {"m": "^run view 85 --repo o/be --log$", "out": "Publish\tA\t2026-12-14T07:40:00Z @other/pkg: Publishing 0.0.12\n"},
+  {"m": "^run list --repo o/be --workflow tgtbefore\\\\.yml ", "out": [{"databaseId": 86, "status": "completed", "conclusion": "success", "url": "u86"}]},
+  {"m": "^run view 86 --repo o/be --log$", "out": "Publish\tA\t2026-12-14T07:40:00Z @s/api-contract: Publishing 0.0.12\n"},
+  {"m": "^run list --repo o/be --workflow jobname\\\\.yml ", "out": [{"databaseId": 87, "status": "completed", "conclusion": "success", "url": "u87"}]},
+  {"m": "^run view 87 --repo o/be --log$", "out": "Publish @s/api-contract\tA\t2026-12-14T07:40:00Z @other/pkg: Publishing 0.0.12\n"},
+  {"m": "^run list --repo o/be --workflow tabbody\\\\.yml ", "out": [{"databaseId": 88, "status": "completed", "conclusion": "success", "url": "u88"}]},
+  {"m": "^run view 88 --repo o/be --log$", "out": "Publish\tA\t2026-12-14T07:40:00Z @other/pkg:\tPublishing 0.0.12\n"},
   {"m": "^run view 81 --repo o/be --log$", "err": "gh: Server Error (HTTP 502)\n", "rc": 1},
   {"m": "^run view 70 --repo o/be --log$", "out": "Publish\tBump version\t2026-12-14T07:40:00Z Publishing 0.0.12\n"},
   {"m": "repos/o/fe/contents/pnpm-lock\\\\.yaml\\\\?ref=$S2$", "err": "gh: Server Error (HTTP 502)\n", "rc": 1},
@@ -872,7 +938,7 @@ importers:
 ]
 EOF
     {
-        for spec in "listfail:listfail.yml:v1" "prog:prog.yml:v1" "viewfail:viewfail.yml:v1" "lockfail:publish.yml:v1" "nopkg:publish.yml:v7" "badver:publish.yml:v8" "nover:publish.yml:v10" "far:publish.yml:v11" "multi:multi.yml:v11" "otherpkg:other.yml:v11" "named:named.yml:v11"; do
+        for spec in "listfail:listfail.yml:v1" "prog:prog.yml:v1" "viewfail:viewfail.yml:v1" "lockfail:publish.yml:v1" "nopkg:publish.yml:v7" "badver:publish.yml:v8" "nover:publish.yml:v10" "far:publish.yml:v11" "multi:multi.yml:v11" "otherpkg:other.yml:v11" "named:named.yml:v11" "before:before.yml:v11" "tgtbefore:tgtbefore.yml:v11" "jobname:jobname.yml:v11" "tabbody:tabbody.yml:v11"; do
             IFS=: read -r name wf ref <<<"$spec"
             printf '[premise:c-%s]\nlabel = 契約 %s\nkind = contract-version\nrepo = o/be\nworkflow = %s\ncommit = %s\npackage = @s/api-contract\nconsumer_repo = o/fe\nconsumer_ref = %s\nconsumer_lockfile = pnpm-lock.yaml\n\n' "$name" "$name" "$wf" "$M1" "$ref"
         done
@@ -890,6 +956,10 @@ EOF
     expect_out_has "版が 1 つに決まらない" "PD-19j 観測に版が決まらないことを書く"
     expect_cell "契約 otherpkg" "未確認（証跡なし（または権限なし））" "PD-19k 別のパッケージ名の Publishing の行だけなら版に採らない（確認済みにしない）"
     expect_cell "契約 named" "確認済み" "PD-19l 対象のパッケージ名の行の版を採り、別のパッケージの行は数えない"
+    expect_cell "契約 before" "未確認（証跡なし（または権限なし））" "PD-19m 別のパッケージ名が版の前にある行も版に採らない"
+    expect_cell "契約 tgtbefore" "確認済み" "PD-19n 対象のパッケージ名が版の前にある行の版を採る"
+    expect_cell "契約 jobname" "未確認（証跡なし（または権限なし））" "PD-19o ジョブ名の対象名で、本文の別のパッケージの版を採らない"
+    expect_cell "契約 tabbody" "未確認（証跡なし（または権限なし））" "PD-19p 本文がタブを含んでも、本文の別のパッケージ名を落とさない"
 
     # --- 引数・時刻（rc=2。外を呼ばない） ---
     new_case fb-args

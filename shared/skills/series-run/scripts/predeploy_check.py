@@ -351,7 +351,12 @@ class Runner(object):
         rc, out, err = self._run(self.aws, [service, op] + args + ["--output", "json"])
         if rc != 0:
             first = (err.strip().splitlines() or ["rc=%d" % rc])[0]
-            if re.search(r"Token has expired|Unable to locate credentials|SSO|ExpiredToken", err):
+            # 権限不足の文面は SSO のロール名（AWSReservedSSO_…）を含むので、資格の判定より先に取得の失敗へ分ける。
+            # 資格なしは、ログインし直せば直る期限切れ・未ログインの定型文だけにする
+            if re.search(r"is not authorized|AccessDenied", err):
+                raise Fetch(R_FAILED, first)
+            if re.search(r"Token has expired|Unable to locate credentials|ExpiredToken|The SSO session associated with this profile"
+                         r"|Error loading SSO Token|Error when retrieving token from sso", err):
                 raise Fetch(R_NO_CRED, first)
             raise Fetch(R_FAILED, first)
         try:
@@ -472,7 +477,7 @@ def check_deploy_run(d, r, now):
     evidence = "gh run list --repo %s --workflow %s --commit %s" % (d["repo"], d["workflow"], target[:10])
     try:
         runs = r.gh_json(["run", "list", "--repo", d["repo"], "--workflow", d["workflow"], "--commit", target,
-                          "--limit", "50", "--json", "databaseId,displayTitle,status,conclusion,updatedAt,url,headSha"])
+                          "--limit", "50", "--json", "databaseId,displayTitle,status,conclusion,createdAt,updatedAt,url,headSha"])
     except Fetch as e:
         return unknown(e.reason, e.detail, expected, evidence)
     if not isinstance(runs, list):
@@ -480,7 +485,16 @@ def check_deploy_run(d, r, now):
     hits = [x for x in runs if x.get("headSha") == target and d["title_re"].search(x.get("displayTitle") or "")]
     if not hits:
         return unknown(R_NO_RUN, "%s で当たる run が 0 件" % shown, expected, evidence)
-    hits.sort(key=lambda x: x.get("updatedAt") or "", reverse=True)
+    # 同じ SHA に動いている run があれば、先に終わった run の成功は今の環境の証跡にならない
+    moving = [x for x in hits if x.get("status") != "completed"]
+    if moving:
+        run = moving[0]
+        return unknown(R_IN_PROGRESS, "run %s は %s" % (run.get("databaseId"), run.get("status")),
+                       expected, run.get("url") or evidence)
+    # 先行 run が後で終わると updatedAt が逆転するので、最新は作成の時刻で選ぶ
+    if len(hits) > 1 and not all(x.get("createdAt") for x in hits):
+        return unknown(R_FAILED, "作成の時刻が無く、%d 件の run から最新を決められない" % len(hits), expected, evidence)
+    hits.sort(key=lambda x: x.get("createdAt") or "", reverse=True)
     run = hits[0]
     evidence = run.get("url") or "run %s" % run.get("databaseId")
     title = run.get("displayTitle") or ""
@@ -587,6 +601,9 @@ def check_ecs(d, r):
     state = p.get("rolloutState")
     if state == "IN_PROGRESS":
         return unknown(R_ROLLING, "rolloutState が IN_PROGRESS", expected, evidence)
+    if state == "FAILED":
+        # AWS が答えた失敗で、取れなかった値ではない
+        return Obs(MISMATCH, "rolloutState が FAILED", expected, evidence)
     if state != "COMPLETED":
         return unknown(R_FAILED, "rolloutState が %s" % (state or "無い"), expected, evidence)
     return Obs(CONFIRMED, "PRIMARY は %s・旧タスク 0・COMPLETED" % actual.split("/")[-1], expected, evidence)
@@ -669,11 +686,15 @@ def check_contract(d, r):
         return unknown(e.reason, e.detail, expected, evidence)
     found = set()
     for line in log.splitlines():
-        m = RE_PUBLISHING.search(line)
+        # log の行は「ジョブ名\tステップ名\t時刻 本文」。ジョブ名・ステップ名は発行対象を表さないので本文だけを見る。
+        # 本文はツールの出力でタブを含みうるので、最後のタブでは切らない
+        cols = line.split("\t", 2)
+        body = cols[2] if len(cols) == 3 else line
+        m = RE_PUBLISHING.search(body)
         if not m:
             continue
-        # 行に別のパッケージ名が載っていれば、その版は対象のものではない
-        named = RE_PACKAGE_WORD.findall(line[m.end():])
+        # 本文に別のパッケージ名が載っていれば（版の前でも後でも）、その版は対象のものではない
+        named = RE_PACKAGE_WORD.findall(body)
         if named and d["package"] not in named:
             continue
         found.add(m.group(1))

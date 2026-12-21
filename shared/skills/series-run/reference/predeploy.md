@@ -28,11 +28,11 @@ kind と読むキー（`label` は全 kind で任意。表の 1 列目）:
 |------|------|-------------------|
 | `tag-contains` | `repo`・`ref` か `sha`・`prs` か `commits`（カンマ区切り） | 全 PR がマージ済みで、merge の SHA を対象の SHA が含む（compare の `behind_by == 0` かつ status が `ahead` か `identical`。未マージは未確認（未マージ）） |
 | `file-contains` | `repo`・`ref` か `sha`・`path`・`patterns`（1 行 1 つ） | 対象の SHA のファイルに全 pattern がある（文字列の証跡。引用符まで含めて書くとコメントの語に当たりにくい） |
-| `deploy-run` | `repo`・`workflow`（ファイル名）・`ref` か `sha`・`title`（displayTitle の正規表現）・任意で `job`（Jobs API の表示名。YAML のキーではない）・`min_age_minutes` | 対象の SHA の run（`--commit` で絞る）のうち title に当たる最新が success・job も success・完了から min_age 分以上 |
+| `deploy-run` | `repo`・`workflow`（ファイル名）・`ref` か `sha`・`title`（displayTitle の正規表現）・任意で `job`（Jobs API の表示名。YAML のキーではない）・`min_age_minutes` | 対象の SHA の run（`--commit` で絞る）のうち title に当たる最新（作成の時刻で選ぶ）が success・job も success・完了から min_age 分以上（当たる run のどれかが未完了なら未確認（進行中）。2 件以上で作成の時刻が欠けていれば未確認） |
 | `aws-sns-filter` | `profile`・`region`・`subscription_arn`・`key`・`prefixes`（1 行 1 つ）・任意で `scope`（`MessageAttributes`（既定）か `MessageBody`） | FilterPolicy の `key` の配列に全 prefix が `{"prefix": …}` である・scope が一致 |
 | `aws-ecs-old` | `profile`・`region`・`cluster`・`service`・任意で `task_definition`（`family:revision` か ARN。空なら未確認（対象が未確定）） | PRIMARY がそのタスク定義・PRIMARY 以外の runningCount が 0・rolloutState が COMPLETED |
 | `record` | `file`（絶対パス）・`env`・`ref` か `sha`・任意で `expect_count`（既定 1） | 下の書式の行のうち、env と ref が一致する最新の行の count が期待と同じ |
-| `contract-version` | `repo`・`workflow`・`commit`（40 桁）・`package`・`consumer_repo`・`consumer_ref` か `consumer_sha`・`consumer_lockfile` | commit の発行の run が success で、log の `Publishing <版>` 以上を、消費側の lockfile の importers がすべて使う（行に `@scope/name` があれば `package` と同じ行だけを数える。版が 1 つに決まらなければ未確認） |
+| `contract-version` | `repo`・`workflow`・`commit`（40 桁）・`package`・`consumer_repo`・`consumer_ref` か `consumer_sha`・`consumer_lockfile` | commit の発行の run が success で、log の `Publishing <版>` 以上を、消費側の lockfile の importers がすべて使う（log の本文（ジョブ名・ステップ名を除く）に `@scope/name` があれば、`package` と同じ行だけを数える。版が 1 つに決まらなければ未確認） |
 
 例（値は偽の値。テストがこの例をそのまま読ませる）:
 
