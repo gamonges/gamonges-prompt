@@ -27,7 +27,7 @@ python3 ~/.claude/scripts/evidence-report.py append --skill <名前> \
   [--claim "<照合度ラベル> <主な主張>"]… [--unverified "<未確認のこと>"]… \
   [--title "<題名>"] [--plan <対象の計画> [--plan-hash <控えた hash>]] [--run <実行 ID>] [--verdict <判定>]
 python3 ~/.claude/scripts/evidence-report.py append --skill ask|design --value-contract <tmp/research.md か tmp/plan.md> …  # ask・design は必須
-python3 ~/.claude/scripts/evidence-report.py append --skill verify --head <SHA> --range <k> --range-hash <h> --verdict PASS|FAIL [--delegated <コマンド>]… …  # 段 P
+python3 ~/.claude/scripts/evidence-report.py append --skill verify --head <SHA> --range <k> --range-hash <h> --verdict PASS|FAIL [--delegated <コマンド>]… [--env-failure <コマンド>]… …  # 段 P
 python3 ~/.claude/scripts/evidence-report.py append --skill review --head <レビューした HEAD> …  # review（今の HEAD と違えば rc=4）
 python3 ~/.claude/scripts/evidence-report.py run-id                    # 実行 ID（32 桁）
 python3 ~/.claude/scripts/evidence-report.py hash --plan <計画>         # 計画の内容の sha256
@@ -84,6 +84,7 @@ grill だけは、append の rc が 0 以外（スクリプトが無い・古い
 | 対象の計画 | 計画のパスと内容の sha256 | review-plan・plan-lgtm・fix-lgtm-implement |
 | 判定 | review-plan・plan-lgtm・fix-lgtm-implement は `LGTM`／`要修正`／`要再設計`。verify は `PASS`／`FAIL` | 同左と verify |
 | HEAD・確かめた範囲 | 検証した SHA と、確かめた節 1〜k の本文の sha256（CLI が自動で書く） | verify |
+| 環境の失敗 | 検証用の環境の不足（DB・設定）で落ちたコマンド（`--env-failure`。FAIL の節だけ・同じ呼び出しの `--cmd` のどれかで、実測が期待と違うもの）。製品の欠陥の FAIL と分けて数えるための内訳で、判定と期待には使わない | verify（FAIL で、使ったときだけ） |
 | コマンド | 回したコマンドと終了コード。回さなかった工程は「なし」 | すべて |
 | 主張 | 主な主張に照合度ラベルを付ける（下の 4 つ） | すべて |
 | 未確認 | 確かめていないこと。無ければ「なし」 | すべて |
@@ -97,7 +98,7 @@ grill だけは、append の rc が 0 以外（スクリプトが無い・古い
 | `[subagent]` | サブエージェントの報告で、親は照合していない |
 | `[推測]` | 確認した事実からの推論 |
 
-implement と fix-lgtm-implement の `--cmd` には、**固定の SHA で再現できるコマンド**（テスト・lint など）だけを書く。tmp/ に依存する確認や、実行する環境で結果が変わる検査（install の状態を見る検査など）は主張に書く（段 P の検証役が新しい worktree で回すため）。
+implement と fix-lgtm-implement の `--cmd` には、**固定の SHA で再現できるコマンド**（テスト・lint など）だけを書く。tmp/ に依存する確認や、実行する環境で結果が変わる検査（install の状態を見る検査など）は主張に書く（段 P の検証役が新しい worktree で回すため）。`<変更 54 ファイル>`・`<…>` のような未展開のプレースホルダのまま書かない（段 P が回せない。append は引用の外の `<…>`・`<...>`・ASCII 以外を含む `<…>` を rc=2 で拒む）。
 
 **証拠に数えないもの**: ファイルの更新時刻（mtime）・自己申告・キャッシュされた出力・「compile が通った」とだけ書いた文。パスだけを書いて「ファイルがある＝通った」にしない（だからコマンドと終了コードを書く）。
 
@@ -146,7 +147,7 @@ branch: <ブランチ>
 4. 検証役は、最初に `range --file <元の報告ファイルの絶対パス>` で今の節の数 k と hash を取って控え、元の報告ファイルを読むだけで、節 1〜k の **implement と fix-lgtm-implement の節**に書いてあるコマンドを、書いてあるとおりの文字列で自分の worktree で回す（review・ask・design のコマンドは tmp/ や調査の文脈に依存し、新しい worktree で再現できないので求めない。回したければ回してよい）。結果は `append --file <元の報告ファイルの絶対パス> --skill verify --head <SHA> --range <k> --range-hash <控えた hash> --verdict PASS|FAIL --cmd … --rc …` で書く
    - **CI に委ねるコマンドは回さない**: `range` の直後に `ci-delegated --file <元の報告ファイルの絶対パス> --range <k> --range-hash <控えた hash>` を回し、出たコマンド（今は standandforce/dresscode-backend の v2 の `pnpm run typecheck` の形だけ。backend はローカルで型検査を流さない決まりで、Claude Code では create-pr 後の hook と、hook を経る `gh pr ready` の gate が回し、Ready の後は CI が回す。Codex で作った PR・GitHub の画面から Ready にした PR では、Ready の後の CI まで型検査が走らないことがある）は回さず、append の `--delegated "<コマンド>"` に書く（節の「CI に委ねた」欄になる。未確認には書かない。書けば rc=2）。回すものの集合はそれを除いたもの。回すものが 0 件なら `--no-cmd --delegated …` で書ける。`--delegated` は、範囲の implement・fix-lgtm-implement に記録があり、委ねる repo の委ねる形で、`--cmd` に無いものだけ（外れれば rc=2）。`ci-delegated` は範囲の hash が控えと違えば rc=4
    - CLI は、cwd の HEAD が `--head` と同じか・追跡しているファイルに変更が無いか・節 1〜k の hash が控えと同じか（検証役が読んだ後の差し替え）を確かめる。どれかが違えば rc=4
-   - PASS は、回した各コマンドの終了コードが、範囲の中で同じコマンドに記録された終了コード（同じコマンドが複数あれば最後の記録。記録の無いコマンドは 0）と一致するときだけ書ける（たとえば「該当なし」の rc=1 を記録した検索は、rc=1 で回せば合格）。委ねたコマンドは PASS・FAIL の対象外。コマンドを 1 つも回さない PASS（`--no-cmd`）は、CI に委ねたもの（`--delegated`）しか無いときだけ書ける
+   - PASS は、回した各コマンドの終了コードが、範囲の implement・fix-lgtm-implement の節で同じコマンドに記録された終了コード（同じコマンドが複数あれば最後の記録。記録の無いコマンドは 0。verify・ask・design・review の節の記録は期待にしない。前の段 P の FAIL が次の段 P の期待にならないため）と一致するときだけ書ける（たとえば「該当なし」の rc=1 を記録した検索は、rc=1 で回せば合格）。委ねたコマンドは PASS・FAIL の対象外。コマンドを 1 つも回さない PASS（`--no-cmd`）は、CI に委ねたもの（`--delegated`）しか無いときだけ書ける
    - k より後に足された節は範囲に入らず、`check --verify` が「段 P の後に証拠が足された」で止める
    - 検証役が報告したら、Orca なら `worker-spec.py verify-cleanup` で検証役の worktree をプロセスごと片付ける（`./worker-launch.md` の 5）
 5. 書いた側で `check --verify` が rc=0 なら PR に進む。`check --verify` は最後の verify の節で判定し、範囲の implement・fix-lgtm-implement のコマンドがすべて verify で回されているかも見る（`--verify-pr` も同じ）。回していないもののうち、CI に委ねる形で最後の verify が「CI に委ねた」に記録したものだけは欠けに数えず、stderr に `注記: CI に委ねて段 P で回していない: <コマンド>` を出す（stdout は `欠け:` の行だけのまま）。委ねるかは報告ファイルの repo の origin の `owner/repo` とコマンドの形で毎回決める。ほかの repo・ほかの形・委ねた記録の無いものは今までどおり欠け。FAIL・欠けなら書いた側に戻す。段 P の後にコミットしたり節を足したりしたら、段 P をやり直す（`check --verify` が HEAD の違いと範囲の後の節で止める）。PR の後の工程の前提は `check --verify-pr`（`worker-spec.py` の PR の後の `spec` と `launch-check` が呼ぶ）で、最後の verify が PASS・範囲が崩れていない・範囲と verify の間に節が無いことに加え、verify の後の最初の節が無ければ HEAD が同じ、review ならその節の HEAD（review が `--head` で記録した版）が verify の HEAD と同じで verify の HEAD が今の HEAD の祖先、それ以外なら欠け（2 巡目以降は fix で HEAD が進むので `--verify` は使えない。review の HEAD を見るのは、段 P の後・PR の後の review の前のコミットを、祖先の判定だけでは PR の後の直しと区別できないため。HEAD の無い・違う review の節なら段 P を今の HEAD でやり直す）

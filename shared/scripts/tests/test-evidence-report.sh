@@ -1026,6 +1026,91 @@ run_fix() {
     assert_has "verify 最後の記録 理由の語" "$ERR" "期待 0"
     er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 --claim "[Read] x" --unverified なし
     assert_rc "verify 最後の記録どおりの 0 で PASS rc=0" 0
+    # 前の段 P の FAIL（環境の不足で rc=1）は次の段 P の期待にならない。期待は implement 系の記録だけ
+    new_repo || return
+    er append --skill implement --artifact a.txt --cmd "bash t.sh" --rc 0 --claim "[Read] x" --unverified なし
+    HD="$(git rev-parse HEAD)"; rng tmp/report.md
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict FAIL --cmd "bash t.sh" --rc 1 --claim "[Read] 検証用の DB に表が無い" --unverified なし
+    assert_rc "verify 環境の不足の FAIL を書ける rc=0" 0
+    rng tmp/report.md
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 --claim "[Read] x" --unverified なし
+    assert_rc "verify 前の段 P の FAIL は期待にならず、implement の記録どおりの 0 で PASS rc=0" 0
+    er check --verify
+    assert_rc "check --verify 前の FAIL の後の PASS rc=0" 0
+    # ask・design・review の記録も期待にしない（段 P が回す集合と同じ implement 系だけ）
+    new_repo || return
+    er append --skill implement --artifact a.txt --cmd "bash t.sh" --rc 0 --claim "[Read] x" --unverified なし
+    er append --skill review --artifact a.txt --cmd "rg x" --rc 1 --claim "[Read] x" --unverified なし
+    HD="$(git rev-parse HEAD)"; rng tmp/report.md
+    cp tmp/report.md "$BASE/a2.before"
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 --cmd "rg x" --rc 1 --claim "[Read] x" --unverified なし
+    assert_rc "verify review の記録（rc=1）は期待にならない rc=2" 2
+    assert_has "verify review の記録は期待にならない 理由の語" "$ERR" "期待 0 と違う（rg x）"
+    assert_same_file "verify review の記録は期待にならない ファイル不変" "$BASE/a2.before" tmp/report.md
+
+    # ---------------------------------------------------- 未展開のプレースホルダ（R-14 B）
+    new_repo || return
+    ok_append implement
+    cp tmp/report.md "$BASE/ph.before"
+    local ph
+    for ph in "pnpm vitest run <変更 54 ファイル>" "rg x <…>" "rg x <...>"; do
+        er append --skill implement --artifact a.txt --cmd "$ph" --rc 0 --claim "[Read] x" --unverified なし
+        assert_rc "プレースホルダ ${ph} rc=2" 2
+        assert_has "プレースホルダ ${ph} 理由の語" "$ERR" "未展開のプレースホルダ"
+        assert_same_file "プレースホルダ ${ph} ファイル不変" "$BASE/ph.before" tmp/report.md
+    done
+    HD="$(git rev-parse HEAD)"; rng tmp/report.md
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "echo ok" --rc 0 --delegated "pnpm run typecheck <…>" --claim "[Read] x" --unverified なし
+    assert_rc "プレースホルダ --delegated rc=2" 2
+    assert_has "プレースホルダ --delegated 理由の語" "$ERR" "未展開のプレースホルダ"
+    assert_same_file "プレースホルダ --delegated ファイル不変" "$BASE/ph.before" tmp/report.md
+    # 展開済みの正当な書き方は通す（リダイレクト・プロセス置換・引用の中の検索の文字列）
+    er append --skill implement --artifact a.txt --cmd "bash t.sh 2>&1" --rc 0 --cmd "diff <(ls a) <(ls b)" --rc 0 \
+        --cmd "rg 'Array<string>'" --rc 0 --cmd "rg -n '<!-- BEGIN gamonges-prompt: skills 共通規約 -->' x" --rc 0 \
+        --cmd 'rg -n "<!-- 日本語 -->" x' --rc 0 --claim "[Read] x" --unverified なし
+    assert_rc "プレースホルダ 展開済みの書き方は通す rc=0" 0
+    T="$(cat tmp/report.md)"
+    assert_has "プレースホルダ 2>&1 をそのまま書く" "$T" '`bash t.sh 2>&1` → 終了コード 0'
+    assert_has "プレースホルダ プロセス置換をそのまま書く" "$T" '`diff <(ls a) <(ls b)` → 終了コード 0'
+    assert_has "プレースホルダ 引用の中の日本語をそのまま書く" "$T" "\`rg -n '<!-- BEGIN gamonges-prompt: skills 共通規約 -->' x\` → 終了コード 0"
+
+    # ---------------------------------------------------- 環境の失敗の欄（R-14 C）
+    new_repo || return
+    er append --skill implement --artifact a.txt --cmd "bash t.sh" --rc 0 --cmd "bash u.sh" --rc 0 --claim "[Read] x" --unverified なし
+    HD="$(git rev-parse HEAD)"; rng tmp/report.md
+    cp tmp/report.md "$BASE/ef.before"
+    er append --skill implement --artifact a.txt --cmd "bash t.sh" --rc 1 --env-failure "bash t.sh" --claim "[Read] x" --unverified なし
+    assert_rc "環境の失敗 implement で rc=2" 2
+    assert_has "環境の失敗 implement 理由の語" "$ERR" "--env-failure は verify の節だけ"
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict PASS --cmd "bash t.sh" --rc 0 --cmd "bash u.sh" --rc 0 --env-failure "bash t.sh" --claim "[Read] x" --unverified なし
+    assert_rc "環境の失敗 PASS と併用 rc=2" 2
+    assert_has "環境の失敗 PASS と併用 理由の語" "$ERR" "--env-failure は FAIL の節だけ"
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict FAIL --cmd "bash u.sh" --rc 1 --env-failure "bash t.sh" --claim "[Read] x" --unverified なし
+    assert_rc "環境の失敗 --cmd に無い rc=2" 2
+    assert_has "環境の失敗 --cmd に無い 理由の語" "$ERR" "--env-failure が --cmd に無い"
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict FAIL --cmd "bash t.sh" --rc 0 --cmd "bash u.sh" --rc 1 --env-failure "bash t.sh" --claim "[Read] x" --unverified なし
+    assert_rc "環境の失敗 実測が期待どおりのコマンド rc=2" 2
+    assert_has "環境の失敗 実測が期待どおり 理由の語" "$ERR" "期待と違う終了コードのコマンドだけ"
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict FAIL --cmd "bash u.sh" --rc 1 --env-failure " " --claim "[Read] x" --unverified なし
+    assert_rc "環境の失敗 空の値 rc=2" 2
+    assert_has "環境の失敗 空の値 理由の語" "$ERR" "--env-failure が空"
+    assert_same_file "環境の失敗 拒否はファイル不変" "$BASE/ef.before" tmp/report.md
+    # 成功と失敗が混ざった FAIL: 落ちたコマンドだけを書ける。同じ値を 2 回渡しても項目は 1 つ
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict FAIL --cmd "bash t.sh" --rc 0 --cmd "bash u.sh" --rc 1 \
+        --env-failure "bash u.sh" --env-failure "bash u.sh" --claim "[Read] 検証用の DB に表が無い" --unverified なし
+    assert_rc "環境の失敗 FAIL で落ちたコマンド rc=0" 0
+    T="$(sed -n '/^## verify/,$p' tmp/report.md)"
+    assert_has "環境の失敗 欄が出る" "$T" "- 環境の失敗:"
+    assert_has "環境の失敗 落ちたコマンドの項目" "$T" '  - `bash u.sh`'
+    if [[ "$(grep -c '^  - `bash u.sh`$' <<<"$T")" == 1 ]]; then pass "環境の失敗 重複は 1 つ"; else fail "環境の失敗 項目の数: $(grep -c '^  - `bash u.sh`$' <<<"$T")"; fi
+    assert_not_has "環境の失敗 成功したコマンドは入らない" "$T" '  - `bash t.sh`'$'\n'
+    # 同じコマンドを 2 回回し、1 回だけ期待と違った（環境の不足で 1 回落ちた）なら書ける
+    rng tmp/report.md
+    er append --skill verify --head "$HD" --range "$RK" --range-hash "$RH" --verdict FAIL --cmd "bash t.sh" --rc 0 --cmd "bash t.sh" --rc 1 \
+        --env-failure "bash t.sh" --claim "[Read] 2 回目だけ落ちた" --unverified なし
+    assert_rc "環境の失敗 同じコマンドの 1 回だけ期待と違う rc=0" 0
+    er check
+    assert_rc "環境の失敗 欄つきの節で check rc=0" 0
 
     # ---------------------------------------------------- 節 0 個の --verify（ステップ 4）
     new_repo || return
@@ -1369,6 +1454,10 @@ ci_delegated_wiring() {
     assert_not_has "依頼文が未確認に委ねた記録を書かせない" "$fence" "--unverified \"CI に委ねた"
     assert_not_has "依頼文に旧文「すべて回した」が残っていない" "$fence" "ですべて回した（回せないものは FAIL"
     assert_has "依頼文の PASS は回したコマンドだけ" "$fence" "PASS は、回したすべてのコマンドの終了コード"
+    # 期待は implement 系の記録だけ（前の段 P の FAIL を期待にしない）。CLI だけ直すと検証役が依頼文どおり FAIL を選ぶ
+    assert_has "依頼文の期待は implement 系の記録" "$fence" "implement・fix-lgtm-implement の節に記録された終了コード"
+    assert_has "依頼文の期待に前の段 P の結果を使わない" "$fence" "前の段 P の verify の節の結果は期待にしない"
+    assert_has "依頼文の append が --env-failure を書く" "$fence" "--env-failure \"<環境の不足で落ちたコマンド>\""
     # 段 P の依頼文の見分け（worker-spec.py の VERIFY_HEAD）は ## 目標 の 1 文目の接頭部で行う。置換子を埋めた依頼文に当てる
     local got
     got="$("$PY" - "$REPO_ROOT/shared/scripts/worker-spec.py" "$vr" <<'PYEOF'
