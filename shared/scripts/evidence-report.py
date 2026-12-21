@@ -332,6 +332,9 @@ CMD_ITEM = re.compile(r"^`(.*)` → 終了コード (-?\d+)$")
 # 外から変える口（設定ファイル・環境変数）は置かない（段 P の照合を弱める口を増やさない）
 CI_DELEGATED = {"standandforce/dresscode-backend": "v2"}
 DELEGATED_FIELD = "CI に委ねた"
+# verify の FAIL のうち、検証用の環境の不足（DB・設定）で落ちたコマンド。製品の欠陥の FAIL と分けて数えるための内訳で、
+# 判定（PASS・FAIL）と期待の計算には使わない
+ENV_FAILURE_FIELD = "環境の失敗"
 # 許す語は委ねる先（CI・hook）が回すときの語に限る。同名の別スクリプト・委ねる先が付けない環境変数は、委ねる先と
 # 違うものを回しうる。heavy-task-lock.sh は backend の v2 の script なので、cd v2 の後だけ
 HEAVY_LOCK = "~/.claude/scripts/heavy-lock.sh"
@@ -407,9 +410,19 @@ def delegated_of(sec):
     return out
 
 
+# 段 P が回すコマンドと、verify の PASS の期待を取る節。同じ集合にする（回す対象と期待の出どころがずれると、
+# 回さない節の記録が期待になる）。verify の節は段 P の結果で、期待にしない（環境の不足の FAIL が次の期待になるため）
+STAGE_P_SKILLS = ("implement", "fix-lgtm-implement")
+
+
 def stage_p_cmds(sections):
     """段 P が回す対象の implement・fix-lgtm-implement のコマンド（重複を除いて出現順）"""
-    return list(dict.fromkeys(c for sk, c, _ in recorded_cmds(sections) if sk in ("implement", "fix-lgtm-implement")))
+    return list(dict.fromkeys(c for sk, c, _ in recorded_cmds(sections) if sk in STAGE_P_SKILLS))
+
+
+def expected_rcs(sections):
+    """段 P の期待の終了コード {コマンド: 終了コード}。implement 系の節だけで、同じコマンドは最後の記録"""
+    return {c: r for sk, c, r in recorded_cmds(sections) if sk in STAGE_P_SKILLS}
 
 
 def recorded_cmds(sections):
@@ -433,6 +446,29 @@ def find_review_plan(sections, run):
 
 # ============================================================ append
 
+# 未展開のプレースホルダ: <…>・<...>・ASCII 以外を含む <…>。2>&1・<(cmd)・Array<string> は通す。
+# 引用の中は検索の文字列（展開済みのリテラル）とみなして見ない。引用の中に置いた未展開は見逃す。
+# 改行・|・;・& をまたぐ <…> と、`< 入力 > 出力` の形（< の直後か > の直前が空白で、> の後に出力先がある）は
+# リダイレクトとみなす。出力先の無い `< パス >` と、空白なしの `<資料.txt>out` は未展開として拒む
+PLACEHOLDER = re.compile(r"<[^<>\n|;&]*(?:…|\.\.\.|[^\x00-\x7f])[^<>\n|;&]*>")
+REDIRECT_TARGET = re.compile(r"\s*[^\s<>|;&]")
+QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+
+def has_placeholder(cmd):
+    s = QUOTED.sub("''", cmd)
+    for m in PLACEHOLDER.finditer(s):
+        t = m.group(0)
+        spaced = t[1].isspace() or t[-2].isspace()
+        if not (spaced and REDIRECT_TARGET.match(s, m.end())):
+            return True
+    return False
+
+
+def reject_placeholder(cmd):
+    if has_placeholder(cmd):
+        die(2, "引数: 未展開のプレースホルダがある（段 P が回せない。展開したコマンドを書く）（{}）".format(norm_cmd(cmd)))
+
 
 def validate_append(a, root):
     skill = a.skill
@@ -452,6 +488,7 @@ def validate_append(a, root):
     for c in a.cmd:
         if not clean(c):
             die(2, "引数: --cmd が空")
+        reject_placeholder(c)
     # 節に書くときに改行は空白に潰れる。潰れて委ねる形になると、別のコマンド列が段 P で回されずに CI に委ねられる
     workdir = delegable(root) if any(re.search(r"[\r\n]", c) for c in a.cmd + a.delegated) else None
     for c in a.cmd + a.delegated:
@@ -490,6 +527,14 @@ def validate_append(a, root):
     for c in a.delegated:
         if not clean(c):
             die(2, "引数: --delegated が空")
+        reject_placeholder(c)
+    if a.env_failure and skill != "verify":
+        die(2, "引数: --env-failure は verify の節だけが持つ")
+    for c in a.env_failure:
+        if not clean(c):
+            die(2, "引数: --env-failure が空")
+    if a.env_failure and a.verdict != "FAIL":
+        die(2, "引数: --env-failure は FAIL の節だけ（環境の不足で落ちたコマンドを書く）")
     if skill == "verify":
         if a.no_cmd and not a.delegated:
             die(2, "引数: verify は書いてあるコマンドを回した結果を書く。CI に委ねたもの（--delegated）が無ければ --no-cmd は使えない")
@@ -595,6 +640,9 @@ def build_section(a, arts, rcs, plan, sections):
     if a.delegated:
         out.append("- {}:".format(DELEGATED_FIELD))
         out.extend("  - `{}`".format(c) for c in dict.fromkeys(norm_cmd(c) for c in a.delegated))
+    if a.env_failure:
+        out.append("- {}:".format(ENV_FAILURE_FIELD))
+        out.extend("  - `{}`".format(c) for c in dict.fromkeys(norm_cmd(c) for c in a.env_failure))
     claims = [clean(c) for c in a.claim if clean(c) != "なし"]
     if claims:
         out.append("- 主張:")
@@ -661,9 +709,16 @@ def cmd_append(a):
                         die(2, "引数: --delegated は CI に委ねる repo の委ねる形だけ（ci-delegated が出すもの）（{}）".format(d))
                     if d in ran:
                         die(2, "引数: --delegated と --cmd の両方にある（回したなら --cmd だけに書く）（{}）".format(d))
-            expect = {}
-            for _, c, r in recorded_cmds(sections[:k]):
-                expect[c] = r  # 同じコマンドが複数回あれば最後の記録
+            expect = expected_rcs(sections[:k])
+            if a.env_failure:
+                got = {}
+                for c, r in zip(a.cmd, rcs):
+                    got.setdefault(norm_cmd(c), []).append(r)
+                for e in (norm_cmd(c) for c in a.env_failure):
+                    if e not in got:
+                        die(2, "引数: --env-failure が --cmd に無い（回して落ちたコマンドだけを書く）（{}）".format(e))
+                    if all(r == expect.get(e, 0) for r in got[e]):
+                        die(2, "引数: --env-failure は期待と違う終了コードのコマンドだけ（{}）".format(e))
             if a.verdict == "PASS":
                 for c, r in zip(a.cmd, rcs):
                     e = expect.get(norm_cmd(c), 0)
@@ -778,7 +833,16 @@ def range_problems(sections, v, root):
     recorded = set(delegated_of(last))
     delegated = [c for c in missing if c in recorded and ci_delegated(c, workdir)]
     missing = [c for c in missing if c not in delegated]
-    return k, ["段 P で回していないコマンドがある（{}）".format("、".join(missing))] if missing else [], delegated
+    problems = ["段 P で回していないコマンドがある（{}）".format("、".join(missing))] if missing else []
+    # append の照合を通っていない PASS（旧版の CLI・手で書いた節）もここで止める。期待は append と同じ
+    # （implement 系の最後の記録、無ければ 0）。旧版の規則でだけ通る報告は、段 P のやり直しを求める側に倒す
+    if last["fields"].get("判定", {}).get("value") == "PASS":
+        expect = expected_rcs(sections[:k])
+        wrong = ["{}: {}、期待 {}".format(c, r, expect.get(c, 0))
+                 for _, c, r in recorded_cmds([last]) if r != expect.get(c, 0)]
+        if wrong:
+            problems.append("段 P の PASS の終了コードが期待と違う（{}）。段 P をやり直す".format("／".join(wrong)))
+    return k, problems, delegated
 
 
 def verify_pr_problems(sections, root):
@@ -1088,6 +1152,7 @@ def main(argv):
     ap.add_argument("--range-hash")
     ap.add_argument("--value-contract")
     ap.add_argument("--delegated", action="append", default=[])
+    ap.add_argument("--env-failure", action="append", default=[])
 
     cp = sub.add_parser("check")
     common(cp)
