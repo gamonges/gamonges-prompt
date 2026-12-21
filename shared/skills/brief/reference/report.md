@@ -98,7 +98,7 @@ grill だけは、append の rc が 0 以外（スクリプトが無い・古い
 | `[subagent]` | サブエージェントの報告で、親は照合していない |
 | `[推測]` | 確認した事実からの推論 |
 
-implement と fix-lgtm-implement の `--cmd` には、**固定の SHA で再現できるコマンド**（テスト・lint など）だけを書く。tmp/ に依存する確認や、実行する環境で結果が変わる検査（install の状態を見る検査など）は主張に書く（段 P の検証役が新しい worktree で回すため）。`<変更 54 ファイル>`・`<…>` のような未展開のプレースホルダのまま書かない（段 P が回せない。append は引用の外の `<…>`・`<...>`・ASCII 以外を含む `<…>` を rc=2 で拒む）。
+implement と fix-lgtm-implement の `--cmd` には、**固定の SHA で再現できるコマンド**（テスト・lint など）だけを書く。tmp/ に依存する確認や、実行する環境で結果が変わる検査（install の状態を見る検査など）は主張に書く（段 P の検証役が新しい worktree で回すため）。`<変更 54 ファイル>`・`<…>` のような未展開のプレースホルダのまま書かない（段 P が回せない。append は引用の外の `<…>`・`<...>`・ASCII 以外を含む `<…>` を rc=2 で拒む。`sort < 資料.txt > out.txt` のように空白で区切られて `>` の後に出力先があるものと、`|`・`;`・`&`・改行をまたぐものはリダイレクトとみなして通す。出力先の無い `< パス >` は拒む）。
 
 **証拠に数えないもの**: ファイルの更新時刻（mtime）・自己申告・キャッシュされた出力・「compile が通った」とだけ書いた文。パスだけを書いて「ファイルがある＝通った」にしない（だからコマンドと終了コードを書く）。
 
@@ -150,7 +150,7 @@ branch: <ブランチ>
    - PASS は、回した各コマンドの終了コードが、範囲の implement・fix-lgtm-implement の節で同じコマンドに記録された終了コード（同じコマンドが複数あれば最後の記録。記録の無いコマンドは 0。verify・ask・design・review の節の記録は期待にしない。前の段 P の FAIL が次の段 P の期待にならないため）と一致するときだけ書ける（たとえば「該当なし」の rc=1 を記録した検索は、rc=1 で回せば合格）。委ねたコマンドは PASS・FAIL の対象外。コマンドを 1 つも回さない PASS（`--no-cmd`）は、CI に委ねたもの（`--delegated`）しか無いときだけ書ける
    - k より後に足された節は範囲に入らず、`check --verify` が「段 P の後に証拠が足された」で止める
    - 検証役が報告したら、Orca なら `worker-spec.py verify-cleanup` で検証役の worktree をプロセスごと片付ける（`./worker-launch.md` の 5）
-5. 書いた側で `check --verify` が rc=0 なら PR に進む。`check --verify` は最後の verify の節で判定し、範囲の implement・fix-lgtm-implement のコマンドがすべて verify で回されているかも見る（`--verify-pr` も同じ）。回していないもののうち、CI に委ねる形で最後の verify が「CI に委ねた」に記録したものだけは欠けに数えず、stderr に `注記: CI に委ねて段 P で回していない: <コマンド>` を出す（stdout は `欠け:` の行だけのまま）。委ねるかは報告ファイルの repo の origin の `owner/repo` とコマンドの形で毎回決める。ほかの repo・ほかの形・委ねた記録の無いものは今までどおり欠け。FAIL・欠けなら書いた側に戻す。段 P の後にコミットしたり節を足したりしたら、段 P をやり直す（`check --verify` が HEAD の違いと範囲の後の節で止める）。PR の後の工程の前提は `check --verify-pr`（`worker-spec.py` の PR の後の `spec` と `launch-check` が呼ぶ）で、最後の verify が PASS・範囲が崩れていない・範囲と verify の間に節が無いことに加え、verify の後の最初の節が無ければ HEAD が同じ、review ならその節の HEAD（review が `--head` で記録した版）が verify の HEAD と同じで verify の HEAD が今の HEAD の祖先、それ以外なら欠け（2 巡目以降は fix で HEAD が進むので `--verify` は使えない。review の HEAD を見るのは、段 P の後・PR の後の review の前のコミットを、祖先の判定だけでは PR の後の直しと区別できないため。HEAD の無い・違う review の節なら段 P を今の HEAD でやり直す）
+5. 書いた側で `check --verify` が rc=0 なら PR に進む。`check --verify` は最後の verify の節で判定し、範囲の implement・fix-lgtm-implement のコマンドがすべて verify で回されているかも見る（`--verify-pr` も同じ）。PASS の節の各コマンドの終了コードも、手順 4 の PASS の期待（範囲の implement・fix-lgtm-implement の記録、無ければ 0）と照らし直す（append の照合を通っていない旧版の CLI や手で書いた節の PASS も止める。旧版の規則でだけ通る報告は段 P をやり直す）。回していないもののうち、CI に委ねる形で最後の verify が「CI に委ねた」に記録したものだけは欠けに数えず、stderr に `注記: CI に委ねて段 P で回していない: <コマンド>` を出す（stdout は `欠け:` の行だけのまま）。委ねるかは報告ファイルの repo の origin の `owner/repo` とコマンドの形で毎回決める。ほかの repo・ほかの形・委ねた記録の無いものは今までどおり欠け。FAIL・欠けなら書いた側に戻す。段 P の後にコミットしたり節を足したりしたら、段 P をやり直す（`check --verify` が HEAD の違いと範囲の後の節で止める）。PR の後の工程の前提は `check --verify-pr`（`worker-spec.py` の PR の後の `spec` と `launch-check` が呼ぶ）で、最後の verify が PASS・範囲が崩れていない・範囲と verify の間に節が無いことに加え、verify の後の最初の節が無ければ HEAD が同じ、review ならその節の HEAD（review が `--head` で記録した版）が verify の HEAD と同じで verify の HEAD が今の HEAD の祖先、それ以外なら欠け（2 巡目以降は fix で HEAD が進むので `--verify` は使えない。review の HEAD を見るのは、段 P の後・PR の後の review の前のコミットを、祖先の判定だけでは PR の後の直しと区別できないため。HEAD の無い・違う review の節なら段 P を今の HEAD でやり直す）
 
 ## この欄が保証する範囲
 

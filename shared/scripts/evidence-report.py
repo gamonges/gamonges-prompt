@@ -447,13 +447,27 @@ def find_review_plan(sections, run):
 # ============================================================ append
 
 # 未展開のプレースホルダ: <…>・<...>・ASCII 以外を含む <…>。2>&1・<(cmd)・Array<string> は通す。
-# 引用の中は検索の文字列（展開済みのリテラル）とみなして見ない。引用の中に置いた未展開は見逃す
-PLACEHOLDER = re.compile(r"<[^<>]*(?:…|\.\.\.|[^\x00-\x7f])[^<>]*>")
+# 引用の中は検索の文字列（展開済みのリテラル）とみなして見ない。引用の中に置いた未展開は見逃す。
+# 改行・|・;・& をまたぐ <…> と、`< 入力 > 出力` の形（< の直後か > の直前が空白で、> の後に出力先がある）は
+# リダイレクトとみなす。出力先の無い `< パス >` と、空白なしの `<資料.txt>out` は未展開として拒む
+PLACEHOLDER = re.compile(r"<[^<>\n|;&]*(?:…|\.\.\.|[^\x00-\x7f])[^<>\n|;&]*>")
+REDIRECT_TARGET = re.compile(r"\s*[^\s<>|;&]")
 QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
 
 
 def has_placeholder(cmd):
-    return PLACEHOLDER.search(QUOTED.sub("''", cmd)) is not None
+    s = QUOTED.sub("''", cmd)
+    for m in PLACEHOLDER.finditer(s):
+        t = m.group(0)
+        spaced = t[1].isspace() or t[-2].isspace()
+        if not (spaced and REDIRECT_TARGET.match(s, m.end())):
+            return True
+    return False
+
+
+def reject_placeholder(cmd):
+    if has_placeholder(cmd):
+        die(2, "引数: 未展開のプレースホルダがある（段 P が回せない。展開したコマンドを書く）（{}）".format(norm_cmd(cmd)))
 
 
 def validate_append(a, root):
@@ -474,8 +488,7 @@ def validate_append(a, root):
     for c in a.cmd:
         if not clean(c):
             die(2, "引数: --cmd が空")
-        if has_placeholder(c):
-            die(2, "引数: 未展開のプレースホルダがある（段 P が回せない。展開したコマンドを書く）（{}）".format(norm_cmd(c)))
+        reject_placeholder(c)
     # 節に書くときに改行は空白に潰れる。潰れて委ねる形になると、別のコマンド列が段 P で回されずに CI に委ねられる
     workdir = delegable(root) if any(re.search(r"[\r\n]", c) for c in a.cmd + a.delegated) else None
     for c in a.cmd + a.delegated:
@@ -514,8 +527,7 @@ def validate_append(a, root):
     for c in a.delegated:
         if not clean(c):
             die(2, "引数: --delegated が空")
-        if has_placeholder(c):
-            die(2, "引数: 未展開のプレースホルダがある（段 P が回せない。展開したコマンドを書く）（{}）".format(norm_cmd(c)))
+        reject_placeholder(c)
     if a.env_failure and skill != "verify":
         die(2, "引数: --env-failure は verify の節だけが持つ")
     for c in a.env_failure:
@@ -821,7 +833,16 @@ def range_problems(sections, v, root):
     recorded = set(delegated_of(last))
     delegated = [c for c in missing if c in recorded and ci_delegated(c, workdir)]
     missing = [c for c in missing if c not in delegated]
-    return k, ["段 P で回していないコマンドがある（{}）".format("、".join(missing))] if missing else [], delegated
+    problems = ["段 P で回していないコマンドがある（{}）".format("、".join(missing))] if missing else []
+    # append の照合を通っていない PASS（旧版の CLI・手で書いた節）もここで止める。期待は append と同じ
+    # （implement 系の最後の記録、無ければ 0）。旧版の規則でだけ通る報告は、段 P のやり直しを求める側に倒す
+    if last["fields"].get("判定", {}).get("value") == "PASS":
+        expect = expected_rcs(sections[:k])
+        wrong = ["{}: {}、期待 {}".format(c, r, expect.get(c, 0))
+                 for _, c, r in recorded_cmds([last]) if r != expect.get(c, 0)]
+        if wrong:
+            problems.append("段 P の PASS の終了コードが期待と違う（{}）。段 P をやり直す".format("／".join(wrong)))
+    return k, problems, delegated
 
 
 def verify_pr_problems(sections, root):
