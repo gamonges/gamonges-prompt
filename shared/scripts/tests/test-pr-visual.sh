@@ -1304,7 +1304,7 @@ def t_states():
             ("始まりから届かない状態", lambda d: st(d)["moves"].pop() and None, "states[0].nodes[3]", "届かない"),
             ("新規・既存を書いた", lambda d: st(d)["nodes"][0].update(kind="new"), "states[0].nodes[0]", "知らない"), ("facts に渡していないファイル", lambda d: st(d).update(files=["src/api/import/route.ts"]), "states[0].files[0]", "--state-file"),
             ("前の形の edges", lambda d: st(d).update(edges=[]), "states[0]", "知らない"),
-            ("消えるから出る行", lambda d: st(d)["moves"][1].update({"from": "gone"}), "states[0].moves[1].from", "create"), ("作るへ向かう行", lambda d: st(d)["moves"][1].update(to="create"), "states[0].moves[1].to", "gone"),
+            ("消えるから出る行", lambda d: st(d)["moves"][1].update({"from": "gone"}), "states[0].moves[1].from", "create"), ("無いから消えるへの行", lambda d: st(d)["moves"][1].update({"from": "create", "to": "gone"}), "states[0].moves[1]", "移り変わりではない"), ("作るへ向かう行", lambda d: st(d)["moves"][1].update(to="create"), "states[0].moves[1].to", "gone"),
             ("create を並びの中に書いた行", lambda d: st(d)["moves"][1].update({"from": ["create"]}), "states[0].moves[1].from[0]", "無い"),
             ("無い id から", lambda d: st(d)["moves"][1].update({"from": ["a", "zz"]}), "states[0].moves[1].from[1]", "無い"), ("無い id へ", lambda d: st(d)["moves"][1].update(to=["zz"]), "states[0].moves[1].to[0]", "無い"),
             ("並びの中の重複", lambda d: st(d)["moves"][1].update({"from": ["a", "a"]}), "states[0].moves[1].from[1]", "2 つ"), ("同じ 1 つの値への行", lambda d: st(d)["moves"][3].update({"from": ["b"]}), "states[0].moves[3]", "同じ"),
@@ -1413,6 +1413,15 @@ def t_frames():
             "except D.DrawError as x:\n    print(x.message)\n")
     r = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ok("枠: 図に出ない行があれば、描かずに止める", r.stdout.decode().startswith("図に出ない行がある"), r.stdout.decode() + r.stderr.decode()[-300:])
+
+    # 値はコードの語なので、書き手が短くできない。長い値があるときだけ箱が広がる
+    wide = World(SERVER_FILES, {"head:src/domain/status.ts": "V0 AWAITING_APPROVAL_X", "base:src/domain/status.ts": "V0"})
+    wide.planned("--state-file", "src/domain/status.ts")
+    x = values([hand(1, "create", ["V0"]), auto(2, ["V0"], ["V1"])], 2)
+    x["states"][0]["nodes"][1]["value"] = "AWAITING_APPROVAL_X"
+    size = lambda f: {b[0][2] - b[0][0] for b in f.boxes if "st" in b[3].split()}
+    ok("枠: 長い値（大文字の英字で 19 字）でも止まらずに描け、短い値だけの図は狭いまま", wide.build(x) == 0 and size(figure(wide)) == {160} and not figure(wide).problems()
+       and m.build(loan) == 0 and size(figure(m)) == {146}, wide.err or size(figure(wide)))
 
     # 描けないときの案内
     code = ("import sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport pr_visual_draw as D\n"
@@ -1684,6 +1693,12 @@ def t_groups():
     g, aside = grouped(["a.ts", "docs/b.md", "src/c.ts", "src/x/d.ts"])
     ok("まとまり: 浅く小さい差分は、いちばん上のディレクトリまで", g == {"": 1, "docs/": 1, "src/": 2} and aside == {}, (g, aside))
     g, aside = grouped(["src/contest/latest.ts", "src/i18next.ts", "lib/testing.ts"])
+    # 残り 120 件なら 20 件までのディレクトリは割らない。12 件で割ると、大きい差分でまとまりが細かくなりすぎる
+    big = ["svc/m%d/f%d.ts" % (k, i) for k in range(5) for i in range(20)] + ["lib/a/f%d.ts" % i for i in range(10)] + ["lib/b/f%d.ts" % i for i in range(10)]
+    ok("まとまり: 大きい差分では、割らずに残す件数も増える", grouped(big)[0] == dict([("lib/", 20)] + [("svc/m%d/" % k, 20) for k in range(5)]), grouped(big))
+    w = World(SERVER_FILES + [entry("src/api/import/handler.test.ts", "added")], {"head:src/domain/status.ts": STATUS_NEW, "base:src/domain/status.ts": STATUS_OLD})
+    w.planned("--state-file", "src/domain/status.ts")
+    ok("まとまり: 別に数えたテストも、箱のディレクトリにあれば箱の件数に入る", w.build(server()) == 0 and "図に入っているファイル: 9 / 11" in w.err, w.err)
     ok("まとまり: 名前の一部が似ているだけのファイルは、別に数えない", aside == {} and sum(g.values()) == 3, (g, aside))
 
 

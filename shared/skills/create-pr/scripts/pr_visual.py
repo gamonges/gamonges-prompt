@@ -883,6 +883,8 @@ def check_moves(st, where):
                     bad("%s.%s[%d]" % (at, k, n), "その id の値が無い")
                 if i in m[k][:n]:
                     bad("%s.%s[%d]" % (at, k, n), "同じ値が 2 つある")
+        if m["from"] == "create" and m["to"] == "gone":
+            bad(at, "まだ無いものが消えるだけなので、移り変わりではない")
         if m["from"] == m["to"] and len(m["from"]) == 1:
             bad(at, "どこからとどこへが同じ 1 つの値なので、移り変わりではない")
         if m.get("skip"):

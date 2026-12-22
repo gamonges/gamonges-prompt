@@ -925,8 +925,8 @@ def move_grid(d, wide, fold, gap):
             if up(x) == a and up(y) not in rank and y != GONE:
                 rank[up(y)] = rank[a] + 1
                 todo.append(up(y))
-    units = list(dict.fromkeys(unit[i] for i in ids))
-    for u in units:
+    clumps = list(dict.fromkeys(unit[i] for i in ids))
+    for u in clumps:
         rank.setdefault(u, 1)
     for k, m in anys.items():
         rank[k] = max(rank[unit[i]] for i in m["from"])
@@ -935,7 +935,7 @@ def move_grid(d, wide, fold, gap):
     place, sizes, most = {}, [], 0
     for r in sorted(set(rank.values())):
         at, depth = 0, 1
-        for u in [CREATE] + units + list(anys) + [GONE]:
+        for u in [CREATE] + clumps + list(anys) + [GONE]:
             if rank.get(u) == r:
                 inner = frames.get(u, [u])
                 for k, i in enumerate(inner):
@@ -944,7 +944,8 @@ def move_grid(d, wide, fold, gap):
                 at += min(len(inner), fold)
         most = max(most, at)
         sizes += [30 if r in (rank[CREATE], rank.get(GONE)) else None] * depth
-    w, h = 146, 62
+    # 値はコードの語で、書き手が短くできない。長いものがあるときだけ箱を広げる（いつも広げると、幅に収まらない図が増える）
+    w, h = 160 if any(units(n["value"]) * 10.5 > 136 for n in d["nodes"]) else 146, 62
     g = (Frames([x or w for x in sizes], [h] * most, gap, 60, prefer="h", tries=24) if wide
          else Frames([w] * most, [x or h for x in sizes], gap, 60, tries=24))
     for i, (main, cross) in place.items():
@@ -1027,14 +1028,14 @@ def edge_pill(q, name, change, kind):
 def states(d, where):
     """互いに手で変えられる値を枠でまとめ、自動の移動だけを太い矢印で目立たせる"""
     nodes = d["nodes"]
-    texts = [(fit("%s.nodes[%d].label" % (where, i), n["label"], 131, 13, 1), fit("%s.nodes[%d].value" % (where, i), n["value"], 136, 10.5, 1)) for i, n in enumerate(nodes)]
+    texts = [(fit("%s.nodes[%d].label" % (where, i), n["label"], 131, 13, 1), fit("%s.nodes[%d].value" % (where, i), n["value"], 148, 10.5, 1)) for i, n in enumerate(nodes)]
     for how in LAYOUTS:
         try:
             g, marks, words, anys = draw_moves(d, where, *how)
             break
         except DrawError as x:
             last = x.message.split("。")[0]
-            for mark, name in [(CREATE, "作る"), (GONE, "消える")] + [("\nframe%d" % i, "枠") for i in range(4)] + [("\nany%d" % m["no"], "印") for m in reversed(d["moves"])]:
+            for mark, name in [(CREATE, "作る"), (GONE, "消える")] + [("\nframe%d" % i, "枠") for i in range(4)] + [("\nany%d" % no, "印") for no in range(99, 0, -1)]:
                 last = last.replace(mark, name)
     else:
         raise DrawError(where, last + "。重ならずに描けないので、値を絞り、題名に「一部」と書く")
