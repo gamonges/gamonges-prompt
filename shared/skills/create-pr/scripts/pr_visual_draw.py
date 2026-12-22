@@ -834,45 +834,260 @@ def connection(d, view, where, warn, cuts):
 
 
 # ---------- 状態の移り変わり ----------
-def states(d, where):
-    nodes, edges = d["nodes"], d["edges"]
-    rank = {n["id"]: 0 for n in nodes if n.get("initial")}
-    todo = list(rank)
+BY = {"hand": "手動", "time": "自動（時刻）", "event": "自動（出来事）"}
+CREATE, GONE = "\ncreate", "\ngone"  # 図の中だけの印。値の id には改行が無いので、混ざらない
+LAYOUTS = ((True, 1, 86), (True, 1, 62), (True, 2, 86), (False, 3, 86), (False, 2, 110), (False, 4, 70), (True, 3, 62))  # 左から右か・段の中の折り返し・列の間
+
+
+class Frames(Grid):
+    """枠を端に持てる線路。枠が端の線は枠の縁で止まり、枠と関係の無い線は枠に入らない。枠の見出しと縁の上には、どの線も通さない"""
+
+    def __init__(self, *args, **kw):
+        Grid.__init__(self, *args, **kw)
+        self.zones, self.inside, self.bars = {}, {}, []
+
+    def ports(self, i):
+        if i not in self.zones:
+            return Grid.ports(self, i)
+        x1, y1, x2, y2 = self.zones[i]
+        out = []
+        for f in (.5, .3, .7, .15, .85):
+            p = 0 if f == .5 else 6
+            x = min(self.vx, key=lambda v: abs(v - x1 - (x2 - x1) * f))
+            y = min(self.hy, key=lambda v: abs(v - y1 - (y2 - y1) * f))
+            out += [(x, y2, 0, 1, p), (x, y1, 0, -1, p), (x2, y, 1, 0, p), (x1, y, -1, 0, p)]
+        return out
+
+    def seg_cost(self, a, b, src, dst):
+        s = rect(a, b)
+        k = 0 if s[0] == s[2] else 1
+        for z, r in self.zones.items():
+            if hit(s, r, -.5 if z in (src, dst) else 6) and src not in self.inside[z] and dst not in self.inside[z]:
+                return None
+            if any(abs(s[k] - v) < 4 for v in (r[k], r[k + 2])) and s[1 - k] < r[3 - k] and s[3 - k] > r[1 - k]:
+                return None
+        if any(hit(s, r, 2) for r in self.bars):
+            return None
+        return Grid.seg_cost(self, a, b, src, dst)
+
+
+def mutual(m):
+    """互いに手で変えられる値。これだけが枠になる"""
+    return m.get("by") == "hand" and isinstance(m["from"], list) and isinstance(m["to"], list) and len(m["from"]) > 1 and set(m["from"]) == set(m["to"])
+
+
+def move_kind(m):
+    return "skip" if m.get("skip") else "hand" if m["by"] == "hand" else "auto"
+
+
+def move_links(d):
+    """行を、枠・「どの値からも」の印・線に分ける。戻り値は（枠 → 中の値, 印 → 行, (端, 端, 種別, change) → 行の並び）"""
+    frames, anys, links = {}, {}, {}
+    for m in d["moves"]:
+        if mutual(m) and not any(set(v) == set(m["from"]) for v in frames.values()):
+            frames["\nframe%d" % len(frames)] = m["from"]
+    home = {i: z for z, v in frames.items() for i in v}
+
+    def side(v):
+        """枠の値が全部そろっていれば、枠を端にする"""
+        full = [z for z, x in frames.items() if set(x) <= set(v)]
+        return full + [i for i in v if home.get(i) not in full]
+    for m in d["moves"]:
+        if mutual(m):
+            continue
+        src = [CREATE] if m["from"] == "create" else side(m["from"])
+        dst = [GONE] if m["to"] == "gone" else side(m["to"])
+        # 枠と、その中の値の間に線は引けない。同じ枠の中で動く行は、枠からではなく値から引く
+        both = {home.get(i, i) for i in src} & {home.get(i, i) for i in dst}
+        src, dst = ([i for z in v for i in (frames[z] if z in both and z in frames else [z])] for v in (src, dst))
+        if len(dst) == 1:
+            src = [i for i in src if i != dst[0]]
+        if len(src) > 2:
+            anys["\nany%d" % m["no"]] = m
+            src = ["\nany%d" % m["no"]]
+        for a in src:
+            for b in dst:
+                if a != b:
+                    links.setdefault((a, b, move_kind(m), m.get("change", "")), []).append(m)
+    return frames, anys, links
+
+
+def move_grid(d, wide, fold, gap):
+    """「作る」からの段の順に、枠を 1 まとまりとして置く。段の中は fold 個で折り返す"""
+    frames, anys, links = move_links(d)
+    ids = [n["id"] for n in d["nodes"]]
+    unit = {i: next((z for z, v in frames.items() if i in v), i) for i in ids}
+    up = lambda i: unit.get(i, i)
+    rank, todo = {CREATE: 0}, [CREATE]
     while todo:
         a = todo.pop(0)
-        for ed in edges:
-            if ed["from"] == a and ed["to"] not in rank:
-                rank[ed["to"]] = rank[a] + 1
-                todo.append(ed["to"])
-    lanes = {}
-    for n in nodes:
-        lanes.setdefault(rank[n["id"]], []).append(n["id"])
-    nrank, most, w, h = len(lanes), max(len(v) for v in lanes.values()), 168, 62
-    wide = nrank <= 4  # 移る段が少なければ左から右へ、多ければ上から下へ並べる
-    g = Grid([w] * nrank, [h] * most, 86, 44, left=-34, prefer="h") if wide else Grid([w] * most, [h] * nrank, 70, 50)
-    for r, ids in lanes.items():
-        for i, x in enumerate(ids):
-            g.put(x, *((i, r) if wide else (r, i)))
-    near = lambda x: (abs(rank[x["to"]] - rank[x["from"]] - 1), rank[x["from"]])
-    g.draw([(x["from"], x["to"], x["label"], "ed nw" if x.get("new") else "ed rp" if x.get("skip") else "ed") for x in sorted(edges, key=near)], where)
-    s = [g.svg_edges()]
-    for i, n in enumerate(nodes):
-        x1, y1, x2, _ = g.box[n["id"]]
-        at = "%s.nodes[%d]" % (where, i)
-        s.append('<g class="n %s st"><title>%s</title><rect x="%g" y="%g" width="%g" height="%g" rx="20"/>' % (n["kind"], esc(n["value"]), x1, y1, w, h))
-        if n.get("final"):
-            s.append('<rect class="in" x="%g" y="%g" width="%g" height="%g" rx="16"/>' % (x1 + 4, y1 + 4, w - 8, h - 8))
-        s.append(text((x1 + x2) / 2, y1 + 23, fit(at + ".label", n["label"], 140, 13, 1), "fg b", 13, 0, "middle"))
-        s.append(text((x1 + x2) / 2, y1 + 38, fit(at + ".value", n["value"], 148, 10.5, 1), "mu", 10.5, 0, "middle"))
-        edge = "始まり · " if n.get("initial") else "終わり · " if n.get("final") else ""
-        s.append(text((x1 + x2) / 2, y1 + 52, [edge + TAG[n["kind"]]], "tg", 10.5, 0, "middle") + "</g>")
-    s.append(g.svg_labels())
-    used = {"new" if x.get("new") else "rp" if x.get("skip") else "old" for x in edges}
-    words = (("new", "この PR で足した移り変わり"), ("old", "前からある移り変わり"), ("rp", "間の状態を省いた（直接の移り変わりではない）"))
-    legend = '<p class="lg">%s%s</p>' % ("".join('<span><i class="l-%s"></i>%s</span>' % x for x in words if x[0] in used),
-                                        "<span>二重線の枠 = 終わりの状態</span>" if any(n.get("final") for n in nodes) else "")
+        for x, y, _, _ in links:
+            if up(x) == a and up(y) not in rank and y != GONE:
+                rank[up(y)] = rank[a] + 1
+                todo.append(up(y))
+    units = list(dict.fromkeys(unit[i] for i in ids))
+    for u in units:
+        rank.setdefault(u, 1)
+    for k, m in anys.items():
+        rank[k] = max(rank[unit[i]] for i in m["from"])
+    if any(b == GONE for _, b, _, _ in links):
+        rank[GONE] = max(rank.values()) + 1
+    place, sizes, most = {}, [], 0
+    for r in sorted(set(rank.values())):
+        at, depth = 0, 1
+        for u in [CREATE] + units + list(anys) + [GONE]:
+            if rank.get(u) == r:
+                inner = frames.get(u, [u])
+                for k, i in enumerate(inner):
+                    place[i] = (len(sizes) + k // fold, at + k % fold)
+                    depth = max(depth, k // fold + 1)
+                at += min(len(inner), fold)
+        most = max(most, at)
+        sizes += [30 if r in (rank[CREATE], rank.get(GONE)) else None] * depth
+    w, h = 146, 62
+    g = (Frames([x or w for x in sizes], [h] * most, gap, 60, prefer="h", tries=24) if wide
+         else Frames([w] * most, [x or h for x in sizes], gap, 60, tries=24))
+    for i, (main, cross) in place.items():
+        g.put(i, *((cross, main) if wide else (main, cross)))
+    # 「作る」「消える」は、ほかの箱の真ん中にそろえる
+    real = [g.box[i] for i in place if i not in (CREATE, GONE)]
+    cx, cy = (min(b[0] for b in real) + max(b[2] for b in real)) / 2, (min(b[1] for b in real) + max(b[3] for b in real)) / 2
+    for i in (CREATE, GONE):
+        if i in g.box:
+            b = g.box[i]
+            g.box[i] = (b[0], cy - 15, b[0] + 30, cy + 15) if wide else (cx - 15, b[1], cx + 15, b[1] + 30)
+    for k in anys:
+        b = g.box[k]
+        g.box[k] = (b[0] + 15, b[1] + 16, b[2] - 15, b[3] - 16)
+    for z, v in frames.items():
+        bs = [g.box[i] for i in v]
+        g.zones[z] = (min(b[0] for b in bs) - 20, min(b[1] for b in bs) - 24, max(b[2] for b in bs) + 20, max(b[3] for b in bs) + 18)
+        g.inside[z] = v
+    return g, frames, anys, links
+
+
+def frame_marks(d, zone, inside):
+    """枠の見出しの右に並べる番号。同じ change の行は 1 つの札にまとめる"""
+    out, x = [], zone[0] + 126
+    for change in ("", "mod", "new"):
+        same = [str(m["no"]) for m in d["moves"] if mutual(m) and set(m["from"]) == set(inside) and m.get("change", "") == change]
+        if same:
+            w = max(20, units("・".join(same)) * 11 + 12)
+            out.append(((x, zone[1] + 4, x + w, zone[1] + 20), "・".join(same), change))
+            x += w + 5
+    return out
+
+
+def outer_word(g, i, word):
+    """「作る」「消える」の文字。線の出ていない側に置く"""
+    x1, y1, x2, y2 = g.box[i]
+    w = units(word) * 11 + 4
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    for q in ((cx - w / 2, y2 + 4, cx + w / 2, y2 + 20), (cx - w / 2, y1 - 20, cx + w / 2, y1 - 4), (x1 - w - 5, cy - 8, x1 - 5, cy + 8), (x2 + 5, cy - 8, x2 + w + 5, cy + 8)):
+        if not g.blocked(q) and not g.busy(q) and not g.others(q, None, 2) and not any(hit(q, z) for z in g.zones.values()):
+            return q
+    return None
+
+
+def draw_moves(d, where, wide, fold, gap):
+    """1 つの置き方で線と札を置く。戻り値は（線路, 枠の番号, 「作る」「消える」の文字, 印）"""
+    g, frames, anys, links = move_grid(d, wide, fold, gap)
+    if g.w > MAX_WIDTH:
+        raise DrawError(where, "幅が枠に収まらない")
+    marks = {z: frame_marks(d, r, frames[z]) for z, r in g.zones.items()}
+    for z, r in g.zones.items():
+        if any(i not in frames[z] and hit(b, r) for i, b in g.box.items()) or any(o != z and hit(r, q) for o, q in g.zones.items()) or marks[z][-1][0][2] > r[2] - 4:
+            raise DrawError(where, "枠を置く場所が無い")
+        g.bars.append((r[0] + 6, r[1] + 3, marks[z][-1][0][2], r[1] + 21))
+    g.heads = list(g.bars)
+    edges = []
+    for n, ((a, b, kind, change), ms) in enumerate(links.items()):
+        # 札には、自動の行が 1 つのときだけ、きっかけも出す（置けなければ番号だけ。きっかけは下の表にある）
+        g.cross["\n%d" % n] = {"no": "・".join(str(m["no"]) for m in ms), "word": ms[0]["trigger"] if kind == "auto" and len(ms) == 1 else "", "kind": kind, "change": change}
+        edges.append((a, b, "\n%d" % n, "mv " + kind))
+    g.draw(sorted(edges, key=lambda e: e[3] != "mv auto"), where)
+    words = {}
+    for i, word in ((CREATE, "作る"), (GONE, "消える")):
+        if i in g.box:
+            words[i] = outer_word(g, i, word)
+            if words[i] is None:
+                raise DrawError(where, "「%s」の文字を置く場所が無い" % word)
+            g.labels.append((words[i], "", None, -1))
+    shown = {int(n) for t in [g.cross[p.label]["no"] for _, p, _ in g.pills] + [t for v in marks.values() for _, t, _ in v] for n in t.split("・")}
+    if shown != {m["no"] for m in d["moves"]}:  # 行を黙って落とさない
+        raise DrawError(where, "図に出ない行がある")
+    return g, marks, words, anys
+
+
+def edge_pill(q, name, change, kind):
+    return ('<g class="q-%s q %s"><rect class="pl" x="%g" y="%g" width="%g" height="%g" rx="%g"/>' % (change or "old", kind, q[0], q[1], q[2] - q[0], q[3] - q[1], (q[3] - q[1]) / 2)
+            + text((q[0] + q[2]) / 2, (q[1] + q[3]) / 2 + 4, [name], "pt b", 11, 0, "middle") + "</g>")
+
+
+def states(d, where):
+    """互いに手で変えられる値を枠でまとめ、自動の移動だけを太い矢印で目立たせる"""
+    nodes = d["nodes"]
+    texts = [(fit("%s.nodes[%d].label" % (where, i), n["label"], 131, 13, 1), fit("%s.nodes[%d].value" % (where, i), n["value"], 136, 10.5, 1)) for i, n in enumerate(nodes)]
+    for how in LAYOUTS:
+        try:
+            g, marks, words, anys = draw_moves(d, where, *how)
+            break
+        except DrawError as x:
+            last = x.message.split("。")[0]
+            for mark, name in [(CREATE, "作る"), (GONE, "消える")] + [("\nframe%d" % i, "枠") for i in range(4)] + [("\nany%d" % m["no"], "印") for m in reversed(d["moves"])]:
+                last = last.replace(mark, name)
+    else:
+        raise DrawError(where, last + "。重ならずに描けないので、値を絞り、題名に「一部」と書く")
+    s = []
+    for z, r in g.zones.items():
+        s.append('<g class="fr"><title>手で互いに変えられる</title><rect x="%g" y="%g" width="%g" height="%g" rx="10"/>' % (r[0], r[1], r[2] - r[0], r[3] - r[1]))
+        s.append(text(r[0] + 10, r[1] + 16, ["手で互いに変えられる"], "fg", 11) + "".join(edge_pill(q, t, change, "hand") for q, t, change in marks[z]) + "</g>")
+    for p in sorted(g.paths, key=lambda p: g.cross[p.label]["kind"] == "auto"):
+        s.append('<path class="%s" d="%s" marker-end="url(#%s)"/>' % (p.cls, g.curve(p.pts), {"auto": "sa", "hand": "sh", "skip": "ar"}[g.cross[p.label]["kind"]]))
+    out = {i for m in d["moves"] if m["from"] != "create" for i in m["from"]}
+    for n, (label, value) in zip(nodes, texts):
+        x1, y1, x2, y2 = g.box[n["id"]]
+        s.append('<g class="n %s st"><title>%s</title><rect x="%g" y="%g" width="%g" height="%g" rx="20"/>' % (n["kind"], esc(n["value"]), x1, y1, x2 - x1, y2 - y1))
+        if n["id"] not in out:
+            s.append('<rect class="in" x="%g" y="%g" width="%g" height="%g" rx="16"/>' % (x1 + 4, y1 + 4, x2 - x1 - 8, y2 - y1 - 8))
+        s.append(text((x1 + x2) / 2, y1 + 23, label, "fg b", 13, 0, "middle") + text((x1 + x2) / 2, y1 + 38, value, "mu", 10.5, 0, "middle"))
+        s.append(text((x1 + x2) / 2, y1 + 52, [("" if n["id"] in out else "終わり · ") + TAG[n["kind"]]], "tg", 10.5, 0, "middle") + "</g>")
+    for i, q in words.items():
+        x1, y1, x2, y2 = g.box[i]
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        name = "作る" if i == CREATE else "消える"
+        s.append('<g class="mk %s"><title>%s</title><circle cx="%g" cy="%g" r="15"/>' % ("ini" if i == CREATE else "fin", name, cx, cy)
+                 + ('<circle class="core2" cx="%g" cy="%g" r="9"/>' % (cx, cy) if i == GONE else "") + text((q[0] + q[2]) / 2, q[1] + 12, [name], "mu", 11, 0, "middle") + "</g>")
+    for i, m in anys.items():
+        x1, y1, x2, y2 = g.box[i]
+        name = "どの値からも" if len(m["from"]) == len(nodes) else "%d 個の値から" % len(m["from"])
+        s.append('<g class="mk any"><title>%s</title><rect x="%g" y="%g" width="%g" height="%g" rx="4"/>' % (name, x1, y1, x2 - x1, y2 - y1) + text((x1 + x2) / 2, (y1 + y2) / 2 + 4, [name], "fg", 11.5, 0, "middle") + "</g>")
+    for q, p, full in g.pills:
+        c = g.cross[p.label]
+        s.append(edge_pill(q, g.pill_name(c, full), c["change"], c["kind"]))
     low, high = g.span()
-    return legend + svg(g.w, high + 12, d["title"], "".join(s), low - 12) + note_list(g.marks(), g.notes)
+    low, high = min([low] + [r[1] for r in g.zones.values()]), max([high] + [r[3] for r in g.zones.values()])
+    return move_legend(d, out) + svg(g.w, high + 12, d["title"], "".join(s), low - 12) + move_table(d)
+
+
+def move_legend(d, out):
+    kinds, changes = {move_kind(m) for m in d["moves"] if not mutual(m)}, {m.get("change") for m in d["moves"]}
+    items = [("l-au", "時刻や出来事で、自動に移る", "auto" in kinds), ("l-ha", "人の操作で移る", "hand" in kinds), ("l-rp", "間の状態を省いた（直接の移り変わりではない）", "skip" in kinds),
+             ("k-fr", "枠 = 手で互いに変えられる値", any(mutual(m) for m in d["moves"])), ("k-new s-pill", "番号の縁が青 = この PR で足した", "new" in changes), ("k-mod s-pill", "番号の縁が橙 = この PR で変えた", "mod" in changes)]
+    return '<p class="lg">%s%s<span>番号は下の表</span></p>' % ("".join('<span><i class="%s"></i>%s</span>' % (c, t) for c, t, used in items if used),
+                                                          "<span>二重線の枠 = 終わりの状態</span>" if any(n["id"] not in out for n in d["nodes"]) else "")
+
+
+def move_table(d):
+    label = {n["id"]: n["label"] for n in d["nodes"]}
+    side = lambda v: "（無い）" if v == "create" else "（消える）" if v == "gone" else "どの値でも" if set(v) == set(label) else "・".join(label[i] for i in v)
+    rows = []
+    for m in d["moves"]:
+        cells = [side(m["from"]), m.get("trigger", ""), "間を省いた" if m.get("skip") else BY[m["by"]], m.get("when", ""), side(m["to"]), m.get("then", "")]
+        rows.append('<tr class="q-%s %s"><td><span class="pn">%d</span></td>%s<td class="ch">%s</td></tr>' % (
+            m.get("change") or "old", move_kind(m), m["no"], "".join('<td%s>%s</td>' % (' class="by"' if i == 2 else "", esc(c)) for i, c in enumerate(cells)), CHANGE[m.get("change", "")]))
+    return ('<div class="wrap tb"><table class="mt9"><thead><tr>%s</tr></thead><tbody>%s</tbody></table></div>'
+            % ("".join("<th>%s</th>" % x for x in ("番号", "どこから", "きっかけ", "種別", "条件", "どこへ", "その後に起きること", "この PR")), "".join(rows)))
 
 
 # ---------- 処理の順番 ----------
@@ -944,6 +1159,9 @@ svg{display:block;margin:0 auto}svg text{font-family:inherit}svg.df{position:abs
 .ed{fill:none;stroke:var(--line);stroke-width:1.4}.ed.nw{stroke:var(--new);stroke-width:2.4}.ed.fl{stroke:var(--fail)}.ed.im,.ed.as{stroke-dasharray:6 4}.ed.rp{stroke-dasharray:2 3}.ed.al{stroke:var(--ext);stroke-width:1.2}.aa{fill:var(--ext)}
 .el{fill:var(--fg)}.el.nw{fill:var(--new);font-weight:600}.el.fl{fill:var(--fail)}.hl{paint-order:stroke;stroke:var(--panel);stroke-width:5px;stroke-linejoin:round}
 .bd1{fill:var(--band1)}.bd2{fill:var(--band2)}.hd{fill:var(--mu)}
+.mv{fill:none;stroke:var(--fg);stroke-width:1.3}.mv.auto{stroke:var(--auto);stroke-width:3.2}.mv.skip{stroke:var(--line);stroke-dasharray:2 3}.sa{fill:var(--auto)}.sh{fill:var(--fg)}
+.fr>rect{fill:var(--band2);stroke:var(--mu);stroke-dasharray:7 4;stroke-width:1.4}.mk circle{fill:var(--fg)}.mk.fin circle{fill:var(--panel);stroke:var(--fg);stroke-width:1.6}.mk.fin .core2{fill:var(--fg)}.mk rect{fill:var(--box);stroke:var(--mu);stroke-dasharray:2 3}
+.q .pl{fill:var(--box);stroke:var(--fg)}.q.auto .pl{stroke:var(--auto)}.q.skip .pl{stroke:var(--line)}.q .pt{fill:var(--fg)}.q.q-new .pl{stroke:var(--new);stroke-width:3}.q.q-mod .pl{stroke:var(--mod);stroke-width:3}
 .ll{stroke:var(--rule);stroke-width:1.5;stroke-dasharray:4 4;fill:none}.no{fill:var(--fg)}.nt{fill:var(--bg)}.rn{fill:var(--box);stroke:var(--fail);stroke-width:1.2}
 .ah{fill:var(--line)}.an{fill:var(--new)}.af{fill:var(--fail)}.ao{fill:var(--panel);stroke:var(--line);stroke-width:1.4}
 .x{fill:none;stroke-width:2.6}.x-new{stroke:var(--new)}.x-mod{stroke:var(--mod)}.x-old{stroke:var(--fg)}.tip{fill:none;stroke:none}
@@ -959,12 +1177,13 @@ td small{display:block;color:var(--mu)}td small.w{color:var(--fail);font-weight:
 .pn{display:inline-block;min-width:22px;text-align:center;border-radius:10px;border:1.6px solid var(--fg);font-weight:600;line-height:18px;font-size:12px}
 .p-new .pn{background:var(--new);border-color:var(--new);color:var(--bg)}.p-mod .pn{background:var(--mod);border-color:var(--mod);color:var(--bg)}
 .bad .pn{border-color:var(--fail);box-shadow:0 0 0 1.4px var(--fail)}.p-new .ch{color:var(--new);font-weight:600}.p-mod .ch{color:var(--mod);font-weight:600}
+.mt9 .auto .pn{border-color:var(--auto)}.mt9 .auto .by{color:var(--auto);font-weight:600}.mt9 .q-new .pn{border-color:var(--new);border-width:3px}.mt9 .q-mod .pn{border-color:var(--mod);border-width:3px}.mt9 .q-new .ch{color:var(--new);font-weight:600}.mt9 .q-mod .ch{color:var(--mod);font-weight:600}
 svg.ls{display:inline-block;margin:0 8px 0 0;vertical-align:middle}.rd{color:var(--fail)}
 .lg{display:flex;flex-wrap:wrap;gap:4px 18px;color:var(--mu);font-size:12.5px;margin:4px 0 8px}.lg span{display:inline-flex;align-items:center;gap:6px}
 .lg em{font-style:normal;font-size:11px;font-weight:600;background:var(--fg);color:var(--bg);border-radius:9px;min-width:18px;text-align:center}
 .lg i{display:inline-block;width:22px;height:13px;border:1.6px solid var(--fg)}.lg .s-pill{border-radius:8px}.lg .s-rect{border-radius:2px}.lg .s-dia{width:12px;height:12px;transform:rotate(45deg);margin:0 5px}.lg .s-oct{border-color:var(--fail);border-radius:5px}
 .lg .k-new{border-color:var(--new)}.lg .k-mod{border-color:var(--mod)}.lg .k-other{border-color:var(--other)}.lg .k-ext{border-color:var(--ext);border-style:dashed}.lg .k-act{border-color:var(--auto);border-radius:6px}
-.lg .l-new,.lg .l-old,.lg .l-as,.lg .l-rp,.lg .l-al{height:0;border:0;border-top:2.4px solid var(--new)}.lg .l-old{border-top:1.7px solid var(--line)}.lg .l-as{border-top:1.7px dashed var(--line)}.lg .l-rp{border-top:1.7px dotted var(--line)}.lg .l-al{border-top:1.2px solid var(--ext)}
+.lg .l-new,.lg .l-old,.lg .l-as,.lg .l-rp,.lg .l-al,.lg .l-au,.lg .l-ha{height:0;border:0;border-top:2.4px solid var(--new)}.lg .l-old{border-top:1.7px solid var(--line)}.lg .l-as{border-top:1.7px dashed var(--line)}.lg .l-rp{border-top:1.7px dotted var(--line)}.lg .l-al{border-top:1.2px solid var(--ext)}.lg .l-au{border-top:3.2px solid var(--auto)}.lg .l-ha{border-top:1.3px solid var(--fg)}.lg .k-fr{border:1.4px dashed var(--mu);border-radius:3px}
 details{margin:10px 0}summary{cursor:pointer;font-weight:600}li{overflow-wrap:anywhere}code{font-size:12.5px}
 @media(max-width:600px){.row{flex-direction:column}.row .a{transform:rotate(90deg)}svg{margin:0}}
 """
@@ -974,7 +1193,7 @@ def markers():
     def one(i, size, cls):
         return ('<marker id="%s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="%d" markerHeight="%d" markerUnits="userSpaceOnUse" orient="auto">'
                 '<path class="%s" d="M0.5,0.5L9.5,5L0.5,9.5z"/></marker>' % (i, size, size, cls))
-    inner = [one("ar", 10, "ah"), one("an", 11, "an"), one("af", 10, "af"), one("ao", 13, "ao"), one("al", 9, "aa")]
+    inner = [one("ar", 10, "ah"), one("an", 11, "an"), one("af", 10, "af"), one("ao", 13, "ao"), one("al", 9, "aa"), one("sa", 13, "sa"), one("sh", 10, "sh")]
     inner += [one("x" + k, 14, "mx-" + k) for k in ("new", "mod", "old")]
     return '<svg class="df" width="0" height="0" aria-hidden="true"><defs>%s</defs></svg>' % "".join(inner)
 

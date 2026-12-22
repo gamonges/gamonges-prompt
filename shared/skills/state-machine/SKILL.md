@@ -1,83 +1,22 @@
 ---
 name: state-machine
-description: Add a state machine diagram to a plan file to clarify requirements. Use when a plan involves complex state transitions.
-argument-hint: [path to plan file (auto-search if omitted)]
+description: 計画に、状態の移り変わりの表を後付けで足す。前に作った計画に表が無い時、`/state-machine` 呼び出しで使用。
+argument-hint: [計画ファイルのパス（省略時は tmp/plan.md）]
 allowed-tools: Read, Write, Edit, Glob, Grep, AskUserQuestion
 disable-model-invocation: true
 ---
 
-Read a plan file, generate a state machine diagram (ASCII format), and clarify requirements.
+前に作った計画に、`## 状態の移り変わり` の節を後付けで足す入口。新しい計画では `/design` が同じ決まりで書くので、呼ばなくてよい。
 
-<goals>
-- Make reviews easier with state transition diagrams, reducing misunderstandings
-- Organize as state transitions to discover and fill gaps in processing
-- Ask questions via AskUserQuestion for ambiguous points, only reflecting confirmed content in the plan file
-</goals>
+表の形・種別の語・抜けの点検は、正典 `../design/reference/state-transitions.md` にある。最初に全文を読み、ここでは再宣言しない。
 
-## Phase 1: Identify the Plan File
+## 手順
 
-If `$ARGUMENTS` is specified, use that file.
+1. **計画を特定する**: `$ARGUMENTS` のファイル。無ければ `./tmp/plan.md`。どちらも無ければ、どの計画かを確かめる
+2. **書くかを決める**: 正典の「いつ書くか」を当てる。書かないなら、どちらの問いが「いいえ」かを報告して終わる
+3. **表を書く**: 計画の本文と、値を書き込むコードから行を拾う
+4. **抜けの点検をする**: 4 つとも答える。分からない行と答えは、推測で埋めずに聞く（1 回に 2〜4 問。選択肢ごとに、選ぶと何が起きるかを添える）。答えを入れたら 3 からやり直し、分からないものが無くなるまで続ける
+5. **節を足す**: `## 状態の持ち方の比較` の後（無ければ `## 値の意味の契約` の前）に置く。`## 状態の移り変わり` が既にあれば、その節を直す。計画のほかの節は変えない
+6. **報告する**: 足した・直した行と、点検で見つけた抜け。表から計画のほかの節（実装ステップ・受入条件）に足りないものが見つかれば、直さずに挙げ、`/revise` を案内する
 
-If not specified, search in the following order:
-1. `**/PLAN.md`, `**/plan.md`
-2. `**/SPEC.md`, `**/spec.md`
-3. Files in `**/docs/*.md` related to plans or specifications
-
-If not found → confirm with user
-
-## Phase 2: Extract States and Transitions
-
-Identify the following from the plan file:
-
-| Element | Description |
-|---------|-------------|
-| States | Each state the system can be in |
-| Transitions | Movements between states and their triggers |
-| Initial state | Starting point of the process |
-| End states | Completion points of the process (can be multiple) |
-
-## Phase 3: Completeness Check and Ambiguity Resolution
-
-Detect gaps from the following perspectives:
-
-- Are transitions defined for each state?
-- Transitions for error, cancellation, and timeout cases
-- Can all flows reach an end state?
-- Are there isolated states that cannot be reached from anywhere?
-
-When gaps or ambiguities are found, ask questions using the AskUserQuestion tool.
-
-<constraints>
-- 2-4 questions (adjust based on level of ambiguity)
-- 2-4 specific options per question
-- Include pros and cons for each option
-- Avoid open-ended questions ("Other" is automatically added)
-</constraints>
-
-Incorporate answers and repeat Phase 2-3. Continue until all state transitions are confirmed.
-
-## Phase 4: Generate ASCII Diagram and Update Plan File
-
-Generate an ASCII diagram from confirmed state transitions and add it to the plan file.
-
-````markdown
-## State Machine
-
-```
-┌─────────┐    submit     ┌───────────┐    approve    ┌──────────┐
-│  Draft  │ ────────────► │  Review   │ ─────────────► │ Approved │
-└─────────┘               └───────────┘               └──────────┘
-     │                          │
-     │ cancel                   │ reject
-     ▼                          ▼
-┌─────────┐               ┌───────────┐
-│ Deleted │               │  Draft    │
-└─────────┘               └───────────┘
-```
-````
-
-Present a summary of changes at the end.
-
----
-
-Target: $ARGUMENTS
+LGTM の後の計画に足すと、計画の中身が変わり、前の LGTM は今の計画のものでなくなる。`/plan-lgtm` の流し直しを案内する。

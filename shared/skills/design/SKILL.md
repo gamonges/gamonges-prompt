@@ -28,6 +28,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 |------------------|----------------|
 | `./reference/acceptance-criteria.md` | 受入条件を Given/When/Then 形式で書く時 |
 | `../brief/reference/derive-or-store.md` | 設計の候補に、状態を足す・書き換える案が出てくる時（判定は `./reference/phase-details.md` の任意セクションの該当判定） |
+| `./reference/state-transitions.md` | 要件・設計の候補に、同じ 1 件が決まった値の間を移る欄（受付 → 処理中 → 完了など）が出てくる時（書くかは同ファイルの「いつ書くか」） |
 | `../brief/reference/value-contract.md` | research.md に `## 値の意味の契約` がある時・設計の候補が値を書く・変える・移行する時は全体。そうでなくても `## いつ当てるか` の節だけは毎回読む（計画に判定の 1 行を毎回書くため） |
 | `../brief/reference/modes.md` | コンテキストファイルの frontmatter に `mode:` がある時 |
 | `../brief/reference/modes/<mode>.md` の `## design の観点` | 上記で既知のモードに解決した時 |
@@ -111,6 +112,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 - [ ] **コメント方針**: 実装ステップで残すべきコメントを計画する場合は `code-comments` スキルの方針に従う（経緯は書かず、判断・制約を残す）
 - [ ] **任意セクションの該当判定**（詳細は `./reference/phase-details.md`）
 - [ ] **状態の持ち方の比較**: 該当すれば `## 状態の持ち方の比較` を書く（該当判定は `./reference/phase-details.md`、基準と表の形は `../brief/reference/derive-or-store.md`）
+- [ ] **状態の移り変わり**: 該当すれば `## 状態の移り変わり` を書く（該当判定・表の形・抜けの点検は `./reference/state-transitions.md`。分からない行はフェーズ 2 と同じ聞き方で聞く）
 - [ ] **値の意味の契約**: 毎回 `## 値の意味の契約` を書く。調査の判定を写さず、設計の候補で正典 `../brief/reference/value-contract.md` の「いつ当てるか」を当て直す（写す・作り直す・当たらないの分け方は `./reference/phase-details.md` の任意セクションの該当判定）
 - [ ] **構造的欠陥防止チェック（8 カテゴリ）**:
   - [ ] **統合点トレース**: skip / 削除 / 短絡提案の副作用を 1 件ずつ列挙
@@ -133,7 +135,7 @@ description: 要件・コンテキストから実装計画 plan.md を新規作�
 
 該当判定ルールと記入例（アンチゴール / ファイル変更マップ / ステップ依存関係 / オープン質問 / 確信度サマリ low）は `./reference/phase-details.md` を参照。
 
-> 状態遷移が複雑な場合は、本コマンド完了後に `/state-machine` を実行して状態遷移図を後付けで追加できる。
+> 前に作った計画に `## 状態の移り変わり` の表が無いときは、`/state-machine` で後付けできる。
 > 結合バランスの観点で不安が残る設計判断がある場合は、本コマンド完了後に `/coupling-gate` を実行して plan.md の結合バランスを検証できる。
 > 複数の PR に分ける計画（`## PR の段` あり）は、LGTM の後に `/series-init` でシリーズの契約と各 worktree への引き継ぎを作る。worker の起動と集約までまとめて行うなら `/series-run`。
 

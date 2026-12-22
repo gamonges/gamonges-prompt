@@ -200,6 +200,37 @@ def mentioned(path, text):
     return False
 
 
+def table_cells(line):
+    return [c.replace("\\|", "|").strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]] if line.strip().startswith("|") else []
+
+
+def read_transitions(text):
+    """計画の「## 状態の移り変わり」の表から、対象ごとに番号と種別だけを写す（図との食い違いを build が伝えるため。
+    表の決まりは design/reference/state-transitions.md）。読めない行があっても止めない"""
+    out, fence, inside, cols = [], "", False, None
+    for line in text.split("\n"):
+        m = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if fence:
+            fence = "" if m and m.group(1).startswith(fence) else fence
+            continue
+        if m:
+            fence, cols = m.group(1), None
+        elif re.match(r"##? ", line):
+            inside, cols = line[2:].strip() == "状態の移り変わり" and line.startswith("## "), None
+        elif inside and line.startswith("### "):
+            out.append({"title": line[4:].strip(), "rows": []})
+            cols = None
+        elif inside and out:
+            cells = table_cells(line)
+            if not cells:
+                cols = None
+            elif "番号" in cells and "種別" in cells:
+                cols = cells.index("番号"), cells.index("種別")
+            elif cols and len(cells) > max(cols) and re.match(r"[0-9]{1,4}\Z", cells[cols[0]]):
+                out[-1]["rows"].append({"no": int(cells[cols[0]]), "by": cells[cols[1]]})
+    return out
+
+
 def read_plan(path, files):
     try:
         with open(path, encoding="utf-8") as f:
@@ -208,7 +239,8 @@ def read_plan(path, files):
         raise Stop(2, "--plan", "%s を読めない（%s）" % (path, type(x).__name__))
     front = re.match(r"---\n(.*?\n)??---\n", text, re.S)
     m = front and re.search(r"^title: *(.+)$", front.group(1) or "", re.M) or re.search(r"^# +(.+)$", text[front.end() if front else 0:], re.M)
-    return {"path": path, "title": m.group(1).strip().strip("\"'") if m else "", "matched": sum(mentioned(f["filename"], text) for f in files), "files": len(files)}
+    return {"path": path, "title": m.group(1).strip().strip("\"'") if m else "", "matched": sum(mentioned(f["filename"], text) for f in files), "files": len(files),
+            "transitions": read_transitions(text)}
 
 
 # 箱のまとまりを考えるときに先に外すもの。材料の表示だけに使い、箱の割り当てには使わない
@@ -300,7 +332,8 @@ def load_facts(path):
         shas = [f["head_sha"], f["merge_base"]]
         ok = m and all(re.match(r"[0-9a-f]{40}\Z", s) for s in shas) and all(isinstance(x["filename"], str) for x in f["files"])
         ok = ok and isinstance(f["title"], str) and f["base_ref"] and all("head" in s and "base" in s for s in f["state_files"])
-        ok = ok and isinstance(f["plans"], list) and all(isinstance(p["matched"], int) for p in f["plans"])
+        ok = ok and isinstance(f["plans"], list) and all(isinstance(p["matched"], int) and isinstance(p["transitions"], list) for p in f["plans"])
+        ok = ok and all(isinstance(t["title"], str) and all(isinstance(r["no"], int) and isinstance(r["by"], str) for r in t["rows"]) for p in f["plans"] for t in p["transitions"])
     except (KeyError, TypeError):
         ok = False
     if not ok:
@@ -417,6 +450,16 @@ def path(v, where):
         bad(where, "** は、区切り 1 つの全体にだけ使え、最後の区切りには書けない")
 
 
+def sides_of(word):
+    """移り変わりの行の端。create（まだ無い）は from だけ、gone（消える）は to だけに、単独で書く"""
+    def check(v, where):
+        if isinstance(v, str) and v != word:
+            bad(where, '"%s" か、値の id の並び（[]）で書く' % word)
+        if v != word:
+            L(ident, 1, 8)(v, where)
+    return check
+
+
 LABEL, LINE = S(60), S(160)
 LAYER = O({"id": ident, "name": LABEL, "paths": L(path, 0, 30)}, {"side": E(*SIDES)})
 DOMAIN = O({"id": ident, "name": LABEL, "paths": L(path, 1, 30)}, {"shared": B})
@@ -430,8 +473,10 @@ VIEW = O({"title": LABEL,
                        {"label": LABEL, "type": E("call", "implements"), "via": E(*draw.VIA), "change": E("new", "mod"),
                         "at": L(path, 1, 5), "allowed": S(80)}), 0, 16)}, {"side": E(*SIDES)})
 STATES = O({"title": LABEL, "files": L(path, 1, 5),
-            "nodes": L(O({"id": ident, "label": LABEL, "value": LABEL}, {"initial": B, "final": B}), 2, 8),
-            "edges": L(O({"from": ident, "to": ident, "label": LABEL}, {"new": B, "skip": B}), 1, 12)})
+            "nodes": L(O({"id": ident, "label": LABEL, "value": LABEL}), 2, 8),
+            "moves": L(O({"no": N(1, 99), "from": sides_of("create"), "to": sides_of("gone")},
+                         {"by": E(*draw.BY), "trigger": LABEL, "when": LINE, "then": LINE, "change": E("new", "mod"), "skip": B}), 1, 25)},
+           {"plan_table": O({"plan": N(0, 99), "title": LABEL})})
 SEQUENCE = O({"title": LABEL, "actors": L(O({"id": ident, "label": LABEL, "kind": E(*KINDS)}), 2, 5),
               "steps": L(O({"from": ident, "to": ident, "label": LABEL},
                            {"type": E("call", "async", "reply"), "after": L(N(1, 12), 1, 5), "reason": LINE}), 2, 12)})
@@ -819,26 +864,76 @@ def new_words(sf):
     return out
 
 
+def check_moves(st, where):
+    """移り変わりの行。どの行を図のどこに置くかは描く側が決めるので、ここでは行として成り立つかだけを見る"""
+    by, seen, frames = unique(st["nodes"], where + ".nodes"), set(), []
+    born = [m for m in st["moves"] if m["from"] == "create"]
+    if not 1 <= len(born) <= 4:
+        bad(where + ".moves", "作る行（from が create）は 1〜4 行にする（今は %d 行）" % len(born))
+    if not 1 <= len(st["moves"]) - len(born) <= 12:
+        bad(where + ".moves", "作る行を除いて 1〜12 行にする（今は %d 行）" % (len(st["moves"]) - len(born)))
+    for j, m in enumerate(st["moves"]):
+        at = "%s.moves[%d]" % (where, j)
+        if m["no"] in seen:
+            bad(at + ".no", "同じ番号が 2 つある")
+        seen.add(m["no"])
+        for k in ("from", "to"):
+            for n, i in enumerate(m[k] if isinstance(m[k], list) else []):
+                if i not in by:
+                    bad("%s.%s[%d]" % (at, k, n), "その id の値が無い")
+                if i in m[k][:n]:
+                    bad("%s.%s[%d]" % (at, k, n), "同じ値が 2 つある")
+        if m["from"] == m["to"] and len(m["from"]) == 1:
+            bad(at, "どこからとどこへが同じ 1 つの値なので、移り変わりではない")
+        if m.get("skip"):
+            if "change" in m:
+                bad(at, "change と skip は一緒に書けない。skip は間の状態を省いた印で、実在する移り変わりではない")
+            if "by" in m:
+                bad(at + ".by", "skip の行には書けない（省いた間の種別は 1 つに決まらない）")
+            if "一部" not in st["title"]:
+                bad(where + ".title", "間の状態を省いた（skip）ので、題名に「一部」と書く")
+        for k in ("by", "trigger") if not m.get("skip") else ():
+            if k not in m:
+                bad("%s.%s" % (at, k), "無い")
+        if draw.mutual(m):
+            if any(f != set(m["from"]) and f & set(m["from"]) for f in frames):
+                bad(at, "手で互いに変えられる値の組が、前の行の組と一部だけ重なる。同じ組にそろえるか、行を分ける")
+            frames.append(set(m["from"]))
+    pairs = [(a, b) for m in st["moves"] for a in ([""] if m["from"] == "create" else m["from"]) for b in ([] if m["to"] == "gone" else m["to"])]
+    live = reach([""], pairs)
+    for j, n in enumerate(st["nodes"]):
+        if n["id"] not in live:
+            bad("%s.nodes[%d]" % (where, j), "始まり（create の行）から届かない")
+    return by
+
+
+def compare_plan(st, where, plans, notes):
+    """計画の表との食い違いを伝える。計画は意図、図は差分で、食い違いが正しいこともあるので止めない"""
+    at, part = where + ".plan_table", "一部" in st["title"]
+    if st["plan_table"]["plan"] >= len(plans):
+        bad(at + ".plan", "facts に、その位置の計画が無い")
+    tables = [t for t in plans[st["plan_table"]["plan"]]["transitions"] if t["title"] == st["plan_table"]["title"]]
+    if len(tables) != 1:
+        bad(at + ".title", "その計画の「状態の移り変わり」に、同じ見出しが 2 つ以上ある" if tables else "その計画の「状態の移り変わり」に、その見出しが無い")
+    plan = {r["no"]: r["by"] for r in tables[0]["rows"]}
+    here = {m["no"]: draw.BY[m["by"]] for m in st["moves"] if not m.get("skip")}  # skip は図だけの合成の行
+    lack, more, other = sorted(set(plan) - set(here)), sorted(set(here) - set(plan)), sorted(n for n in here if n in plan and plan[n] != here[n])
+    say_ = lambda text: notes.append("%s: 計画の表と違う — %s" % (where, text))
+    if lack:
+        say_("図に無い行: %d 件" % len(lack) if part else "図に無い番号: " + "・".join(map(str, lack)))
+    if more:
+        say_("計画に無い番号: " + "・".join(map(str, more)))
+    if other:
+        say_("種別が違う番号: " + "・".join(map(str, other)))
+
+
 def check_states(d, facts, notes):
     known = {s["path"]: s for s in facts["state_files"]}
     for i, st in enumerate(d["states"]):
         where = "states[%d]" % i
-        by = unique(st["nodes"], where + ".nodes")
-        ends(st["edges"], by, where + ".edges")
-        first = [n["id"] for n in st["nodes"] if n.get("initial")]
-        if len(first) != 1:
-            bad(where + ".nodes", "initial はちょうど 1 つにする")
-        for j, ed in enumerate(st["edges"]):
-            if by[ed["from"]].get("final"):
-                bad("%s.edges[%d]" % (where, j), "final の状態からは出られない")
-            if ed.get("skip") and ed.get("new"):
-                bad("%s.edges[%d]" % (where, j), "new と skip は一緒に書けない。skip は間の状態を省いた印で、実在する移り変わりではない")
-            if ed.get("skip") and "一部" not in st["title"]:
-                bad(where + ".title", "間の状態を省いた（skip）ので、題名に「一部」と書く")
-        seen = reach(first, [(ed["from"], ed["to"]) for ed in st["edges"]])
-        for j, n in enumerate(st["nodes"]):
-            if n["id"] not in seen:
-                bad("%s.nodes[%d]" % (where, j), "始まりの状態から届かない")
+        by = check_moves(st, where)
+        if "plan_table" in st:
+            compare_plan(st, where, facts["plans"], notes)
         for j, p in enumerate(st["files"]):
             if p not in known:
                 bad("%s.files[%d]" % (where, j), "facts の --state-file に渡していない")
@@ -848,9 +943,9 @@ def check_states(d, facts, notes):
             if not head and not base:
                 bad("%s.nodes[%d].value" % (where, j), "files の中に無い")
             n["kind"] = "same" if head and base else "new" if head else "gone"
-        for j, ed in enumerate(st["edges"]):
-            if ed.get("new") and "gone" in (by[ed["from"]]["kind"], by[ed["to"]]["kind"]):
-                bad("%s.edges[%d]" % (where, j), "この PR で廃止した状態に、足した移り変わりはつなげない")
+        for j, m in enumerate(st["moves"]):
+            if m.get("change") == "new" and any(by[x]["kind"] == "gone" for k in ("from", "to") if isinstance(m[k], list) for x in m[k]):
+                bad("%s.moves[%d]" % (where, j), "この PR で廃止した状態に、足した移り変わりはつなげない")
         drawn = {n["value"] for n in st["nodes"]}
         more = ["%s:L%d" % (t["path"], line) for t in texts for w, line in new_words(t).items() if w not in drawn]
         if more:
