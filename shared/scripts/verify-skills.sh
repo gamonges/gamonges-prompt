@@ -560,11 +560,23 @@ for self_file in "$REPO_ROOT/setup.sh" "${BASH_SOURCE[0]}"; do
         warn "$(basename "$self_file") に自前 hook の判定 contains(\"/.claude/scripts/\") がありません（setup.sh と check 12 は同じ基準で自前の hook を数える）"
     fi
 done
-# Codex に写さない hook の判定（claudeonly）も、setup.sh と check 12 で同じ文字列を使う
+# Codex に写さない hook の判定（claudeonly）も、setup.sh と check 12 で同じ定義を使う。jq の定義の複製を
+# 全部抜き出し、どれも期待の定義と同じで、数が合う（setup.sh 2・verify 3）ことを見る（1 か所に残れば通る検査は、
+# 片方だけ直した食い違いを見逃す）。定義の形の文字列はここに書かない（書くと自分の行が数に入る）
 CLAUDEONLY_PAT='test("/(hook-precompact-keep|hook-compact-state)\\.sh$")'
-for self_file in "$REPO_ROOT/setup.sh" "${BASH_SOURCE[0]}"; do
-    if ! grep -qF "$CLAUDEONLY_PAT" "$self_file"; then
-        warn "$(basename "$self_file") に claudeonly の判定 ${CLAUDEONLY_PAT} がありません（setup.sh と check 12 は同じ基準で Codex に写さない hook を除く）"
+co_head="def claude""only: ((.command // \"\") | "
+co_want="${co_head}${CLAUDEONLY_PAT});"
+for pair in "$REPO_ROOT/setup.sh:2" "${BASH_SOURCE[0]}:3"; do
+    self_file="${pair%:*}"; want_n="${pair##*:}"
+    co_defs="$(grep -o "def claude""only: ((\.command // \"\") | test(\"[^\"]*\"));" "$self_file" 2>/dev/null)"
+    co_n=0; co_bad=0
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        co_n=$((co_n + 1))
+        [ "$d" = "$co_want" ] || co_bad=$((co_bad + 1))
+    done <<<"$co_defs"
+    if [ "$co_n" -ne "$want_n" ] || [ "$co_bad" -ne 0 ]; then
+        warn "$(basename "$self_file") の claudeonly の判定が ${CLAUDEONLY_PAT} と食い違います（定義 ${co_n} 個・期待 ${want_n} 個、違う定義 ${co_bad} 個。setup.sh と check 12 は同じ基準で Codex に写さない hook を除く）"
     fi
 done
 

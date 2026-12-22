@@ -11,8 +11,9 @@
 # - startup・resume・clear では何も出さない（matcher なしのグループに居るので、source をここで見る）
 # - git の外のセッションには何も出さない（毎回「無い」を出すと無視されるようになる）
 # - 本文を出すのは repo の tmp/ の中の、通常の・git に追跡されていないファイルだけ。hook の読み取りは
-#   Claude のファイルの検査を通らないので、symlink・repo の外・追跡済みは読まない。追跡の確認は
-#   ls-files の rc=1（未一致）だけを未追跡とし、128 など git の失敗は読まない（開く側に倒さない）
+#   Claude のファイルの検査を通らないので、symlink・repo の外・追跡済みは読まない。tmp を dir fd で開いて
+#   state.md を 1 つの fd で読み、検査と読み込みの実体をそろえる。追跡の確認は大小を区別しない照合で、
+#   一致したパスが同じ実体なら読まない。git の失敗（rc≠0）は読まない（開く側に倒さない）。読むのは先頭 64KiB まで
 # - 本文は 6,000 字で切り、出力全体を 1 万字未満に保つ（超えると Claude Code は先頭 2,000 字しか入れない）
 # - 照合の案内は毎回出す（保存の直後にも状態は変わる）。24 時間より古いときと、記録のブランチが今と違う・
 #   無いときは注意の行を足す（本文は出す。決めるのは作業者）
@@ -65,6 +66,8 @@ branch="$(git -C "$root" branch --show-current 2>/dev/null)" || branch=""
 
 # 境界の検査と整形は python で行う（字数を文字で数えるため。cut -c は多バイトで壊れる）。
 # プログラムはコマンド置換の外で読む（bash 3.2 は $(...) 内のヒアドキュメントで構文を誤ることがある）
+# 一時ファイルを作れないとヒアドキュメントが失敗して read が走らず、未設定のまま set -u で落ちるので先に空にする
+FORMAT_PY=""
 read -r -d '' FORMAT_PY <<'PY' || true
 import datetime, os, re, subprocess, sys
 
@@ -102,23 +105,74 @@ real_root = os.path.realpath(root)
 real_path = os.path.realpath(path)
 if not real_path.startswith(os.path.join(real_root, "tmp") + os.sep):
     refuse("repo の tmp/ の外")
+# 検査した実体と読む実体を 1 つの fd でそろえる（パスを開き直すと、間の差し替えで検査していないファイルを読む）。
+# tmp を symlink をたどらずに開き、その dir fd を基点に state.md を開く（O_NOFOLLOW はパスの末尾にしか効かない）
 try:
-    rc = subprocess.run(["git", "-C", root, "ls-files", "--error-unmatch", "--", "tmp/state.md"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode
-except Exception:
-    rc = -1
-if rc == 0:
-    refuse("git に追跡されている")
-if rc != 1:
-    refuse("追跡の確認に失敗")
+    dfd = os.open(os.path.join(root, "tmp"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open("state.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+except OSError as e:
+    import errno
+    if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+        refuse("確かめた後に差し替わった")
+    out([head + "（読めない）"])
+    print("unreadable", file=sys.stderr)
+    sys.exit(0)
+fst = os.fstat(fd)
+if not _stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+    refuse("確かめた後に差し替わった")
+try:
+    import fcntl
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is not None:
+        opened = fcntl.fcntl(fd, getpath, b"\0" * 1024).split(b"\0", 1)[0].decode("utf-8", "replace")
+        pst = os.stat(os.path.dirname(opened))
+        dst = os.fstat(dfd)
+        if (pst.st_dev, pst.st_ino) != (dst.st_dev, dst.st_ino):
+            refuse("確かめた後に差し替わった")
+except OSError:
+    refuse("確かめた後に差し替わった")
+st = fst
 
+# 追跡の確認は大小を区別せずに照合し、一致したパスが開いた fd と同じ実体なら読まない
+# （macOS の既定では tmp/State.md の追跡と tmp/state.md が同じ実体。大小を区別する環境では別の実体なので読む）
 try:
-    with open(path, encoding="utf-8", errors="replace") as fp:
-        body = fp.read()
+    r = subprocess.run(["git", "-C", root, "ls-files", "-z", "--", ":(icase,literal)tmp/state.md"],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    rc, listed = r.returncode, r.stdout
+except Exception:
+    rc, listed = -1, b""
+if rc != 0:
+    refuse("追跡の確認に失敗")
+for p in listed.split(b"\0"):
+    if not p:
+        continue
+    try:
+        tst = os.stat(os.path.join(root, os.fsdecode(p)))
+    except OSError:
+        continue
+    if (tst.st_dev, tst.st_ino) == (st.st_dev, st.st_ino):
+        refuse("git に追跡されている")
+
+MAX_BYTES = 65536
+chunks, got = [], 0
+try:
+    while got <= MAX_BYTES:
+        c = os.read(fd, MAX_BYTES + 1 - got)
+        if not c:
+            break
+        chunks.append(c)
+        got += len(c)
 except OSError:
     out([head + "（読めない）"])
     print("unreadable", file=sys.stderr)
     sys.exit(0)
+if got > MAX_BYTES:
+    # 上限で読むのを止めたことをログに残す（読んだバイト数。上限を外すと全サイズになる）
+    print("read_bytes=" + str(got), file=sys.stderr)
+raw = b"".join(chunks)
+over = got > MAX_BYTES
+# テキストモードの open と同じく改行を \n にそろえる（CRLF の frontmatter を読めるように）
+body = raw[:MAX_BYTES].decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 mtime = datetime.datetime.fromtimestamp(st.st_mtime).astimezone()
 age = datetime.datetime.now().astimezone() - mtime
@@ -140,12 +194,14 @@ if recorded is None or recorded != branch:
     lines.append("別の作業の記録の可能性（記録のブランチ: {}・今のブランチ: {}）".format(
         recorded if recorded else "なし", branch if branch else "なし"))
 
-if len(body) > LIMIT:
+if len(body) > LIMIT or over:
     body = body[:LIMIT] + "\n（以下略。続きは上のパスを Read）"
 lines.append("")
 lines.append(body.rstrip("\n"))
 out(lines)
 PY
+# 空のまま python3 -c "" を流すと何も出さずに rc=0 で終わり、失敗が残らない
+[ -n "$FORMAT_PY" ] || { log_line "error=program"; exit 0; }
 
 err_file="$(mktemp 2>/dev/null)" || err_file="/dev/null"
 python3 -c "$FORMAT_PY" "$state_path" "$root" "$branch" 2>"$err_file" || log_line "error=format"

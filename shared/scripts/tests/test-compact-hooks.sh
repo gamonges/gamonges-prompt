@@ -277,6 +277,113 @@ assert_rc "B-4 追跡の確認の失敗 rc 0" 0 "$RC"
 assert_has "B-4 追跡の確認の失敗は読まない" "$OUT" "（読まない: 追跡の確認に失敗）"
 assert_not_has "B-4 追跡の確認の失敗で本文を出さない" "$OUT" "「X は Y にする」"
 
+echo "== 書けない一時領域 =="
+# bash 3.2 のヒアドキュメントは一時ファイルを使うので、一時ファイルを作れないと黙って空になる（TMPDIR に書けないだけなら
+# /tmp に逃げるので、sandbox-exec で書き込みをログの置き場と /dev 以外すべて禁じる）。/bin/bash で起動する
+make_repo r11
+write_state wt-test
+mkdir -p "$LOGD"
+SB_PROFILE="(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"$LOGD\") (subpath \"/dev\"))"
+probe="$(sandbox-exec -p "$SB_PROFILE" /bin/bash -c 'cat <<EOF
+heredoc-ok
+EOF' 2>/dev/null)"
+if command -v sandbox-exec >/dev/null 2>&1 && [[ "$probe" != "heredoc-ok" ]]; then
+    OUT="$(pre_json "$R" | sandbox-exec -p "$SB_PROFILE" /bin/bash "$PRE" 2>/dev/null)"; RC=$?
+    assert_rc "T-6 一時ファイルを作れなくても PreCompact は rc 0" 0 "$RC"
+    assert_has "T-6 一時ファイルを作れなくても要約の指示を出す" "$OUT" "## 圧縮で残す項目"
+    reset_log
+    OUT="$(ss_json compact "$R" | sandbox-exec -p "$SB_PROFILE" /bin/bash "$SS" 2>/dev/null)"; RC=$?
+    assert_rc "T-7 一時ファイルを作れなくても SessionStart は rc 0" 0 "$RC"
+    assert_not_has "T-7 プログラムを読めないときは本文を出さない" "$OUT" "「X は Y にする」"
+    log_has "T-7 プログラムを読めないことをログに残す" "error=program"
+else
+    echo "[SKIP] T-6・T-7 sandbox-exec が無い、または一時ファイルを作れなくてもヒアドキュメントが失敗しない"
+fi
+
+echo "== 大文字・小文字の違う綴りの追跡 =="
+# 大小を区別しないファイルシステム（macOS の既定）では tmp/State.md と tmp/state.md は同じ実体
+make_repo r9
+mkdir -p "$R/tmp"
+printf 'CASE-PROBE\n' >"$R/tmp/State.md"
+if [[ "$(cat "$R/tmp/state.md" 2>/dev/null)" == "CASE-PROBE" ]]; then
+    rm -f "$R/tmp/State.md"
+    write_state wt-test
+    mv "$R/tmp/state.md" "$R/tmp/x.md" && mv "$R/tmp/x.md" "$R/tmp/State.md"
+    (cd "$R" && "$REAL_GIT" add -f tmp/State.md && "$REAL_GIT" -c user.email=t@example.invalid -c user.name=t commit -q -m track)
+    run_ss "$(ss_json compact "$R")"
+    assert_has "T-4 別の綴りで追跡された同じ実体は読まない" "$OUT" "（読まない: git に追跡されている）"
+    assert_not_has "T-4 別の綴りで追跡された本文を出さない" "$OUT" "「X は Y にする」"
+else
+    echo "[SKIP] T-4 大小を区別するファイルシステム（同じ実体を作れない）"
+fi
+# 綴りが一致しても別の実体なら読む（大小を区別する環境の共存の代わりに、ls-files が別の実体のパスと作業ツリーに無いパスを返す偽の git で突く）
+make_repo r10
+write_state wt-test
+printf 'OTHER-COPY\n' >"$R/tmp/other-copy.md"
+mkdir -p "$BASE/listgit"
+cat >"$BASE/listgit/git" <<EOF
+#!/bin/bash
+for a in "\$@"; do [ "\$a" = ls-files ] && { printf 'tmp/missing.md\0tmp/other-copy.md\0'; exit 0; }; done
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$BASE/listgit/git"
+OUT="$(ss_json compact "$R" | PATH="$BASE/listgit:$PATH" bash "$SS" 2>/dev/null)"; RC=$?
+assert_rc "T-5 別の実体の一致 rc 0" 0 "$RC"
+assert_has "T-5 一致したパスが別の実体なら本文を出す" "$OUT" "「X は Y にする」"
+
+echo "== 確かめた後の差し替え =="
+# 検査（lstat・realpath）と open の間の窓を、ls-files を呼んだ偽の git の中で決定的に作る。差し替えの後は rc=1（未追跡）。
+# 判定は「repo の外の目印の語が出ない」だけにする。追跡の確認が open の後にある版では、差し替えは開いた後に起き、
+# fd は元のファイルを指したまま読むので、拒否にはならない（漏れないことだけが不変）
+mkdir -p "$BASE/outside2/dir"
+printf 'OUTSIDE-380\n' >"$BASE/outside2/secret"
+printf -- '---\ntype: State\ntitle: x\ndescription: x\nstatus: stable\ntask: T\nbranch: wt-test\n---\nOUTSIDE-380\n' >"$BASE/outside2/dir/state.md"
+mkdir -p "$BASE/swapgit"
+cat >"$BASE/swapgit/git" <<EOF
+#!/bin/bash
+for a in "\$@"; do
+    if [ "\$a" = ls-files ]; then
+        case "\$SWAP_MODE" in
+            file) rm -f "\$SWAP_ROOT/tmp/state.md"; ln -s "$BASE/outside2/secret" "\$SWAP_ROOT/tmp/state.md" ;;
+            dir) mv "\$SWAP_ROOT/tmp" "\$SWAP_ROOT/tmp.bak"; ln -s "$BASE/outside2/dir" "\$SWAP_ROOT/tmp" ;;
+        esac
+        exit 1
+    fi
+done
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$BASE/swapgit/git"
+for mode in file dir; do
+    make_repo "rs-$mode"
+    write_state wt-test
+    OUT="$(ss_json compact "$R" | SWAP_MODE="$mode" SWAP_ROOT="$R" PATH="$BASE/swapgit:$PATH" bash "$SS" 2>/dev/null)"; RC=$?
+    assert_rc "T-1 [$mode] 差し替えでも rc 0" 0 "$RC"
+    assert_not_has "T-1 [$mode] 確かめた後に差し替えた repo の外の本文を出さない" "$OUT" "OUTSIDE-380"
+done
+
+echo "== 読む量の上限と改行 =="
+make_repo r8
+write_state wt-test
+python3 - "$R/tmp/state.md" <<'PY'
+import sys
+with open(sys.argv[1], "a", encoding="utf-8") as fp:
+    fp.write("x" * 200000 + "\n")
+PY
+reset_log
+run_ss "$(ss_json compact "$R")"
+assert_has "T-2 大きいファイルも先頭は出す" "$OUT" "「X は Y にする」"
+assert_has "T-2 大きいファイルは切り詰める" "$OUT" "（以下略。続きは上のパスを Read）"
+log_has "T-2 読む量は上限 + 1 バイトまで" "read_bytes=65537"
+python3 - "$R/tmp/state.md" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read().split("x" * 10)[0]
+open(p, "w", encoding="utf-8", newline="").write(s.replace("\n", "\r\n"))
+PY
+run_ss "$(ss_json compact "$R")"
+assert_has "T-3 CRLF でも本文を出す" "$OUT" "「X は Y にする」"
+assert_not_has "T-3 CRLF でも同じブランチなら別の作業の行なし" "$OUT" "別の作業の記録の可能性"
+
 echo "== 別の作業の記録 =="
 make_repo r5
 write_state other-branch

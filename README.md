@@ -115,7 +115,7 @@ bash shared/scripts/tests/test-predeploy-check.sh  # 配備の前の前提の照
 bash shared/scripts/tests/test-review-to-atlas-notes.sh  # review-to-atlas-notes.py の挙動（偽の gh・偽の atlas-notes。python3 と /usr/bin/python3）。スクリプトを編集したら
 bash shared/scripts/tests/test-disk-cleanup.sh   # disk-cleanup.sh の挙動（偽のコマンド。/bin/bash 3.2 でも）。disk-cleanup.sh を編集したら
 bash shared/scripts/tests/test-kaizen-registry.sh  # 有効性の確認の登録簿の CLI（kaizen-registry.py。偽の git repo。python3 と /usr/bin/python3）とセッション開始の表示の hook。CLI・hook・正典（series-retro/reference/registry.md）を編集したら
-bash shared/scripts/tests/test-compact-hooks.sh  # 圧縮の前後の hook（hook-precompact-keep.sh・hook-compact-state.sh。偽の git repo・ls-files だけ失敗する偽の git）。hook か正典（brief/reference/state-file.md）を編集したら
+bash shared/scripts/tests/test-compact-hooks.sh  # 圧縮の前後の hook（hook-precompact-keep.sh・hook-compact-state.sh。偽の git repo・ls-files だけ失敗・差し替える偽の git）。hook か正典（brief/reference/state-file.md）を編集したら
 bash shared/scripts/tests/test-stg-preflight.sh  # STG 検証の前の preflight CLI（stg-preflight.py。偽の Redash gateway・偽の gh。python3 と /usr/bin/python3）。stg-preflight.py か、series-run の worker-spec.md の preflight の手順を編集したら（テストが worker-spec の preflight の項目の語の存在を確かめる）
 bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル検査の hook（偽の gh・実物と同じ構成の偽のロック。/bin/bash 3.2）。hook-pr-local-checks.sh を編集したら
 bash shared/scripts/tests/test-heavy-lock.sh     # マシン全体の重い処理のロック（偽の処理 sleep・repo 側のロックと同じ取り方の偽の持ち主）。heavy-lock.sh を編集したら
@@ -364,11 +364,11 @@ draft の PR では CI が skip されるので、段に固有の型エラー・
 
 自動圧縮で、オーナーの決定・禁止・未決・今どこか・次の一手が要約から抜けないようにする。書式の正典は `shared/skills/brief/reference/state-file.md`。
 
-- **圧縮の前**: `hook-precompact-keep.sh`（PreCompact。手動の `/compact` と自動の圧縮の両方）が、要約の先頭に `## 圧縮で残す項目` の節を置いて 5 項目を書くよう指示する。stdout が要約の指示になる
+- **圧縮の前**: `hook-precompact-keep.sh`（PreCompact。手動の `/compact` と自動の圧縮の両方で発火する。自動の圧縮での効き方は実機で未確認）が、要約の先頭に `## 圧縮で残す項目` の節を置いて 5 項目を書くよう指示する。stdout が要約の指示になる
 - **圧縮の後**: `hook-compact-state.sh`（SessionStart の自前グループ 0 の末尾。source が compact のときだけ動く）が、worktree の `tmp/state.md`（`git rev-parse --show-toplevel` の下）のパス・更新時刻・照合の案内・本文（先頭 6,000 字）を入れ直す。24 時間より古いときと、frontmatter の `branch:` が今のブランチと違う・無いとき（detached HEAD を含む）は注意の行を足す
 - **書く人**: 作業者。Kaka が立てる worker には `shared/worker-rules/common.md` の 1 行で届く（install で `~/.claude/worker-rules/` へ）。hook は読むだけ。規則の届かないセッションでも hook は動き、状態ファイルが無ければ「無い」の 1 行だけが入る
 - **止めない**: どちらも内部で何が失敗しても exit 0。exit 2・`decision:block` を出さない（自動の圧縮を止めると窓が溢れたまま作業が止まる）。失敗は `~/.claude/logs/hook-trace.log` に 1 行
-- **読み取りの境界**: hook の読み取りは Claude のファイルの検査を通らないので、symlink・repo の `tmp/` の外・git に追跡されたファイルは読まない。追跡の確認は `git ls-files --error-unmatch` の rc=1 だけを未追跡とし、git の失敗（128 など）では読まない
+- **読み取りの境界**: hook の読み取りは Claude のファイルの検査を通らないので、symlink・repo の `tmp/` の外・git に追跡されたファイルは読まない。`tmp` を dir fd で開いて `state.md` を 1 つの fd で読み、検査した実体と読む実体をそろえる（間の差し替えで外のファイルを読まない）。追跡の確認は大小を区別しない照合（`:(icase,literal)`）で、一致したパスが同じ実体なら読まない。git の失敗（rc≠0）では読まない。読むのは先頭 64KiB まで
 - **Codex には写さない**: Codex の PreCompact は plain stdout を捨てる。`setup.sh` と `verify-skills.sh` の check 12 が同じ `claudeonly` の判定で 2 本を除き、hooks.json に入っていれば check 12 が warn する（`./setup.sh install` し直すと消える）。Codex の worker は再開・圧縮の後に状態ファイルを自分で Read する
 - **反映の確かめ方**: マージと `./setup.sh install` の後、Orca のプロファイル（`~/Library/Application Support/orca/claude-profiles/<id>/home/settings.json`）の `hooks.PreCompact` と SessionStart のグループ 0 が repo の版と同じかを JSON で比べる。Orca が `~/.claude/settings.json` から同期する時機は確かめていない。違えば worker を開き直してから比べ直す
 

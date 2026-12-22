@@ -2042,6 +2042,21 @@ assert_eq "前提: mini repo の setup.sh の claudeonly を全部書き換え�
 out="$(verify_run "$HV" "$MINI5/shared/scripts/verify-skills.sh")"
 assert_contains "C-40 (7) claudeonly の食い違いを check 7(1) が warn" "$(verify_section "$out" '7(1)')" "claudeonly"
 
+# (8) jq の定義の複製の 1 つだけを書き換える。どこか 1 か所に元の文字列が残っていても warn する（setup.sh は 2 か所、verify は 3 か所）
+# 書き換えない mini repo では warn しない（warn の語が別の理由で出ていないことの確かめ）
+MINI6="$(make_mini_repo claudeonly-base)"
+out="$(verify_run "$HV" "$MINI6/shared/scripts/verify-skills.sh")"
+assert_not_contains "C-40 (8) 書き換えない mini repo では check 7(1) は claudeonly を warn しない" "$(verify_section "$out" '7(1)')" "claudeonly"
+for target in setup.sh shared/scripts/verify-skills.sh; do
+    MINI7="$(make_mini_repo "claudeonly-one-$(basename "$target" .sh)")"
+    before="$(grep -c -F 'hook-precompact-keep|hook-compact-state' "$MINI7/$target")"
+    perl -i -pe 'if (!$done && /def claudeonly/ && s/hook-precompact-keep\|hook-compact-state/hook-precompact-keep|hook-other/) { $done = 1 }' "$MINI7/$target"
+    after="$(grep -c -F 'hook-precompact-keep|hook-compact-state' "$MINI7/$target")"
+    assert_eq "前提: $target の複製のうち 1 つだけを書き換えた" "$((before - 1))" "$after"
+    out="$(verify_run "$HV" "$MINI7/shared/scripts/verify-skills.sh")"
+    assert_contains "C-40 (8) $target の複製の 1 つだけの食い違いを check 7(1) が warn" "$(verify_section "$out" '7(1)')" "claudeonly"
+done
+
 # --- C-6: check 9（Codex の暗黙起動の抑止）の検出力。disable-model-invocation と agents/openai.yaml の集合のずれ ---
 # skills を改変するので、実ディレクトリのコピーにした mini repo で行う（make_mini_repo の skills は実 repo への symlink）
 c6_case() {  # $1=ケース名, $2=改変（mini repo のパスを $MC で参照する）, $3=名指しされる skill
