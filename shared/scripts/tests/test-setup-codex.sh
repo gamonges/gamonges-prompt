@@ -907,16 +907,19 @@ echo "== C-8〜C-16: Codex 側の配置 =="
 
 # 「自前」の定義（setup.sh と同じ）: command が /.claude/scripts/ を含む。settings.json の command は
 # リテラルの絶対パス（/Users/<user>/.claude/scripts/…）なので、$HOME での前方一致にすると sandbox HOME で 0 件になる
-SELF_COUNT="$(jq '[.hooks[][] | .hooks[] | (.command // "") | select(contains("/.claude/scripts/"))] | length' "$REPO_ROOT/claude/settings.json")"
+# Claude にだけ置く hook（setup.sh・verify-skills.sh の claudeonly と同じ文字列。Codex の hooks.json には写さない）
+CLAUDEONLY_DEF='def claudeonly: ((.command // "") | test("/(hook-precompact-keep|hook-compact-state)\\.sh$"));'
+SELF_COUNT="$(jq "$CLAUDEONLY_DEF"' [.hooks[][] | .hooks[] | select(((.command // "") | contains("/.claude/scripts/")) and (claudeonly | not))] | length' "$REPO_ROOT/claude/settings.json")"
 assert_positive "前提: settings.json から自前 hook を抽出できている（0 件だと以降の全ケースが空振りする）" "$SELF_COUNT"
 
 # 実機と同じ並びの hooks.json: 各イベントの先頭に settings.json と同一の自前グループ、その後ろに Orca・Muxy
 make_real_hooks_json() {  # $1=出力ファイル
-    jq '
+    jq "$CLAUDEONLY_DEF"'
       def selfhook: ((.command // "") | contains("/.claude/scripts/"));
       { hooks: (
           .hooks
-          | with_entries(.value |= [ .[] | select(.hooks | length > 0 and all(.[]; selfhook)) ])
+          | with_entries(.value |= [ .[] | select(.hooks | length > 0 and all(.[]; selfhook))
+                                         | .hooks |= map(select(claudeonly | not)) | select(.hooks | length > 0) ])
           | with_entries(select(.value | length > 0))
         ) }
       | .hooks |= (
@@ -1291,12 +1294,14 @@ assert_contains "C-15 [競合] 残りの撤去を最後まで続ける" "$(last_
 
 # --- settings.json を読めない・自前 hook が 0 本: 既存の自前 hook を撤去せず、書き込まずエラー ---
 # settings.json の読み損ないで自前 hook を全部外すと、Codex のガードが黙ってすべて開く。撤去は uninstall の役目
-for kind in broken empty nohooks; do
+for kind in broken empty nohooks claudeonly; do
     MS="$(make_mini_repo "settings-$kind")"
     case "$kind" in
         broken) printf '%s' '{"hooks": {broken' >"$MS/claude/settings.json" ;;
         empty) : >"$MS/claude/settings.json" ;;
         nohooks) printf '%s\n' '{"env":{}}' >"$MS/claude/settings.json" ;;
+        # 自前 hook が Codex に写さない 2 本だけ。写す数は 0 なので、撤去せずに止まる（全部外すとガードが開く）
+        claudeonly) printf '%s\n' '{"hooks":{"PreCompact":[{"hooks":[{"type":"command","command":"/Users/x/.claude/scripts/hook-precompact-keep.sh"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"/Users/x/.claude/scripts/hook-compact-state.sh"}]}]}}' >"$MS/claude/settings.json" ;;
     esac
     HSJ="$(make_codex_home "settings-$kind")"
     cp -p "$HSJ/.codex/hooks.json" "$WORK/hsj.snapshot"
@@ -1305,7 +1310,7 @@ for kind in broken empty nohooks; do
     assert_eq "C-14 [settings.json: $kind] 既存の hooks.json を書き換えない（自前 hook を撤去しない）" "0" \
         "$(cmp -s "$WORK/hsj.snapshot" "$HSJ/.codex/hooks.json"; echo $?)"
     case "$kind" in
-        nohooks) assert_contains "C-14 [settings.json: $kind] 撤去は uninstall の役目だと知らせる" "$(last_out)" "撤去は ./setup.sh uninstall の役目" ;;
+        nohooks|claudeonly) assert_contains "C-14 [settings.json: $kind] 撤去は uninstall の役目だと知らせる" "$(last_out)" "撤去は ./setup.sh uninstall の役目" ;;
         *) assert_contains "C-14 [settings.json: $kind] settings.json を読めないと知らせる" "$(last_out)" "を JSON のオブジェクトとして読めません" ;;
     esac
     assert_eq "C-14 [settings.json: $kind] ~/.codex に hooks.json.* の残骸を残さない" "0" \
@@ -1986,6 +1991,71 @@ printf '%s\n' '' '# 一覧に無い hook が ask を直書きした（Codex で�
     'echo '"'"'{"hookSpecificOutput":{"permissionDecision": "ask"}}'"'" >>"$MINI3/shared/scripts/hook-block-full-lint.sh"
 out="$(verify_run "$HM1" "$MINI3/shared/scripts/verify-skills.sh")"
 assert_contains "C-28 decide_ask_or_deny を通らない ask の直書きは check 7(1) が warn（hook 名を名指し）" "$(verify_section "$out" '7(1)')" "hook-block-full-lint.sh"
+
+# --- C-40: Claude にだけ置く hook（claudeonly）は Codex の hooks.json に写さず、混入は check 12 が warn ---
+claudeonly_count() {  # $1=hooks.json → claudeonly の hook の数
+    jq "$CLAUDEONLY_DEF"' [.hooks[]?[]? | .hooks[]? | select(claudeonly)] | length' "$1"
+}
+self_rows() {  # $1=hooks.json → 自前 hook の (event, グループ index, hook index, command)
+    jq -c '[.hooks | to_entries[] | .key as $e | .value | to_entries[] | .key as $g
+            | .value.hooks | to_entries[] | select((.value.command // "") | contains("/.claude/scripts/"))
+            | [$e, $g, .key, .value.command]]' "$1"
+}
+assert_eq "前提: settings.json に claudeonly の hook が 2 本ある（0 だと以降が空振りする）" "2" \
+    "$(jq "$CLAUDEONLY_DEF"' [.hooks[][] | .hooks[] | select(claudeonly)] | length' "$REPO_ROOT/claude/settings.json")"
+HO="$(make_codex_home claudeonly)"
+self_before="$(self_rows "$HO/.codex/hooks.json")"; other_before="$(non_self_positions "$HO/.codex/hooks.json")"
+run_setup "$HO" install
+assert_eq "C-40 install は成功する" "0" "$(last_rc)"
+assert_eq "C-40 (1) install 後の hooks.json に claudeonly の hook が無い" "0" "$(claudeonly_count "$HO/.codex/hooks.json")"
+assert_eq "C-40 (2) 自前 hook の (イベント・グループ・hook・command) が install の前と同じ" "$self_before" "$(self_rows "$HO/.codex/hooks.json")"
+assert_eq "C-40 (2) Orca・Muxy の位置が install の前と同じ" "$other_before" "$(non_self_positions "$HO/.codex/hooks.json")"
+
+# (4) PreCompact に混入（信頼キーも足す）。PreCompact は settings から作る自前グループが 0 なので、位置の照合では捕まらない
+HX1="$(make_verify_home mixpre)"
+jq '.hooks.PreCompact = [{hooks: [{type: "command", command: "/Users/x/.claude/scripts/hook-precompact-keep.sh"}]}]' \
+    "$HX1/.codex/hooks.json" >"$WORK/hx1.json" && cp "$WORK/hx1.json" "$HX1/.codex/hooks.json"
+make_trust_toml "$HX1/.codex/hooks.json" "$HX1/.codex/config.toml"
+assert_eq "前提: PreCompact に混入させた" "1" "$(claudeonly_count "$HX1/.codex/hooks.json")"
+out="$(verify_run "$HX1")"; sec12="$(verify_section "$out" 12)"
+assert_contains "C-40 (4) PreCompact への混入を check 12 が warn" "$sec12" "Codex に写さない hook"
+assert_contains "C-40 (4) warn は hook を名指しする" "$sec12" "hook-precompact-keep.sh"
+
+# (5) SessionStart の先頭の自前グループに混入（信頼キーも足す）
+HX2="$(make_verify_home mixss)"
+jq '.hooks.SessionStart[0].hooks += [{type: "command", command: "/Users/x/.claude/scripts/hook-compact-state.sh"}]' \
+    "$HX2/.codex/hooks.json" >"$WORK/hx2.json" && cp "$WORK/hx2.json" "$HX2/.codex/hooks.json"
+make_trust_toml "$HX2/.codex/hooks.json" "$HX2/.codex/config.toml"
+out="$(verify_run "$HX2")"; sec12="$(verify_section "$out" 12)"
+assert_contains "C-40 (5) SessionStart の先頭グループへの混入を check 12 が warn" "$sec12" "hook-compact-state.sh"
+# (6) install し直すと、先頭の自前グループの差し替えで混入が消える
+run_setup "$HX2" install
+assert_eq "C-40 (6) 混入した hooks.json への install は成功する" "0" "$(last_rc)"
+assert_eq "C-40 (6) install し直すと混入が消える" "0" "$(claudeonly_count "$HX2/.codex/hooks.json")"
+run_setup "$HX1" install
+assert_eq "C-40 (6) PreCompact の混入も install し直すと消える" "0" "$(claudeonly_count "$HX1/.codex/hooks.json")"
+
+# (7) claudeonly の文字列が setup.sh と verify で食い違う（片方だけ直した）
+MINI5="$(make_mini_repo claudeonly)"
+perl -i -pe 's/hook-precompact-keep\|hook-compact-state/hook-precompact-keep|hook-other/' "$MINI5/setup.sh"
+assert_eq "前提: mini repo の setup.sh の claudeonly を全部書き換えられた（元の文字列が残らない）" "0" "$(grep -c -F 'hook-precompact-keep|hook-compact-state' "$MINI5/setup.sh")"
+out="$(verify_run "$HV" "$MINI5/shared/scripts/verify-skills.sh")"
+assert_contains "C-40 (7) claudeonly の食い違いを check 7(1) が warn" "$(verify_section "$out" '7(1)')" "claudeonly"
+
+# (8) jq の定義の複製の 1 つだけを書き換える。どこか 1 か所に元の文字列が残っていても warn する（setup.sh は 2 か所、verify は 3 か所）
+# 書き換えない mini repo では warn しない（warn の語が別の理由で出ていないことの確かめ）
+MINI6="$(make_mini_repo claudeonly-base)"
+out="$(verify_run "$HV" "$MINI6/shared/scripts/verify-skills.sh")"
+assert_not_contains "C-40 (8) 書き換えない mini repo では check 7(1) は claudeonly を warn しない" "$(verify_section "$out" '7(1)')" "claudeonly"
+for target in setup.sh shared/scripts/verify-skills.sh; do
+    MINI7="$(make_mini_repo "claudeonly-one-$(basename "$target" .sh)")"
+    before="$(grep -c -F 'hook-precompact-keep|hook-compact-state' "$MINI7/$target")"
+    perl -i -pe 'if (!$done && /def claudeonly/ && s/hook-precompact-keep\|hook-compact-state/hook-precompact-keep|hook-other/) { $done = 1 }' "$MINI7/$target"
+    after="$(grep -c -F 'hook-precompact-keep|hook-compact-state' "$MINI7/$target")"
+    assert_eq "前提: $target の複製のうち 1 つだけを書き換えた" "$((before - 1))" "$after"
+    out="$(verify_run "$HV" "$MINI7/shared/scripts/verify-skills.sh")"
+    assert_contains "C-40 (8) $target の複製の 1 つだけの食い違いを check 7(1) が warn" "$(verify_section "$out" '7(1)')" "claudeonly"
+done
 
 # --- C-6: check 9（Codex の暗黙起動の抑止）の検出力。disable-model-invocation と agents/openai.yaml の集合のずれ ---
 # skills を改変するので、実ディレクトリのコピーにした mini repo で行う（make_mini_repo の skills は実 repo への symlink）

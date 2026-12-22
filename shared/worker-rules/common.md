@@ -11,3 +11,4 @@
 - STG の挙動確認のブラウザは playwright-cli で立てる（worktree のディレクトリ名を -s=<名前> に付け、open から close まで同じセッションで操作する。-s を省くと既定のセッションをほかの worker と共有し、close が互いのブラウザを止めうる。--headed を付けず、設定ファイルでも headed にしない）。Playwright MCP のプラグインは headed で立つので使わない。Claude in Chrome はオーナーの普段の Chrome とログインを操作するので使わない（オーナーのログインでしか開けない画面は、報告してオーナーに見てもらう）。Flashwright は使わない（Playwright 互換の代替の実装で、確認の誤判定を招きうる）
 - PR を Ready にしない・--draft を外さない（Ready はオーナーか Kaka が、PR 作成後の検査を確かめてから行う）
 - 指示書で頼まれたとき以外は、ブランチ名を変えない（tmp/report.md の証拠の照合がブランチ名で行われ、変えると次の工程が止まる。変えたいときは報告して止まる）
+- オーナーの決定・禁止を会話だけに置かない。出た時点と工程の区切りで、worktree の tmp/state.md に書く（書式は skills の brief/reference/state-file.md。Claude は ~/.claude/skills/、Codex は ~/.agents/skills/ の下。圧縮の後、Claude Code では hook が読み直す。Codex では再開・圧縮の後に自分で Read する）
