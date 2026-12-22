@@ -17,13 +17,13 @@ python3 <skill>/scripts/pr_visual.py publish --facts <dir>/facts.json --data <di
 ## 手順
 
 1. **作業場所を作る**: `mkdir -p tmp/pr-visual && mktemp -d tmp/pr-visual/<owner>__<repo>-<番号>.XXXXXX`。出たパスを `<dir>` とし、以後の呼び出しに値で書き込む。前の実行のディレクトリは使い回さない（別のセッションが同じ PR を作っていると、見せた HTML と承認が入れ替わる）。md は置かない
-2. **材料を集める**: `facts` を流す。`--plan` の要否と流し直しは「計画の選び方」
+2. **材料を集める**: `facts` を流す。`--plan` の要否と流し直しは「計画の選び方」。「警告: この PR はマージ済みで」（または「閉じていて」）が出たら、`publish` まで進めないことを先に報告し、HTML だけを作るかを確かめる
 3. **コードを読む版をそろえる**: 読むのは facts の `head_sha` の中身。作業ツリーのファイルは読まない（コミットしていない変更が混ざる）
    - 手元の checkout が対象の repo で、そのコミットがあれば（`git cat-file -e <SHA>^{commit}`）`git show <SHA>:<パス>`
    - 無ければ（別の repo の PR を含む）`gh api --hostname github.com -H "Accept: application/vnd.github.raw+json" "repos/<owner>/<repo>/contents/<パス>?ref=<SHA>"`
    - head に無いファイル（削除・改名の前）は、facts の `merge_base` の版で読む
 4. **`data.json` を書く**: 意図（課題・目的・方法）は計画から、構造（流れ・箱・矢印）は差分とコードから。食い違えば差分を正とし、`changes_from_plan` に 1 行で書く。箱はファイルではなく役割のまとまりにする。層・領域・またぐ結合・状態・順番は、下の各節で決める。状態の図を描くなら、値を定義するファイルを `--state-file` に渡して `facts` を流し直す（前の回の `--plan` と `--state-file` は引き継がれないので、すべて付ける）
-5. **`build` を流し、できた HTML を読む**: stderr の「図に入っているファイル」の数と「図に無い値の候補」を見て、抜けが意図どおりかを確かめる。stdout の sha256 を控える
+5. **`build` を流し、できた HTML を読む**: stderr の「図に入っているファイル」の数と「図に無い値の候補」を見て、抜けが意図どおりかを確かめる。「図の中で名前が切れた」の警告が出たら、名前を短くして `build` を流し直す。stdout の sha256 を控える
 6. **`publish` を流す**: 控えた sha256 を渡す。作ったばかりの PR では `--require-marker` も付ける（本文に目印が無いことを、本文が入っていない印として rc=7 で伝える）。オーナーが先に見ると決めた PR（人が書いた既存の PR など）では、ここで止めて PR の URL・HTML・sha256 を見せる。許可はその sha256 に対するもので、作り直したらもう一度見せる
 7. **報告する**: 図解の URL、または失敗の理由とやり直しの 1 行（`/create-pr --visual <PR の URL>`。rc=7 は、下の「rc=7 の理由と次の行動」に従う）。stderr の「警告:」の行（別の編集を上書きしていないかを確かめられなかった、など）と、`omitted` に書いた理由も 1 行ずつ出す
 
@@ -34,9 +34,12 @@ python3 <skill>/scripts/pr_visual.py publish --facts <dir>/facts.json --data <di
 `matched`（差分のファイルのうち、計画の文面に出てくる数）は、計画を渡した `facts` だけが出す。順を固定する:
 
 1. `--plan` なしで `facts` を流す
-2. 候補を決める（`tmp/plan.md`。topic の PR なら下の節）
+2. 候補を決める（`tmp/plan.md` と、上書きの前に残した写し `tmp/plan.archived-*.md`。`tmp/fix-plan*.md` は入れない。修正だけの計画なので。topic の PR なら下の節）
 3. 候補を `--plan` に並べ、同じ `--out` に `facts` を流し直す。`head_sha` が前と違えば 2 からやり直す
-4. 出た `plans[]` を下の表に当てる
+4. 出た `plans[]` のうち `tmp/plan.md` を下の表に当てる。写しを見るのは、`tmp/plan.md` が当たらないときだけ（マージの後に、次の作業の計画で上書きされている）
+   - 同じ題名の写しは同じ計画の版なので、名前の日時が最も新しい 1 つに絞る（古い版の方が `matched` が多くても使わない）
+   - 残りを下の表に当て、当たるもののうち `matched` が最も多いものを使う。1 つも当たらなければ「使わない」の行（`source` は `diff`）
+   - 写しを使ったら `source` は `plan` とし、`source_note` には「退避した版の計画を使った」とだけ書く。写しの名前は書かない（名前には自由記述の理由が入り、`source_note` は図解の冒頭に出る）。どの写しかは手順 7 の報告に書く
 
 | 場合 | 使う計画 | `source` |
 |------|---------|----------|
@@ -53,7 +56,7 @@ python3 <skill>/scripts/pr_visual.py publish --facts <dir>/facts.json --data <di
 
 1. topic に入った子の PR を引く: `gh pr list --repo github.com/<owner>/<repo> --base <PR の head のブランチ> --state merged --limit 100 --json number,title,headRefName,body`。ちょうど 100 件なら、欠けうると `source_note` に書く
 2. series.md（`/create-pr --visual <PR> <series.md>` で渡されたもの。無ければ、今の worktree の `tmp/context.md` の `series:`）の `## 段` から、リポジトリが同じで、PR の番号が 1 にある段だけを選ぶ。series.md が無い・読めないなら、1 の子の PR の本文と差分だけで書く（`source` は `diff`）
-3. 選んだ段の worktree の `tmp/plan.md` を `--plan` に並べる。同じ worktree の計画は 1 回だけ。計画の題名が子の PR と合わない（worktree を使い回して、後の段の計画に替わっている）・`matched` が 0・worktree が空か無いなら、その段は計画なしとし、子の PR の「要するに」と差分で補う
+3. 選んだ段の worktree の `tmp/plan.md` と `tmp/plan.archived-*.md` を `--plan` に並べ、段ごとに上の 4 の選び方を当てる。同じ worktree の計画は 1 回だけ。計画の題名が子の PR と合わない（worktree を使い回して、後の段の計画に替わっている）・`matched` が 0・worktree が空か無いなら、その段は計画なしとし、子の PR の「要するに」と差分で補う
 4. 横断計画（`outline:`）からは、全体の課題と目的だけを取る。選ばなかった段の処理は描かない
 5. 計画で書けた段と、差分で補った段の数を `source_note` に書く。計画で書けた段が 0 なら `source` は `diff`
 
@@ -213,7 +216,7 @@ topic 以外のブランチ（別の段）にマージされた段は、1 の一
 | `states` | 0〜2 枚。値 2〜8・移り変わり 1〜12。`files` は `--state-file` に渡したもの。`initial` はちょうど 1。矢印の `new`（この PR で足した）と `skip`（間の状態を省いた）は、どちらか一方だけ。`skip` があれば、値が 8 つ以内でも題名に「一部」が要る |
 | `sequences` | 0〜2 枚。主体 2〜5・手順 2〜12。`type` は `call`・`async`（待たない）・`reply`。`after`（先に済んでいるべき手順の番号）と `reason` の組が 1 つ以上要る |
 | `omitted` | `states`・`sequences` が空のとき、流れに `fail` が無いときに、その鍵で理由を 1 行 |
-| 字数 | 名前・見出し 60 字、説明 160 字、`source_note`・`layer_basis`・`domain_basis` 120 字、またぐ矢印の文字 40 字。図の中に入るのはもっと短く、超えると場所と入る字数を出して止まる。全角での目安: 流れの名前 22 字（始まり・終わりは 15 字）と説明 51 字、状態の名前 10 字、順番の手順 26 字（主体が 5 つなら 18 字。自分への呼び出しは 22 字、5 つなら 14 字）と理由 57 字 |
+| 字数 | 名前・見出し 60 字、説明 160 字、`source_note`・`layer_basis`・`domain_basis` 120 字、またぐ矢印の文字 40 字。図の中に入るのはもっと短く、流れ・状態・順番の文字は、超えると場所と入る字数を出して止まる（箱・層・領域の名前は … で切って警告する）。全角での目安: 流れの名前 22 字（始まり・終わりは 15 字）と説明 51 字、状態の名前 10 字、順番の手順 26 字（主体が 5 つなら 18 字。自分への呼び出しは 22 字、5 つなら 14 字）と理由 57 字 |
 | 図の合計 | 流れを含めて 8 枚まで |
 
 ## 大きな PR

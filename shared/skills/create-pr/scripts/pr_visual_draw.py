@@ -57,21 +57,29 @@ def _latin(c):
     return c.isascii() and c.isalnum()
 
 
+NO_HEAD = "、。）」？ー・』】］｝，．：；！々ぁぃぅぇぉっゃゅょァィゥェォッャュョ"  # 行頭に来ると読みにくい字
+NO_TAIL = "（「『【［｛"  # 行末に来ると読みにくい字
+
+
+def _split(t, px, size, words):
+    """t の最後の字が 1 行に入らないときに、次の行を始める位置。前の行に 1 字は残し、守れる位置が無ければ最後の字から始める"""
+    for whole in (True, False) if words else (False,):  # 英単語の途中では折り返さない（1 行より長い単語は除く）
+        for k in range(len(t) - 1, 0, -1):
+            if units(t[k:]) * size > px:
+                break
+            if t[k] not in NO_HEAD and t[k - 1] not in NO_TAIL and not (whole and _latin(t[k - 1]) and _latin(t[k])):
+                return k
+    return len(t) - 1
+
+
 def _break(s, px, size, n):
     """n 行までに折り返す。戻り値は（行の並び, 入りきらなかったか）"""
     out, cur = [], ""
     for ch in s:
         if units(cur + ch) * size > px:
-            if ch in "、。）」？ー" and len(cur) > 1:  # 行頭に来ると読みにくい字は、前の字ごと次の行へ送る
-                cur, ch = cur[:-1], cur[-1] + ch
-            elif len(out) < n - 1 and _latin(ch):  # 英単語の途中では折り返さない（1 行より長い単語は除く）
-                k = len(cur)
-                while k and _latin(cur[k - 1]):
-                    k -= 1
-                if k:
-                    cur, ch = cur[:k], cur[k:] + ch
-            out.append(cur)
-            cur = ch
+            k = _split(cur + ch, px, size, len(out) < n - 1)
+            out.append((cur + ch)[:k])
+            cur = (cur + ch)[k:]
             if len(out) == n:
                 out[-1] = out[-1][:-1] + "…"
                 return out, True
@@ -95,9 +103,22 @@ def wrap(s, px, size, n):
 def fit(where, s, px, size, n, lead=""):
     """折り返し、入りきらなければ止める（説明を黙って切らないため）。lead は、描く側が頭に足す印"""
     if _break(lead + s, px, size, n)[1]:
-        most = int(px / size - units(lead)) + int(px / size) * (n - 1)
-        raise DrawError(where, "長すぎて図に入らない（全角で %d 字まで）" % most)
+        raise DrawError(where, "長すぎて図に入らない（全角で %d 字まで）" % room(px, size, n, lead))
     return wrap(lead + s, px, size, n)
+
+
+def room(px, size, n, lead=""):
+    """n 行に入る全角の字数"""
+    return int(px / size - units(lead)) + int(px / size) * (n - 1)
+
+
+def short(where, s, px, size, n, cuts):
+    """折り返し、入りきらなければ … で切って cuts に残す（全文は <title> にある）。
+    where は書き手のデータの名前。同じ名前が 2 か所に出るときは、狭い方の字数を残す。
+    線を引き終えてから呼ぶこと（描き直しで捨てた図の分を残さない）"""
+    if _break(s, px, size, n)[1]:
+        cuts[where] = min(cuts.get(where, 999), room(px, size, n))
+    return wrap(s, px, size, n)
 
 
 def text(x, y, lines, cls, size, lh=0, anchor="start"):
@@ -173,6 +194,7 @@ class Grid:
         self.cross = {}                                   # またぐ矢印の印 → 結合
         self.near, self.paths, self.used = {}, [], []
         self.labels, self.notes, self.pills = [], [], []
+        self.hint = "図を分ける"  # 描けないときに案内する直し方
 
     def put(self, i, r, c, centered=False):
         self.box[i] = (self.X[c], self.Y[r], self.X[c] + self.cols[c], self.Y[r] + self.rows[r])
@@ -303,7 +325,7 @@ class Grid:
                     return
                 why = "矢印 %s → %s の%sを置く場所が無い" % (miss.src, miss.dst, "番号" if miss.label in self.cross else "文字")
                 todo.insert(0, todo.pop(next(i for i, x in enumerate(todo) if x == (miss.src, miss.dst, miss.label, miss.cls))))
-        raise DrawError(where, why + "。重ならずに描けないので、図を分ける")
+        raise DrawError(where, why + "。重ならずに描けないので、" + self.hint)
 
     # ----- 文字と番号を置く -----
     def busy(self, q, m=1):
@@ -365,7 +387,7 @@ class Grid:
         return None
 
     def words(self, p):
-        w, best = units(p.label) * 11.5 + 8, None
+        w, best, spare = units(p.label) * 11.5 + 8, None, None
         # 流れの図では、分岐の文字を分かれ目の近くに置く
         for a, b in p.segments() if self.near_start else self.long_first(p):
             for t in (.5, .35, .65, .2, .8, .1, .9):
@@ -375,9 +397,11 @@ class Grid:
                     q = (cx, cy, cx + w, cy + 16)
                     if self.blocked(q) or self.busy(q) or any(hit(q, u[0], 1.5) for u in self.used):
                         continue
-                    n = sum(1 for v in self.rules if q[1] < v < q[3]) + sum(1 for v in self.frames if q[0] < v < q[2])
-                    if best is None or n < best[0]:
+                    n, m = sum(1 for v in self.rules if q[1] < v < q[3]), sum(1 for v in self.frames if q[0] < v < q[2])
+                    if m == 0 and (best is None or n < best[0]):
                         best = (n, q)
+                    if spare is None or n + m < spare[0]:
+                        spare = (n + m, q)
         if best:
             return (best[1], p.label, p, 0)
         for a, b in self.long_first(p):
@@ -389,7 +413,7 @@ class Grid:
                 if not self.blocked(q) and not self.busy(q, 0) and not self.others(q, p, 3):
                     self.notes.append(p.label)
                     return (q, p.label, p, len(self.notes))
-        return None
+        return (spare[1], p.label, p, 0) if spare else None  # 番号も置けないときだけ、領域の枠に重ねる
 
     near_start = False
 
@@ -477,6 +501,7 @@ def flow(d, where):
     hs = [max(high(n) for n in nodes if row[n["id"]] == r) for r in range(max(row.values()) + 1)]
     g = Grid([232] * len(lanes), hs, 84, 46, top=14 if len(lanes) > 1 else 0)
     g.near_start = True
+    g.hint = "箱を減らすか、枝をまとめるか、脇の道に lane を使う"
     for n in nodes:
         g.put(n["id"], row[n["id"]], lanes.index(lane[n["id"]]), n["type"] in ("decision", "start", "end"))
         x1, y1, x2, y2 = g.box[n["id"]]
@@ -540,7 +565,7 @@ def first_path(paths):
     return paths[0] + (" ほか" if len(paths) > 1 else "") if paths else "差分の外"
 
 
-def layer_view(d, view, where):
+def layer_view(d, view, where, cuts):
     """領域の無い repo の図。層を横の帯にして上から並べる"""
     names = [x for x in d["layers"] if any(n["layer"] == x["id"] for n in view["nodes"])]
     head, rows, pos = 172, [], {}
@@ -572,16 +597,16 @@ def layer_view(d, view, where):
         s.append('<g class="layer"><title>%s</title><rect class="bd%d" x="2" y="%g" width="%g" height="%g" rx="6"/>'
                  % (esc(x["name"] + " " + "・".join(x["paths"])), i % 2 + 1, y1, g.w - 4, y2 - y1))
         s.append('<rect class="hd" x="2" y="%g" width="6" height="%g" rx="3"/>' % (y1, y2 - y1))
-        name = wrap(x["name"], 148, 13, 2)
+        name = short("layers[%d].name" % d["layers"].index(x), x["name"], 148, 13, 2, cuts)
         cy = (y1 + y2) / 2 - 4
         s.append(text(18, cy - (len(name) - 1) * 8, name, "fg b", 13, 17))
         s.append(text(18, cy + 18 + (len(name) - 1) * 9, wrap(first_path(x["paths"]), 146, 10.5, 2), "mu", 10.5, 13) + "</g>")
     s.append(g.svg_edges())
-    for n in view["nodes"]:
+    for i, n in enumerate(view["nodes"]):
         x1, y1, _, y2 = g.box[n["id"]]
         s.append('<g class="n %s"><title>%s</title><rect x="%g" y="%g" width="%g" height="72" rx="5"/>'
                  % (n["kind"], esc(n["label"]), x1, y1, w))
-        s.append(text(x1 + 10, y1 + 20, wrap(n["label"], w - 18, 12.5, 2), "fg b", 12.5, 16))
+        s.append(text(x1 + 10, y1 + 20, short("%s.nodes[%d].label" % (where, i), n["label"], w - 18, 12.5, 2, cuts), "fg b", 12.5, 16))
         s.append(text(x1 + 10, y2 - 9, [count_tag(n)], "tg", 11) + "</g>")
     s.append(g.svg_labels())
     return svg(g.w, bottom + 4, view["title"], "".join(s)) + note_list(g.marks(), g.notes)
@@ -601,19 +626,19 @@ def number_cross(view, adapter):
     return cross
 
 
-def domain_view(d, view, where, adapter):
+def domain_view(d, view, where, adapter, cuts):
     """領域を列・層を行にした表の形。列を広く取って描けなければ、箱を縦に積んだ置き方でやり直す"""
     cross = number_cross(view, adapter)
     least = max(len({n["domain"] for n in view["nodes"]}), 2)
     for cols in range(5, least - 1, -1):
         try:
-            return _domain_view(d, view, where, cols, cross), cross
+            return _domain_view(d, view, where, cols, cross, cuts), cross
         except DrawError as x:
             last = x
     raise last
 
 
-def _domain_view(d, view, where, cols, cross):
+def _domain_view(d, view, where, cols, cross, cuts):
     nodes = view["nodes"]
     names = [x for x in d["layers"] if any(n["layer"] == x["id"] for n in nodes)]
     doms = [x for x in d["domains"] if any(n["domain"] == x["id"] for n in nodes)]
@@ -662,27 +687,27 @@ def _domain_view(d, view, where, cols, cross):
             s.append('<rect class="bd%d" x="%g" y="%g" width="%g" height="%g"/>' % (i % 2 + 1, a, y1, b - a, y2 - y1))
         s.append('<g class="layer"><title>%s</title><rect class="hd" x="2" y="%g" width="5" height="%g" rx="2.5"/>'
                  % (esc(layer["name"] + " " + "・".join(layer["paths"])), y1, y2 - y1))
-        name = wrap(layer["name"], 92, 13, 3)
+        name = short("layers[%d].name" % d["layers"].index(layer), layer["name"], 92, 13, 3, cuts)
         s.append(text(15, (y1 + y2) / 2 + 4 - (len(name) - 1) * 8, name, "fg b", 13, 17) + "</g>")
     for x in doms:
         a, span = left[x["id"]], right[x["id"]] - left[x["id"]]
         s.append('<g class="domain"><title>%s</title><path class="dt" d="M%g,%gv-41q0,-7 7,-7h%gq7,0 7,7v41z"/>'
                  % (esc(x["name"] + " " + "・".join(x["paths"])), a, top, span - 14))
         s.append('<rect class="dh%s" x="%g" y="2" width="%g" height="%g" rx="7"/>' % (" sh" if x.get("shared") else "", a, span, bottom - 2))
-        s.append(text(a + 12, 23, wrap(x["name"], span - 20, 15, 1), "fg b", 15))
+        s.append(text(a + 12, 23, short("domains[%d].name" % d["domains"].index(x), x["name"], span - 20, 15, 1, cuts), "fg b", 15))
         s.append(text(a + 12, 40, wrap(first_path(x["paths"]), span - 20, 10.5, 1), "mu", 10.5) + "</g>")
     s.append(g.svg_edges())
-    for n in nodes:
+    for i, n in enumerate(nodes):
         x1, y1, _, y2 = g.box[n["id"]]
         s.append('<g class="n %s"><title>%s</title><rect x="%g" y="%g" width="%g" height="72" rx="5"/>'
                  % (n["kind"], esc(n["label"]), x1, y1, w))
-        s.append(text(x1 + 10, y1 + 20, wrap(n["label"], w - 16, 12.5, 2), "fg b", 12.5, 16))
+        s.append(text(x1 + 10, y1 + 20, short("%s.nodes[%d].label" % (where, i), n["label"], w - 16, 12.5, 2, cuts), "fg b", 12.5, 16))
         s.append(text(x1 + 10, y2 - 8, [count_tag(n)], "tg", 10.5) + "</g>")
     s.append(g.svg_labels())
     return svg(g.w, bottom + 2, view["title"], "".join(s)) + note_list(g.marks(), g.notes)
 
 
-def overview(d, view, cross, where):
+def overview(d, view, cross, where, cuts):
     """領域どうしの関係だけの図。同じ 2 つの領域の同じ向きの結合は 1 本に束ねる（書き手は何も足さない）"""
     doms = [x for x in d["domains"] if any(n["domain"] == x["id"] for n in view["nodes"])]
     dom = {n["id"]: n["domain"] for n in view["nodes"]}
@@ -706,7 +731,7 @@ def overview(d, view, cross, where):
         x1, y1, _, _ = g.box[x["id"]]
         files = sum(n.get("files", 0) for n in view["nodes"] if n["domain"] == x["id"])
         s.append('<rect class="ob%s" x="%g" y="%g" width="210" height="56" rx="7"/>' % (" sh" if x.get("shared") else "", x1, y1))
-        s.append(text(x1 + 14, y1 + 24, wrap(x["name"], 180, 15, 1), "fg b", 15))
+        s.append(text(x1 + 14, y1 + 24, short("domains[%d].name" % d["domains"].index(x), x["name"], 180, 15, 1, cuts), "fg b", 15))
         s.append(text(x1 + 14, y1 + 43, ["この PR で %d ファイル" % files if files else "差分の外"], "mu", 11.5))
     s.append(g.svg_labels())
     low, high = g.span()
@@ -754,15 +779,15 @@ def view_legend(view, cross):
     return out
 
 
-def connection(d, view, where, warn):
+def connection(d, view, where, warn, cuts):
     if not d.get("domains"):
-        return view_legend(view, {}) + layer_view(d, view, where)
+        return view_legend(view, {}) + layer_view(d, view, where, cuts)
     adapter = d.get("adapter_name") or "Adapter"
-    body, cross = domain_view(d, view, where, adapter)
+    body, cross = domain_view(d, view, where, adapter, cuts)
     out = view_legend(view, cross)
     if cross and len({n["domain"] for n in view["nodes"]}) >= 4:
         try:
-            out += "<h3>領域どうしの関係</h3>" + overview(d, view, cross, where) + "<h3>領域と層</h3>"
+            out += "<h3>領域どうしの関係</h3>" + overview(d, view, cross, where, cuts) + "<h3>領域と層</h3>"
         except DrawError as x:
             # 同じ内容が下の表にあるので、この図だけのために全体を止めない
             warn.append("%s: 領域どうしの関係の図は省いた（%s）" % (where, x.message.split("。")[0]))
@@ -947,13 +972,13 @@ def folded(items):
 
 def render(d, pr):
     """d = 検査済みのデータ、pr = PR の情報。戻り値は（HTML, 添える文の並び）"""
-    warn = []
+    warn, cuts = [], {}
     body = ["<h1>%s</h1>" % esc(pr["title"]),
             '<p class="mt">%s #%d · 対象コミット <span title="%s">%s</span> · 変更 %d ファイル · %s%s</p>' % (
                 esc(pr["repo"]), pr["number"], pr["head_sha"], pr["head_sha"][:7], pr["total"], SOURCE[d["source"]],
                 "（%s）" % esc(d["source_note"]) if d.get("source_note") else ""),
             "<h2>課題から目的まで</h2>", why_section(d), "<h2>処理の流れ</h2>", flow(d["flow"], "flow"), "<h2>モジュールのつながり</h2>"]
-    body.append(folded([(v["title"], connection(d, v, "views[%d]" % i, warn)) for i, v in enumerate(d["views"])]))
+    body.append(folded([(v["title"], connection(d, v, "views[%d]" % i, warn, cuts)) for i, v in enumerate(d["views"])]))
     basis = ["層の決め方: " + d["layer_basis"]]
     basis += ["領域の決め方: " + d["domain_basis"]] if d.get("domains") else []
     basis += ["規約の外の基準: " + d["domain_rule"]["basis"]] if d.get("domain_rule") else []
@@ -965,6 +990,7 @@ def render(d, pr):
     if d["changes_from_plan"]:
         body.append("<h2>計画から変えたこと</h2><ul>%s</ul>" % "".join("<li>%s</li>" % esc(x) for x in d["changes_from_plan"]))
     body.append(rest_section(pr["rest"]))
+    warn += ["警告: %s: 図の中で名前が切れた（全角で %d 字まで）" % x for x in cuts.items()]
     css = ":root{%s}" % ";".join("--%s:%s" % kv for kv in PALETTE.items()) + CSS
     return ('<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'

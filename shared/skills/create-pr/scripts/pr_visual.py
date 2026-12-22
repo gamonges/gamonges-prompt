@@ -119,7 +119,7 @@ def read_pr(root):
     try:
         if not isinstance(p["body"], (str, type(None))):
             misshapen("PR")
-        return {"state": p["state"], "title": p["title"], "body": p["body"] or "", "changed": p["changed_files"], "head_sha": p["head"]["sha"],
+        return {"state": p["state"], "merged": bool(p.get("merged")), "title": p["title"], "body": p["body"] or "", "changed": p["changed_files"], "head_sha": p["head"]["sha"],
                 "head_ref": p["head"]["ref"], "base_sha": p["base"]["sha"], "base_ref": p["base"]["ref"]}
     except (KeyError, TypeError):
         misshapen("PR")
@@ -236,13 +236,15 @@ def cmd_facts(a):
     again = read_pr(root)
     if any(pr[k] != again[k] for k in ("head_sha", "head_ref", "base_sha", "base_ref")):
         raise Stop(4, "PR", "読んでいる途中で head か base が変わった。facts からやり直す")
-    out = {"repo": repo, "number": number, "state": pr["state"], "title": pr["title"], "head_sha": pr["head_sha"], "head_ref": pr["head_ref"],
+    out = {"repo": repo, "number": number, "state": again["state"], "title": pr["title"], "head_sha": pr["head_sha"], "head_ref": pr["head_ref"],
            "base_sha": pr["base_sha"], "base_ref": pr["base_ref"], "merge_base": merge, "files": files, "groups": groups(files),
            "plans": [read_plan(p, files) for p in a.plan], "state_files": states}
     write_atomic(a.out, json.dumps(out, ensure_ascii=False, indent=1) + "\n")
-    say("%s #%d（%s）: 変更 %d ファイル" % (repo, number, pr["state"], len(files)))
+    say("%s #%d（%s）: 変更 %d ファイル" % (repo, number, again["state"], len(files)))
     for p in out["plans"]:
         say("計画 %s: 差分の %d ファイルのうち %d が出てくる" % (p["path"], len(files), p["matched"]))
+    if again["state"] != "open":  # HTML だけを見る用途があるので止めない。止めるのは publish（GitHub を読み直して決める）
+        say("警告: この PR は%s、図解を載せられない（build までは作れる）" % ("マージ済みで" if again["merged"] else "閉じていて"))
 
 
 # ---------------------------------------------------------------- データの検査: 読む・秘密

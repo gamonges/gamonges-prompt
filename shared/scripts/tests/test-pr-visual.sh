@@ -99,7 +99,7 @@ if kind in S["raw"]:  # 200 なのに、期待と違う中身
 
 if kind == "GET pr":
     p = S["pr"]
-    done({"number": p["number"], "state": p["state"], "title": p["title"], "body": p["body"],
+    done({"number": p["number"], "state": p["state"], "title": p["title"], "body": p["body"], **({"merged": p["merged"]} if "merged" in p else {}),
           "changed_files": p.get("changed_files", len(S["files"])), "head": {"sha": p["head"], "ref": p["head_ref"]},
           "base": {"sha": p["base"], "ref": p["base_ref"]}})
 if kind == "GET files":
@@ -281,6 +281,14 @@ def flow_full():
         "edges": [{"from": a, "to": b, **({"label": t} if t else {})} for a, b, t in (
             ("s", "p1", ""), ("p1", "d1", ""), ("d1", "d2", "はい"), ("d1", "f1", "いいえ"), ("d2", "p2", "ある"), ("d2", "p3", "ない"),
             ("p2", "d3", ""), ("p3", "d3", ""), ("d3", "p4", "はい"), ("d3", "f2", "いいえ"), ("f2", "p1", "やり直す"), ("p4", "e", ""))]}
+
+
+def flow_tangled():
+    """決まりには合うが、枝が多くて重ならずに描けない流れ"""
+    out = {1: (10, 5, 6), 2: (1, 8, 4), 3: (12, 11, 1), 5: (2, 6, 9), 6: (13, 8, 3), 7: (5, 6, 4), 8: (9, 10, 11), 9: (7, 12, 6)}
+    kind = lambda i: "start" if i == 0 else "decision" if i in out else "step" if i == 4 else "fail" if i == 10 else "end"
+    return {"nodes": [dict({"id": "n%d" % i, "type": kind(i), "label": "箱 %d" % i}, **({"kind": "new"} if kind(i) in ("step", "decision") else {})) for i in range(14)],
+            "edges": [{"from": "n0", "to": "n2"}, {"from": "n4", "to": "n3"}] + [{"from": "n%d" % a, "to": "n%d" % b, "label": "条件が %d 件そろう" % b} for a in out for b in out[a]]}
 
 
 def flow_small():
@@ -566,6 +574,7 @@ class Pic:
                     bad.append("番号 " + t + " が矢じりに重なる")
         for f, _, _ in self.frames:
             for v in (f[0], f[2]):
+                bad += ["文字 %s が領域の枠に重なる" % t for q, t in self.words if q[0] < v < q[2] and q[1] < f[3] and q[3] > f[1]]
                 bad += ["領域の枠の上を走る線" for _, _, s, vert in segs if vert and abs(s[0] - v) < 3 and s[3] - s[1] > 8]
         return bad + self.inside()
 
@@ -636,6 +645,18 @@ def t_facts():
         w = World(SERVER_FILES)
         w.set(change={"GET pr:2": ch})
         ok("facts: 読む途中で %s と rc=4" % name, w.facts() == 4 and not os.path.exists(w.p("facts.json")), w.err)
+    # open でない PR。欄の無い応答は、マージ済みとみなさない
+    MERGED, CLOSED = "警告: この PR はマージ済みで、図解を載せられない", "警告: この PR は閉じていて、図解を載せられない"
+    for name, pr, later, want in (
+            ("open", {}, None, ""), ("マージ済み", {"state": "closed", "merged": True}, None, MERGED), ("取り下げ", {"state": "closed", "merged": False}, None, CLOSED),
+            ("閉じていて merged の欄が無い", {"state": "closed"}, None, CLOSED), ("読む途中でマージされた", {}, {"state": "closed", "merged": True}, MERGED)):
+        w = World(SERVER_FILES, **pr)
+        if later:
+            w.set(change={"GET pr:2": {"pr": later}})
+        rc = w.facts()
+        got = json.load(open(w.p("facts.json"), encoding="utf-8")) if rc == 0 else {}
+        ok("facts: %s の PR は rc=0 で、載せられるかを伝える" % name, rc == 0 and [x for x in (MERGED, CLOSED) if x in w.err] == ([want] if want else [])
+           and got.get("state") == ("closed" if want else "open") and ("（%s）" % got.get("state")) in w.err, "rc=%d %s" % (rc, w.err))
     for name, kind, raw in (("JSON でない PR", "GET pr", "<html>"), ("欄の無い PR", "GET pr", "{}"), ("一覧でない差分", "GET files", "{}"), ("平らな一覧", "GET files", '[{"filename": "a"}]'),
                             ("要素が辞書でない一覧", "GET files", '[["a"]]'), ("ファイル名が文字列でない一覧", "GET files", '[[{"filename": 1}]]'),
                             ("本文が文字列でない PR", "GET pr", json.dumps({"state": "open", "title": "x", "body": 1, "changed_files": 10, "head": {"sha": HEAD, "ref": "x"}, "base": {"sha": TIP, "ref": "main"}})), ("分岐元の無い比較", "GET compare", "{}")):
@@ -688,6 +709,12 @@ def t_facts():
     open(w.p("body.md"), "w", encoding="utf-8").write("---\ntype: Plan\n---\n# 計画 C\ntitle: 本文の行\n---\n")
     rc = w.facts("--plan", w.p("body.md"))
     ok("facts: 計画の題名を、frontmatter の外の title: から取らない", rc == 0 and json.load(open(w.p("facts.json"), encoding="utf-8"))["plans"][0]["title"] == "計画 C", w.err)
+    # /design・/revise が上書きの前に残した写し（knowledge.py snapshot の印つき）も、計画として読める
+    kept = "---\ntype: Implementation Plan\ntitle: 計画 D\nstatus: deprecated\nsuperseded_by: tmp/plan.md\narchived_reason: 別の作業の計画に置き換え\n---\n# 実装計画\n`shared/skills/create-pr/SKILL.md` を直す\n"
+    open(w.p("plan.archived-20260101-0900-別の作業の計画に置き換え.md"), "w", encoding="utf-8").write(kept)
+    rc = w.facts("--plan", w.p("plan.archived-20260101-0900-別の作業の計画に置き換え.md"))
+    pl = json.load(open(w.p("facts.json"), encoding="utf-8"))["plans"] if rc == 0 else [{}]
+    ok("facts: 退避された計画の写しも、題名と matched を読める", (pl[0].get("title"), pl[0].get("matched")) == ("計画 D", 1), (rc, pl, w.err))
     ok("facts: 無い計画は rc=2", w.facts("--plan", w.p("none.md")) == 2, w.err)
 
 
@@ -972,6 +999,32 @@ def t_flow():
             ("先へ進む失敗", lambda d: e(d, "f2", "p1").update(to="p4"), "flow.edges[10]", "前の箱"), ("分岐が 1 本", lambda d: d["flow"]["edges"].remove(e(d, "d1", "f1")) or d["flow"]["nodes"].remove(n(d, "f1")), "flow.nodes[2]", "2〜3"),
             ("始まりに kind", lambda d: n(d, "s").update(kind="new"), "flow.nodes[0].kind", "書けない"), ("箱が 15 個", lambda d: d["flow"]["nodes"].extend({"id": "y%d" % i, "type": "end", "label": "x"} for i in range(4)), "flow.nodes", "14")):
         refuse(w, server(), "流れ: %sは rc=3" % name, ch, where, word)
+    refuse(w, dict(server(), flow=flow_tangled()), "流れ: 描けなければ、流れの図でできる直し方を出す", lambda d: None, "flow", "箱を減らすか、枝をまとめるか、脇の道に lane を使う")
+    ok("流れ: 描けないときの案内に、できない直し方（図を分ける）を出さない", "図を分ける" not in w.err, w.err)
+
+
+def t_kinsoku():
+    """禁則"""
+    head, tail = "、。）」？ー・』】］｝，．：；！々ぁぃぅぇぉっゃゅょァィゥェォッャュョ", "「『【（［｛"
+    # 4 列に並べた箱の名前は 1 行に全角 11 字。12 字目に行頭の禁則の字、11 字目に行末の禁則の字を置く。続けて並ぶもの・英単語のとなりも入れる
+    names = ["箱の名前を長めに書いた" + c + "続きの語" for c in head] + ["箱の名前を長めに書い" + c + "続きの語です" for c in tail]
+    names += ["箱の名前を長めに書いた」）を続ける", "箱の名前を長めに書い）」、続ける", "箱の名前を長めに書（「続ける語句", "箱の名前を長め（OrderImport）", "箱の名前の OrderLine、続きの語"]
+    f = [entry("b/c%d.ts" % i) for i in range(12)]
+    w = World(f)
+    w.planned()
+    lines = {}
+    for k in range(0, len(names), 8):
+        part = names[k:k + 8]
+        d, _ = screen()
+        d["layers"] = [{"id": "b", "name": "中身", "paths": ["b/"]}]
+        d["views"] = [{"title": "全体", "nodes": [{"id": "b%d" % i, "layer": "b", "label": t, "kind": "mod", "paths": ["b/c%d.ts" % i]} for i, t in enumerate(part)] + [{"id": "z%d" % i, "layer": "b", "label": "相手", "kind": "ext"} for i in range(8 - len(part))], "edges": []}]
+        w.build(d)
+        lines.update({b[2]: b[4][:-1] for p in pics(w.html()) if p.name == "全体" for b in p.boxes})
+    got = [lines.get(t, []) for t in names]
+    ok("禁則: どの名前も、切れずに 2 行になる", all(len(x) == 2 and "".join(x) == t for x, t in zip(got, names)), [x for x, t in zip(got, names) if len(x) != 2 or "".join(x) != t])
+    ok("禁則: 行頭に来てはいけない字が、行頭に来ない", not [x for x in got if x and x[-1][0] in head], [x for x in got if x and x[-1][0] in head])
+    ok("禁則: 行末に来てはいけない字が、行末に来ない", not [x for x in got if x and x[0][-1] in tail], [x for x in got if x and x[0][-1] in tail])
+    ok("禁則: 送った先で英単語を割らない", not [x for x in got if len(x) == 2 and re.search(r"[A-Za-z]\Z", x[0]) and re.match(r"[A-Za-z]", x[1])], got[-2:])
 
 
 def t_letters():
@@ -993,6 +1046,45 @@ def t_letters():
         ok("字数: %sは、案内された数なら入り、1 字多ければ入らない" % x[0], (put(x, "あ" * n), put(x, "あ" * (n + 1))) == (0, 3), "%d 字 %s" % (n, w.err))
     ok("字数: 丸数字と矢印を全角として数え、入らない名前を止める", put(places[0], "①→" * 12) == 3 and places[0][1] in w.err, w.err)
     ok("字数: 丸数字と矢印の名前が、箱からはみ出さない", put(places[0], "①→" * 10) == 0 and not sum((p.problems() for p in pics(w.html()) if p.name == "処理の流れ"), []), w.err)
+
+
+def t_cut():
+    """名前の切れ"""
+    CUT = re.compile(r"警告: (\S+): 図の中で名前が切れた（全角で (\d+) 字まで）")
+    said = lambda w: CUT.findall(w.err)
+    long = "あ" * 60
+    w = world_server()
+    e, ed = world(eight())
+    four = domain_base(["sales", "stock", "bill", "ship"], [("a", "sales", "uc", "受付", "new", 1), ("b", "stock", "uc", "在庫", "new", 1), ("c", "bill", "uc", "請求", "new", 1), ("h", "ship", "uc", "配送", "new", 1)],
+                       [("a", "b", "頼む", "adapter", "new"), ("c", "h", "頼む", "adapter", "new")])
+    four[0]["layers"] = four[0]["layers"][1:2]
+    r, rd = world(four)
+    for name, ww, base in (("領域の無い図", w, server()), ("領域のある図", e, ed), ("領域どうしの関係つきの図", r, rd)):
+        ok("切れ: %s — 入る名前では、警告が出ない" % name, ww.build(base) == 0 and "名前が切れた" not in ww.err, ww.err)
+    for name, ww, base, where, put in (
+            ("領域の無い図の箱", w, server(), "views[0].nodes[1].label", lambda d, v: node(d, "u1").update(label=v)), ("領域の無い図の層", w, server(), "layers[2].name", lambda d, v: d["layers"][2].update(name=v)),
+            ("領域のある図の箱", r, rd, "views[0].nodes[1].label", lambda d, v: node(d, "b").update(label=v)), ("領域のある図の層", r, rd, "layers[0].name", lambda d, v: d["layers"][0].update(name=v)),
+            ("領域", r, rd, "domains[1].name", lambda d, v: d["domains"][1].update(name=v)), ("関係の図にも出る領域", r, rd, "domains[2].name", lambda d, v: d["domains"][2].update(name=v))):
+        d = copy.deepcopy(base)
+        put(d, long)
+        rc = ww.build(d)
+        got = said(ww)
+        n = int(got[0][1]) if got else 0
+        ok("切れ: %sの名前が長ければ、場所と入る字数を 1 回だけ出し、止めない" % name, rc == 0 and [x[0] for x in got] == [where] and 3 < n < 60, "rc=%d %s" % (rc, ww.err))
+        for k, want in ((n, []), (n + 1, [(where, str(n))])):
+            put(d, "あ" * k)
+            ok("切れ: %sの名前は、案内された数%s" % (name, "なら切れない" if not want else "より 1 字多ければ切れる"), ww.build(d) == 0 and said(ww) == want, "%d 字 %s" % (n, ww.err))
+    # 列を減らして描き直す図: 描けなかった回の警告を残さない
+    b, d = world(busy())
+    node(d, "u1")["label"] = long
+    ok("切れ: 描き直した図でも、同じ場所の警告は 1 回", b.build(d) == 0 and [x[0] for x in said(b)] == ["views[0].nodes[1].label"], b.err)
+    deep = "src/very_long_directory_name_for_the_api_layer/and_one_more_level_below/"
+    p = World([entry(deep + "a.ts"), entry("src/usecase/b.ts")])
+    p.planned()
+    d, _ = screen()
+    d["layers"] = [{"id": "a", "name": "API 層", "paths": [deep]}, {"id": "b", "name": "処理", "paths": ["src/usecase/"]}]
+    d["views"] = [{"title": "全体", "nodes": [{"id": "a", "layer": "a", "label": "入口", "kind": "mod", "paths": [deep]}, {"id": "b", "layer": "b", "label": "処理", "kind": "mod", "paths": ["src/usecase/"]}], "edges": [{"from": "a", "to": "b"}]}]
+    ok("切れ: 層のディレクトリの行が切れても、名前の警告は出さない", p.build(d) == 0 and "…" in p.html() and "名前が切れた" not in p.err, p.err)
 
 
 def t_layers():
@@ -1238,6 +1330,13 @@ def t_domains():
     two["views"][0]["edges"] = [e for e in two["views"][0]["edges"] if "a2" not in (e["from"], e["to"])]
     w.build(two)
     ok("領域: 2 つの領域の名前と件数を出す", "販売 4" in w.err and "在庫 3" in w.err, w.err)
+    # 領域の中の矢印の文字が長く、線の横に置くと必ず領域の枠に掛かる
+    wide = domain_base(["sales", "stock"], [("a", "sales", "api", "受付", "new", 1), ("b", "sales", "uc", "処理", "new", 1), ("c", "stock", "uc", "在庫", "new", 1)],
+                       [("a", "b", "とても長い矢印の文字をここに書いておくと、箱の幅よりもずっと広くなる", "", ""), ("b", "c", "頼む", "adapter", "new")])
+    wide[0]["layers"] = wide[0]["layers"][:2]
+    ww, wd = world(wide)
+    q = next((p for p in pics(ww.html()) if p.name == "全体"), None) if ww.build(wd) == 0 else None
+    ok("領域: 文字の置き場所が領域の枠の上しか無ければ、番号にして下に書く", q and not q.words and len(q.dots) == 1 and not q.problems() and "とても長い矢印" in ww.html(), ww.err or (q.words, q.problems()))
     d2, files = eight()
     files.append(entry("db/tables/stock_items.sql"))
     d2["domains"][1]["paths"].append("db/tables/stock_items.sql")
@@ -1673,7 +1772,7 @@ def t_guide():
     ok("正典: 結合の種類の表が、図に出る語・線と同じ", rows == {k: (SHORT[k], VIA_WORDS[k], line[SHAPE[k]]) for k in SHORT}, rows)
     for head, words in (
             ("## 手順", ["mktemp -d tmp/pr-visual/", "git show <SHA>:<パス>", "作業ツリーのファイルは読まない", "10 分", "sha256", "--require-marker", "changes_from_plan"]),
-            ("## 計画の選び方", ["`matched`", "`plan`", "`plans`", "`diff`", "`--plan` なしで `facts`"]), ("### topic の PR の計画の集め方", ["--state merged", "リポジトリが同じ", "同じ worktree", "worktree が空", "`source_note`"]),
+            ("## 計画の選び方", ["`tmp/plan.archived-*.md`", "`tmp/plan.md` が当たらないときだけ", "名前の日時が最も新しい 1 つ", "`tmp/fix-plan*.md` は入れない", "写しの名前は書かない", "`matched`", "`plan`", "`plans`", "`diff`", "`--plan` なしで `facts`"]), ("### topic の PR の計画の集め方", ["tmp/plan.archived-*.md", "--state merged", "リポジトリが同じ", "同じ worktree", "worktree が空", "`source_note`"]),
             ("## 層の決め方", ["repo の規約（`CLAUDE.md`・`AGENTS.md`・`docs/` の設計の文書）が層を名付けている", "4 つをそろえるために足さない", "`layer_basis`", "`infrastructure`・`infra`・`persistence`・`adapters`"]), ("## 領域の決め方", ["repo の規約か検査の設定が、領域の一覧かディレクトリの分け方を書いている", "`domains` を書かない", "`shared`", "`adapter_name`"]),
             ("## またぐ結合の拾い方", ["依存する側 → される側", "Event は、受け取る側が依存する側", "規約が例外として許す結合は、`allowed` に理由を書く"]), ("## 状態と順番の図を出す条件", ["問い 1", "問い 2", "`omitted`"]), ("## 大きな PR", ["12 箱", "lockfile"]),
             ("## スタックの PR", ["`flow.json`", "`other`", "gh stack view --json", "`--visual`"]), ("## 作らない場合", ["文言・依存の版・設定値だけ", "`--visual`"]), ("## 載せ直す場合", ["テストの追加", "守る順番"]), ("## 書かないもの", ["社内の固有名", "オーナーの許可を取って削除する"]),
@@ -1724,6 +1823,9 @@ def t_wiring():
     ok("配線: 2 つの skill が、rc=7 の次の行動を手順書の表に任せる", all("rc=7 の理由と次の行動" in x for x in (c, t)))
     i = section(read("shared/skills/implement/SKILL.md"), "### Phase 7")
     ok("implement: 構造が変わった修正の後の載せ直しを案内する", "/create-pr --visual" in i and "載せ直す場合" in i)
+    over = section(read("shared/skills/design/reference/phase-details.md"), "## フェーズ 1.5")
+    ok("design: 計画の上書きは、写しを残してから行う", "knowledge.py snapshot ./tmp/plan.md" in over and "破棄" not in over, over)
+    ok("design: 書いてよい物の例外に、上書きの前の写しがある", "`./tmp/plan.archived-*.md`" in read("shared/skills/design/SKILL.md").split("## 補助ドキュメントへの参照")[0])
     # 行番号の参照が、指す行の中身と合っているか（ずれても何も失敗しないため）
     lines = c.split("\n")
     for rel, word in (("shared/skills/series-run/SKILL.md", "`Skill` ツールで呼べない"), ("shared/skills/series-run/reference/stage-type.md", "gh pr create")):
@@ -1744,7 +1846,7 @@ def t_terms():
     ok("用語: できた HTML に直す前の語が無く、直した語がある", w.html() and not [x for x in old if x in w.html()] and all(x in w.html() for x in ("Adapter", "Event", "インターフェース", "テーブル", "外部キー")))
 
 
-TESTS = [t_facts, t_five, t_diff, t_big, t_secret, t_noplan, t_escape, t_colors, t_flow, t_letters, t_layers, t_states, t_sequence, t_domains, t_cross, t_change, t_rule, t_busy, t_stack,
+TESTS = [t_facts, t_five, t_diff, t_big, t_secret, t_noplan, t_escape, t_colors, t_flow, t_kinsoku, t_letters, t_cut, t_layers, t_states, t_sequence, t_domains, t_cross, t_change, t_rule, t_busy, t_stack,
          t_publish, t_seen, t_stale, t_fail, t_marker, t_guide, t_template, t_wiring, t_terms]
 for t in TESTS:
     if ONLY in t.__doc__:
