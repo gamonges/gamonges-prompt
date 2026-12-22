@@ -190,7 +190,7 @@ worker に任せる範囲を広げるか（`./prototype.md` 6 の「聞かずに
 | `done_at` | str（ISO 8601、時差つき）\| null | 最後の worker_done の時刻（差し戻しの後の再報告で書き換える）。worker_done を出さずに止めたら止めた時刻、usage_limit などの後に打ち切ったら打ち切りを決めた時刻（下の「数え方の規則」） | Kaka・worker_done の受信時（止めた・打ち切ったときは下の規則） |
 | `outcome` | `"succeeded"` \| `"failed"` \| null | worker_done の outcome。worker_done を出さずに止めた・放棄したら `"failed"`。`null` は行を開いている間だけ（worker_done の前・usage_limit などの後の待ち）で、閉じた行には入らない。succeeded・failed 以外の通知は下の「数え方の規則」 | Kaka・worker_done の受信時（止めた・打ち切ったときは下の規則） |
 | `agent` | str | worker のエージェント（例 `claude`・`codex`）（交絡の欄） | Kaka・起動時に分かる値を、行を作るときに書く |
-| `model` | str | モデル名（例 `claude-opus-5-5`・`gpt-6.2-sol`）（交絡の欄） | 同上 |
+| `model` | str | モデル名（例 `claude-opus-5-6`・`gpt-6.2-sol`）（交絡の欄） | 同上 |
 | `stage` | str | 工程の種類（交絡の欄）。`ask`・`grill`・`design`・`plan-lgtm`・`implement`・`review`・`fix`・`verify`・`post-pr`・`other` のどれか。指示書の工程の並びの先頭の工程を書く（例: design,plan-lgtm,implement の dispatch は `design`）。段 P の検証役は `verify` | 同上 |
 | `repo` | str | 対象の repo（`owner/name`） | 同上 |
 | `pr` | int \| null | PR 番号。PR を作らない工程と検証役の行は `null` | Kaka・PR ができた時点 |

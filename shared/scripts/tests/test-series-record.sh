@@ -972,6 +972,35 @@ run_wiring_tests() {
     has_f "SR-W (6) stage-type.md の再設計の印" "$STAGEMD" '`Q-<n>（<区分>）`: 再設計を選んだ（送信前）'
     has_f "SR-W (6) stage-type.md の中断の印" "$STAGEMD" '`Q-<n>（<区分>）`: 中断を選んだ（送信前）'
     has_f "SR-W (6) stage-type.md の fix-light の起動に rc=0 になるまで" "$STAGEMD" 'rc=0 になるまで fix-light を起動しない'
+    run_model_default_tests
+}
+
+# SR-MD: 工程の既定のモデル。古い ID・節名は残っていても何も失敗しないので、ここで止める
+run_model_default_tests() {
+    local blk hits rc n
+    # (a) 既定の 5 行
+    blk="$(grep -E '^  - (design|plan-lgtm|implement・fix・fix-light|review|recheck): `claude-' "$FMT")"
+    n="$(grep -c . <<<"$blk")"
+    if [[ "$n" -eq 5 ]]; then pass "SR-MD (a) 既定の行が 5 行"; else fail "SR-MD (a) 既定の行が ${n} 行（期待 5）"; fi
+    if [[ -n "$blk" && "$blk" != *advisor* ]]; then pass "SR-MD (a) 既定の行に advisor が無い"; else fail "SR-MD (a) 既定の行に advisor が残っている（か、行が無い）"; fi
+    if grep -qE '^  - implement・fix・fix-light: `claude-opus-5-6`・effort `medium`$' <<<"$blk"; then
+        pass "SR-MD (a) implement は claude-opus-5-6・medium"
+    else
+        fail "SR-MD (a) implement の既定が claude-opus-5-6・medium でない"
+    fi
+    # (b) 5.5 の ID。古い状態ファイルを見分ける規則の行だけは旧 ID を書く
+    hits="$(grep -rnE 'claude-(opus|sonnet)-5-5' "$REPO/shared/skills" "$REPO/shared/agents" "$REPO/claude/settings.json")"; rc=$?
+    if [[ "$rc" -gt 1 ]]; then
+        fail "SR-MD (b) grep が失敗した（rc=${rc}）"
+    else
+        hits="$(grep -vF '**古い advisor の指定の置き換え**' <<<"$hits" | grep . || true)"
+        if [[ -z "$hits" ]]; then pass "SR-MD (b) 5.5 の ID が残っていない"; else fail "SR-MD (b) 5.5 の ID が残っている: $(cut -d: -f1,2 <<<"$hits" | tr '\n' ' ')"; fi
+    fi
+    # (c) 節名と参照
+    hits="$(grep -rnF 'worker のモデルと advisor' "$REPO/shared/skills")"; rc=$?
+    if [[ "$rc" -eq 1 ]]; then pass "SR-MD (c) 旧い節名への参照が無い"; else fail "SR-MD (c) 旧い節名が残っているか grep が失敗した（rc=${rc}）: $(cut -d: -f1,2 <<<"$hits" | tr '\n' ' ')"; fi
+    n="$(grep -cxF '## worker のモデルと effort' "$STAGEMD")"
+    if [[ "$n" -eq 1 ]]; then pass "SR-MD (c) 新しい節の見出しが 1 つ"; else fail "SR-MD (c) 新しい節の見出しが ${n} 個（期待 1）"; fi
 }
 
 # ============================================================ 実行
