@@ -13,6 +13,7 @@ import sys
 sys.dont_write_bytecode = True  # repo の中から import するので、__pycache__ を残さない
 
 import argparse
+import functools
 import hashlib
 import importlib.util
 import json
@@ -32,6 +33,7 @@ PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/pull
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 OWN = ("new", "mod")  # この PR の差分を持つ箱
 KINDS = ("new", "mod", "other", "ext")
+SIDES = ("show", "act")  # 画面の PR の 2 枚。表示の図と、操作の図
 MAX_FIGURES = 8
 
 
@@ -209,14 +211,39 @@ def read_plan(path, files):
     return {"path": path, "title": m.group(1).strip().strip("\"'") if m else "", "matched": sum(mentioned(f["filename"], text) for f in files), "files": len(files)}
 
 
-def groups(files):
-    out = {}
-    for f in files:
-        parts = f["filename"].split("/")[:-1][:3]
-        for i in range(1, len(parts) + 1):
-            k = "/".join(parts[:i]) + "/"
-            out[k] = out.get(k, 0) + 1
-    return [{"prefix": k, "files": out[k]} for k in sorted(out)]
+# 箱のまとまりを考えるときに先に外すもの。材料の表示だけに使い、箱の割り当てには使わない
+ASIDE = (("テスト・見本", re.compile(r"(^|/)(__tests__|tests?|mocks|fixtures)/|\.(test|spec|stories)\.[^/]*\Z|_test\.[^/]*\Z")),
+         ("文言", re.compile(r"(^|/)(i18n|locales|translations)/")),
+         ("生成物", re.compile(r"(^|/)generated/|\.gen\.[^/]*\Z|\.snap\Z|(^|/)([^/]+\.lock|pnpm-lock\.yaml|package-lock\.json|go\.sum)\Z")))
+
+
+def groups(names):
+    """戻り値は（まとまり → 件数の並び, 別に数えたもの → 件数）。件数の多いディレクトリだけを下へ割るので、どのファイルも 1 か所に 1 回だけ数える"""
+    aside, body, out = {}, [], []
+    for name in names:
+        kind = next((k for k, pat in ASIDE if pat.search(name)), None)
+        if kind:
+            aside[kind] = aside.get(kind, 0) + 1
+        else:
+            body.append(name)
+    most = max(12, len(body) // 6)
+
+    def split(prefix, inside):
+        kids, here = {}, 0
+        for name in inside:
+            head, slash, _ = name[len(prefix):].partition("/")
+            if slash:
+                kids.setdefault(prefix + head + "/", []).append(name)
+            else:
+                here += 1
+        if not kids or (prefix and len(inside) <= most):
+            here, kids = len(inside), {}
+        if here:
+            out.append({"prefix": prefix, "files": here})
+        for k in sorted(kids):
+            split(k, kids[k])
+    split("", body)
+    return out, aside
 
 
 def cmd_facts(a):
@@ -236,8 +263,9 @@ def cmd_facts(a):
     again = read_pr(root)
     if any(pr[k] != again[k] for k in ("head_sha", "head_ref", "base_sha", "base_ref")):
         raise Stop(4, "PR", "読んでいる途中で head か base が変わった。facts からやり直す")
+    parts, aside = groups([f["filename"] for f in files])
     out = {"repo": repo, "number": number, "state": again["state"], "title": pr["title"], "head_sha": pr["head_sha"], "head_ref": pr["head_ref"],
-           "base_sha": pr["base_sha"], "base_ref": pr["base_ref"], "merge_base": merge, "files": files, "groups": groups(files),
+           "base_sha": pr["base_sha"], "base_ref": pr["base_ref"], "merge_base": merge, "files": files, "groups": parts, "aside": aside,
            "plans": [read_plan(p, files) for p in a.plan], "state_files": states}
     write_atomic(a.out, json.dumps(out, ensure_ascii=False, indent=1) + "\n")
     say("%s #%d（%s）: 変更 %d ファイル" % (repo, number, again["state"], len(files)))
@@ -385,22 +413,22 @@ def path(v, where):
     parts = (v[:-1] if v.endswith("/") else v).split("/")
     if any(p in ("", ".", "..") for p in parts):
         bad(where, "repo の直下からの相対パスで書く")
-    if any("*" in p and p != "*" for p in parts):
-        bad(where, "* は、区切り 1 つの全体にだけ使える")
+    if any("**" in p and p != "**" for p in parts) or parts[-1] == "**":
+        bad(where, "** は、区切り 1 つの全体にだけ使え、最後の区切りには書けない")
 
 
 LABEL, LINE = S(60), S(160)
-LAYER = O({"id": ident, "name": LABEL, "paths": L(path, 0, 30)})
+LAYER = O({"id": ident, "name": LABEL, "paths": L(path, 0, 30)}, {"side": E(*SIDES)})
 DOMAIN = O({"id": ident, "name": LABEL, "paths": L(path, 1, 30)}, {"shared": B})
 FLOW = O({"nodes": L(O({"id": ident, "type": E("start", "step", "decision", "fail", "end"), "label": LABEL},
                        {"body": LINE, "kind": E(*KINDS), "lane": E("main", "side")}), 4, 14),
           "edges": L(O({"from": ident, "to": ident}, {"label": LABEL}), 3, 30)})
 VIEW = O({"title": LABEL,
-          "nodes": L(O({"id": ident, "layer": ident, "label": LABEL, "kind": E(*KINDS)},
-                       {"paths": L(path, 1, 30), "domain": ident, "col": N(0, 3)}), 2, 12),
+          "nodes": L(O({"id": ident, "layer": ident, "label": LABEL, "kind": E("act", *KINDS)},
+                       {"paths": L(path, 1, 30), "domain": ident, "col": N(0, 3), "place": ident}), 2, 12),
           "edges": L(O({"from": ident, "to": ident},
                        {"label": LABEL, "type": E("call", "implements"), "via": E(*draw.VIA), "change": E("new", "mod"),
-                        "at": L(path, 1, 5), "allowed": S(80)}), 0, 16)})
+                        "at": L(path, 1, 5), "allowed": S(80)}), 0, 16)}, {"side": E(*SIDES)})
 STATES = O({"title": LABEL, "files": L(path, 1, 5),
             "nodes": L(O({"id": ident, "label": LABEL, "value": LABEL}, {"initial": B, "final": B}), 2, 8),
             "edges": L(O({"from": ident, "to": ident, "label": LABEL}, {"new": B, "skip": B}), 1, 12)})
@@ -408,12 +436,12 @@ SEQUENCE = O({"title": LABEL, "actors": L(O({"id": ident, "label": LABEL, "kind"
               "steps": L(O({"from": ident, "to": ident, "label": LABEL},
                            {"type": E("call", "async", "reply"), "after": L(N(1, 12), 1, 5), "reason": LINE}), 2, 12)})
 DATA = O({"source": E("plan", "plans", "diff"), "why": O({"problem": S(160, True), "goal": LINE}),
-          "method": L(O({"title": LABEL}, {"body": S(160, True)}), 1, 4), "flow": FLOW, "layer_basis": S(120), "layers": L(LAYER, 1, 8),
+          "method": L(O({"title": LABEL}, {"body": S(160, True)}), 1, 4), "flow": FLOW, "layer_basis": S(120), "layers": L(LAYER, 1, 12),
           "views": L(VIEW, 1, 6)},
          {"source_note": S(120, True), "domain_basis": S(120), "domains": L(DOMAIN, 1, 8),
           "domain_rule": O({"basis": S(120), "forbids": L(E("from-shared", *draw.VIA), 1, 9)}), "adapter_name": S(16),
           "states": L(STATES, 0, 2), "sequences": L(SEQUENCE, 0, 2),
-          "omitted": O({}, {"states": LINE, "sequences": LINE, "fail": LINE}), "changes_from_plan": L(LINE, 0, 10)})
+          "omitted": O({}, dict.fromkeys(("states", "sequences", "fail") + SIDES, LINE)), "changes_from_plan": L(LINE, 0, 10)})
 
 
 def unique(items, where):
@@ -486,8 +514,25 @@ def check_flow(f):
             bad("flow.nodes[%d]" % i, "終わりにも失敗の行き先にも届かない")
 
 
-def check_omitted(d):
+def check_sides(d):
+    """side を使うなら、views の先頭に表示・操作の順で各 1 枚まで。戻り値は、使った side"""
+    sides = [v.get("side") for v in d["views"]]
+    used = [s for s in sides if s]
+    if used and (sides[:len(used)] != used or used not in (["show"], ["act"], ["show", "act"])):
+        bad("views", "side のある図は、先頭に show・act の順で各 1 枚までにする")
+    for i, x in enumerate(d["layers"]):
+        if x.get("side") and x["side"] not in used:
+            bad("layers[%d].side" % i, "その side の図が無い")
+    return used
+
+
+def check_omitted(d, used):
     lacks = {"states": not d["states"], "sequences": not d["sequences"], "fail": not any(n["type"] == "fail" for n in d["flow"]["nodes"])}
+    for k in SIDES:
+        if used:
+            lacks[k] = k not in used
+        elif k in d["omitted"]:
+            bad("omitted." + k, "side を使わない図では書けない")
     for k, lack in lacks.items():
         if lack and k not in d["omitted"]:
             bad("omitted." + k, "図に無いので、無い理由を 1 行書く")
@@ -505,7 +550,7 @@ def check_shape(d):
     if total > MAX_FIGURES:
         bad("図の合計", "%d 枚ある。流れを含めて %d 枚までにする" % (total, MAX_FIGURES))
     check_flow(d["flow"])
-    check_omitted(d)
+    check_omitted(d, check_sides(d))
     if "domains" in d:
         if "domain_basis" not in d:
             bad("domain_basis", "無い。domains があるときは要る")
@@ -516,18 +561,32 @@ def check_shape(d):
 
 
 # ---------------------------------------------------------------- データの検査: 差分との照合
+@functools.lru_cache(None)
+def pattern(spec):
+    """** は 0 個以上の区切り、* は 1 つの区切りの中。ほかの字は、[id] の角括弧も含めて、ただの文字（fnmatch は角括弧を特別に扱う）"""
+    out = ""
+    for p in spec.rstrip("/").split("/"):
+        out += "(?:[^/]+/)*" if p == "**" else ("[^/]+" if p == "*" else "[^/]*".join(re.escape(x) for x in p.split("*"))) + "/"
+    return re.compile((out + ".+" if spec.endswith("/") else out[:-1]) + r"\Z", re.S)
+
+
 def matches(spec, name):
-    a, b = spec.rstrip("/").split("/"), name.split("/")
-    return (len(a) < len(b) if spec.endswith("/") else len(a) == len(b)) and all(x in ("*", y) for x, y in zip(a, b))
+    return pattern(spec).match(name) is not None
+
+
+def detail(spec):
+    """指定の詳しさ。大きい方が勝つ: ファイルの指定 > 深さ（** を除く）> 文字だけの区切りの数 > * の少なさ"""
+    parts = [p for p in spec.rstrip("/").split("/") if p != "**"]
+    return (not spec.endswith("/"), len(parts), sum("*" not in p for p in parts), -spec.count("*"))
 
 
 def owners(items, name):
-    """最も詳しい指定（区切りが多い、同じなら * が少ない）を持つもの。同点なら 2 つ以上を返す"""
+    """最も詳しい指定を持つもの。同点なら 2 つ以上を返す"""
     best, out = None, []
     for x in items:
         for spec in x.get("paths", []):
             if matches(spec, name):
-                k = (spec.rstrip("/").count("/"), -spec.count("*"))
+                k = detail(spec)
                 if best is None or k > best:
                     best, out = k, [x]
                 elif k == best and x not in out:
@@ -535,7 +594,14 @@ def owners(items, name):
     return out
 
 
-def assign(view, where, files):
+def on_side(view, layers, name):
+    """side のある図で数えるファイルか。画面のディレクトリを指す箱が、表示の図では部品、操作の図では hook だけを数えるようにする。
+    層が無い・1 つに決まらないファイルは残し、箱の層を確かめるところで止める"""
+    got = owners(layers, name) if view.get("side") else []
+    return len(got) != 1 or got[0].get("side") == view["side"]
+
+
+def assign(view, where, files, layers):
     """差分のファイルを、1 つの図の中で 1 つの箱にだけ割り当てる"""
     specs = {}
     for i, n in enumerate(view["nodes"]):
@@ -553,6 +619,8 @@ def assign(view, where, files):
     own = {n["id"]: [] for n in view["nodes"]}
     for f in files:
         got = owners(view["nodes"], f)
+        if got and not on_side(view, layers, f):
+            continue
         if len(got) > 1:
             bad(where + ".nodes", "1 つのファイルが、同じ詳しさで 2 つの箱に当たる")
         if got:
@@ -561,7 +629,7 @@ def assign(view, where, files):
         at = "%s.nodes[%d]" % (where, i)
         n["files"] = len(own[n["id"]])
         if n["kind"] in OWN and not own[n["id"]]:
-            bad(at + ".paths", "差分に当たるファイルが残らない（どれも、より詳しい指定の箱に入る）")
+            bad(at + ".paths", "差分に当たるファイルが残らない（どれも、より詳しい指定の箱か、別の side の層に入る）")
         if n["kind"] == "new" and any(files[f]["status"] != "added" for f in own[n["id"]]):
             bad(at, "kind が new なのに、新規でないファイルを含む。mod にするか、箱を分ける")
     return own
@@ -580,6 +648,35 @@ def place_of(items, names, at, what):
     return {k: len(v) for k, v in count.items()}
 
 
+def check_acts(d, view, where, shown):
+    """操作の箱。領域は、操作する場所の箱と同じにする（書き手が別の領域を書けると、またぐ結合が領域の中の扱いになり、検査を抜ける）"""
+    acts = 0
+    for i, n in enumerate(view["nodes"]):
+        at = "%s.nodes[%d]" % (where, i)
+        if n["kind"] != "act":
+            if "place" in n:
+                bad(at + ".place", "act の箱にだけ書ける")
+            continue
+        acts += 1
+        if view.get("side") != "act":
+            bad(at + ".kind", "act は、操作の図（side が act）だけで使える")
+        if shown is None:
+            if "place" in n:
+                bad(at + ".place", "表示の図が無いときは書けない")
+            continue
+        if "place" not in n:
+            bad(at + ".place", "無い。操作する場所の、表示の図の箱の id を書く")
+        if n["place"] not in shown:
+            bad(at + ".place", "その id の箱が、表示の図に無い")
+        if "domain" in n:
+            bad(at + ".domain", "place があるときは書けない（場所の箱と同じ領域になる）")
+        n["spot"] = shown[n["place"]]["label"]
+        if "domains" in d:
+            n["domain"] = shown[n["place"]]["domain"]
+    if view.get("side") == "act" and not acts:
+        bad(where + ".nodes", "操作の図には、操作（act）の箱が 1 個以上要る")
+
+
 def check_boxes(d, view, where, own):
     layers = {x["id"]: x for x in d["layers"]}
     doms = {x["id"]: x for x in d.get("domains", [])}
@@ -588,6 +685,8 @@ def check_boxes(d, view, where, own):
         at = "%s.nodes[%d]" % (where, i)
         if n["layer"] not in layers:
             bad(at + ".layer", "その id の層が無い")
+        if view.get("side") and layers[n["layer"]].get("side") != view["side"]:
+            bad(at + ".layer", "この図と side の違う層の箱は置けない")
         per.setdefault(n["layer"], []).append((at, n))
         if doms:
             if "col" in n:
@@ -630,7 +729,8 @@ def check_boxes(d, view, where, own):
         bad(where + ".nodes", "1 枚に出せる領域は 5 つまで。2 枚目以降に分ける")
 
 
-def check_edges(d, view, where, own, files):
+def check_edges(d, view, where, own, files, spots):
+    """spots = 表示の図の、箱 → ファイル。操作の箱はファイルを持たず、結合が書いてあるのは場所の箱のファイル"""
     by = {n["id"]: n for n in view["nodes"]}
     shared = {x["id"] for x in d.get("domains", []) if x.get("shared")}
     forbids = d.get("domain_rule", {}).get("forbids", [])
@@ -665,7 +765,9 @@ def check_edges(d, view, where, own, files):
                 bad("%s.at[%d]" % (at, k), "差分に無いファイル")
             if files[p]["status"] == "removed":
                 bad("%s.at[%d]" % (at, k), "この PR で消したファイル")
-            if p not in own[ed["from"]]:
+            if a["kind"] == "act" and p not in spots.get(a.get("place"), []):
+                bad("%s.at[%d]" % (at, k), "操作する場所（place）の箱のファイルでない。場所をこの PR で変えていなければ前からの結合なので、change を書かない")
+            if a["kind"] != "act" and p not in own[ed["from"]]:
                 bad("%s.at[%d]" % (at, k), "依存する側の箱のファイルでない")
         ed["bad"] = ed["via"] in forbids or ("from-shared" in forbids and a["domain"] in shared)
         if "allowed" in ed:
@@ -677,27 +779,29 @@ def check_edges(d, view, where, own, files):
 
 
 def check_views(d, files):
-    """戻り値は、1 枚目の図に入らないファイル"""
+    """戻り値は、1 枚目の図に入らないファイル。画面の PR（side のある図）では、どの図にも入らないファイル"""
     unique(d["layers"], "layers")
     unique(d.get("domains", []), "domains")
-    rest = None
+    whole, seen, spots, shown = any(v.get("side") for v in d["views"]), set(), {}, None
     for i, view in enumerate(d["views"]):
         where = "views[%d]" % i
         by = unique(view["nodes"], where + ".nodes")
         # 領域をまたぐ結合は、同じ 2 つの箱の間に種類の違うものが 2 本ありうる
         ends(view["edges"], by, where + ".edges", lambda ed: "via" in ed)
-        own = assign(view, where, files)
+        check_acts(d, view, where, shown)
+        own = assign(view, where, files, d["layers"])
         check_boxes(d, view, where, own)
-        check_edges(d, view, where, own, files)
-        if rest is None:
-            used = {f for v in own.values() for f in v}
-            rest = [f for f in files if f not in used]
+        check_edges(d, view, where, own, files, spots)
+        if view.get("side") == "show":
+            shown, spots = by, own
+        if i == 0 or whole:
+            seen.update(f for v in own.values() for f in v)
     for key, field, what in (("layers", "layer", "層"), ("domains", "domain", "領域")):
         used = {n.get(field) for v in d["views"] for n in v["nodes"]}
         for i, x in enumerate(d.get(key, [])):
             if x["id"] not in used:
                 bad("%s[%d]" % (key, i), "どの図にも使わない%sは書けない" % what)
-    return rest
+    return [f for f in files if f not in seen]
 
 
 def has_word(value, text):
