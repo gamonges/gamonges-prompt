@@ -397,8 +397,9 @@ Kaka の worker の手順（`worker-spec.py` の context・spec・gate・verify-
 
 - **登録の形を変えない**: 導入スクリプトの点検は、登録を辞書の完全一致で数える。`matcher`・`timeout` を足したり python のパスを変えたりすると「登録内容が異なる」になる。全ツールで動くが、判定は 1 回 30 ミリ秒ほど（実測）
 - **python は mise の 3.13.1 の絶対パス**: 導入スクリプトは、自分を動かした python を command に書く。その版を消すと command が起動できず、hook は止まらずに**開く**。版を変えるときは登録も同じ python に変え、その python で点検を流す
+- **本体（`guard.py`）が無いと、全ツールが止まる**: python が exit 2 で終わり、PreToolUse の exit 2 はブロックになる。`matcher` が無いので Read・Edit も止まり、Claude Code の中からは直せない。本体を消す・移すときは、先にこの登録を外す。止まったら、AI から独立した端末で、登録と同じ python の絶対パスで導入スクリプトを `--tool codex` で流し、変更予定が本体だけなのを見てから `--apply` を足して戻す（`--tool claude` は、リンクの設定を見て本体を置く前に中断する）。戻せなければ、メインチェックアウトの `claude/settings.json` からこの 1 件を外し、セッションと worker を開き直す
 - **Codex には写さない**: Codex・Cursor には導入スクリプトが直接入れる。`setup.sh` が Codex へ写すのは command が `/.claude/scripts/` を含む hook だけなので、二重にならない
-- **Orca の bot・worker にも効く**（オーナーの決定、2026-12-23）: Orca が `~/.claude/settings.json` の `hooks` を各プロファイルの settings.json へ写す
+- **Orca の bot・worker にも効く**（オーナーの決定、2026-12-23）: Orca が `~/.claude/settings.json` の `hooks` を各プロファイルの settings.json へ写す。同期の時機は確かめていない。登録が写ったかは worker を開き直してプロファイルの settings.json で、読み込まれたかは worker の `/hooks` で確かめる
 - **既知の誤検出と避け方**: 判定は文字列なので、AWS を操作しないコマンドも止まることがある。ヒアドキュメントで書く文書や報告の本文に AWS のコマンド・認証ディレクトリ・CI の再実行の例を含めるときは、ファイルの編集ツールで書く。CI の再実行は `gh run rerun <ID> -R owner/repo` を単独のコマンドで打つ（複合コマンドや変数の repo は、別の repo でも止まる）
 
 ### 重い処理のロック（マシン全体で 1 本）
