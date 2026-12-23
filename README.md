@@ -121,7 +121,7 @@ bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル
 bash shared/scripts/tests/test-heavy-lock.sh     # マシン全体の重い処理のロック（偽の処理 sleep・repo 側のロックと同じ取り方の偽の持ち主）。heavy-lock.sh を編集したら
 bash shared/scripts/tests/test-heavy-watch.sh    # 重い処理の見張り（模擬の処理・偽の通知。/usr/bin/python3。約 80 秒）。heavy-watch.py を編集したら。launchd の下での確認は heavy-watch-launchd.sh（一時の名前で登録し、終わったら外す。手で流す）
 bash shared/scripts/tests/test-pr-explain-overview.sh  # pr-explain の図解の流し込み（埋め込みのエスケープ・データの検証。python3 と /usr/bin/python3）。render_overview.py か図解の雛形を編集したら
-bash shared/scripts/tests/test-pr-visual.sh      # create-pr の図解（pr_visual.py。偽の gh。検査・描画の重なり・投稿と本文の案内。python3 と /usr/bin/python3）と skill の配線。create-pr/scripts/ か、create-pr・stack-pr-submit の手順・雛形・pr-visual.md を編集したら
+bash shared/scripts/tests/test-pr-visual.sh      # create-pr の図解（pr_visual.py。偽の gh。検査・描画の重なり・投稿と本文の案内。python3 と /usr/bin/python3）と skill の配線。create-pr/scripts/、create-pr・stack-pr-submit の手順・雛形・pr-visual.md・pr-visual-frontend.md、design/reference/state-transitions.md と、それを指す design・review-plan・state-machine の文を編集したら
 bash shared/scripts/tests/test-release-video.sh  # release-video の補助スクリプト（偽の ffmpeg・ffprobe・say・VOICEVOX。python3 と /usr/bin/python3）。scripts か雛形を編集したら
 bash shared/scripts/tests/test-review-adr-scripts.sh  # review-adr のスクリプト（観点の選択・Notion の本文の取り出し・入力のガード。python3 と /usr/bin/python3）。shared/skills/review-adr/scripts/ を編集したら
 bash shared/scripts/tests/test-sync-claude-to-worktree.sh  # worktree 同期の hook の挙動（偽の repo と linked worktree・偽の HOME）。sync-claude-to-worktree.sh を編集したら
@@ -523,7 +523,7 @@ Redash の MCP（redash-mcp-server）を、全セッションで共有する常�
 | `/review-comments` | PR レビューコメントの妥当性評価 + 返信 + resolve |
 | `/retrospective` | 日次 PR 振り返り |
 | `/series-retro` | シリーズの完了後のハーネスの振り返り。独立レビュー（Codex か subagent）と自分の整理を突き合わせ、改善候補を取り込み先ごとの下書きにする（`/` 呼び出しのみ） |
-| `/adr` / `/state-machine` / `/status` | ADR 生成 / 状態遷移図追加 / ワークフロー進捗表示 |
+| `/adr` / `/state-machine` / `/status` | ADR 生成 / 状態の移り変わりの表の後付け / ワークフロー進捗表示 |
 | `/review-adr` | ADR を観点ごとのサブエージェント（読み取り専用の実行役 `adr-lens-reviewer`）と Codex で並列にレビューし、総合判定（出してよい / 直してから出す / 判断をやり直す）を出す。観点は `adr-decision-quality`・`fact-check`・`adr-premortem`・`rollout-check`・`adr-lineage` と既存の観点。他人の ADR では Notion に貼るコメント案も書く（投稿はしない） |
 | `/fact-check` / `/rollout-check` | 単独でも使える観点。文書（ADR・計画・PR 本文）の主張の裏取り（`tmp/fact-check.md`）/ 移行と撤退の段取りの点検（`tmp/rollout-check.md`） |
 | `/where` | セッションの要約・現在地・記号の凡例・決めることを 1 画面にまとめ直す（コンソールのみ。「説明の書き方と聞き返しの検知」） |

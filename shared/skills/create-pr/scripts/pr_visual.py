@@ -32,6 +32,7 @@ PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/pull
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 OWN = ("new", "mod")  # この PR の差分を持つ箱
 KINDS = ("new", "mod", "other", "ext")
+SIDES = ("show", "act")  # 画面の PR の 2 枚。表示の図と、操作の図
 MAX_FIGURES = 8
 
 
@@ -119,7 +120,7 @@ def read_pr(root):
     try:
         if not isinstance(p["body"], (str, type(None))):
             misshapen("PR")
-        return {"state": p["state"], "title": p["title"], "body": p["body"] or "", "changed": p["changed_files"], "head_sha": p["head"]["sha"],
+        return {"state": p["state"], "merged": bool(p.get("merged")), "title": p["title"], "body": p["body"] or "", "changed": p["changed_files"], "head_sha": p["head"]["sha"],
                 "head_ref": p["head"]["ref"], "base_sha": p["base"]["sha"], "base_ref": p["base"]["ref"]}
     except (KeyError, TypeError):
         misshapen("PR")
@@ -198,6 +199,41 @@ def mentioned(path, text):
     return False
 
 
+def table_cells(line):
+    """表の 1 行のセル。行末の | は省いてよい書き方なので、無ければ最後の文字までを読む"""
+    cells = [c.replace("\\|", "|").strip() for c in re.split(r"(?<!\\)\|", line.strip())]
+    return cells[1:len(cells) - (cells[-1] == "")] if line.strip().startswith("|") else []
+
+
+def read_transitions(text):
+    """計画の「## 状態の移り変わり」の表から、対象ごとに番号と種別だけを写す（図との食い違いを build が伝えるため。
+    表の決まりは design/reference/state-transitions.md）。番号を読めない行があっても止めず、数だけを unread に残す"""
+    out, fence, inside, cols = [], "", False, None
+    for line in text.split("\n"):
+        m = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if fence:
+            fence = "" if m and m.group(1).startswith(fence) else fence
+            continue
+        if m:
+            fence, cols = m.group(1), None
+        elif re.match(r"##? ", line):
+            inside, cols = line[2:].strip() == "状態の移り変わり" and line.startswith("## "), None
+        elif inside and line.startswith("### "):
+            out.append({"title": line[4:].strip(), "rows": [], "unread": 0})
+            cols = None
+        elif inside and out:
+            cells = table_cells(line)
+            if not cells:
+                cols = None
+            elif "番号" in cells and "種別" in cells:
+                cols = cells.index("番号"), cells.index("種別")
+            elif cols and len(cells) > max(cols) and re.match(r"[0-9]{1,4}\Z", cells[cols[0]]):
+                out[-1]["rows"].append({"no": int(cells[cols[0]]), "by": cells[cols[1]]})
+            elif cols and not all(re.match(r":?-+:?\Z", c) for c in cells):  # 見出しの下の区切りの行は数えない
+                out[-1]["unread"] += 1
+    return out
+
+
 def read_plan(path, files):
     try:
         with open(path, encoding="utf-8") as f:
@@ -206,17 +242,43 @@ def read_plan(path, files):
         raise Stop(2, "--plan", "%s を読めない（%s）" % (path, type(x).__name__))
     front = re.match(r"---\n(.*?\n)??---\n", text, re.S)
     m = front and re.search(r"^title: *(.+)$", front.group(1) or "", re.M) or re.search(r"^# +(.+)$", text[front.end() if front else 0:], re.M)
-    return {"path": path, "title": m.group(1).strip().strip("\"'") if m else "", "matched": sum(mentioned(f["filename"], text) for f in files), "files": len(files)}
+    return {"path": path, "title": m.group(1).strip().strip("\"'") if m else "", "matched": sum(mentioned(f["filename"], text) for f in files), "files": len(files),
+            "transitions": read_transitions(text)}
 
 
-def groups(files):
-    out = {}
-    for f in files:
-        parts = f["filename"].split("/")[:-1][:3]
-        for i in range(1, len(parts) + 1):
-            k = "/".join(parts[:i]) + "/"
-            out[k] = out.get(k, 0) + 1
-    return [{"prefix": k, "files": out[k]} for k in sorted(out)]
+# 箱のまとまりを考えるときに先に外すもの。材料の表示だけに使い、箱の割り当てには使わない
+ASIDE = (("テスト・見本", re.compile(r"(^|/)(__tests__|tests?|mocks|fixtures)/|\.(test|spec|stories)\.[^/]*\Z|_test\.[^/]*\Z")),
+         ("文言", re.compile(r"(^|/)(i18n|locales|translations)/")),
+         ("生成物", re.compile(r"(^|/)generated/|\.gen\.[^/]*\Z|\.snap\Z|(^|/)([^/]+\.lock|pnpm-lock\.yaml|package-lock\.json|go\.sum)\Z")))
+
+
+def groups(names):
+    """戻り値は（まとまり → 件数の並び, 別に数えたもの → 件数）。件数の多いディレクトリだけを下へ割るので、どのファイルも 1 か所に 1 回だけ数える"""
+    aside, body, out = {}, [], []
+    for name in names:
+        kind = next((k for k, pat in ASIDE if pat.search(name)), None)
+        if kind:
+            aside[kind] = aside.get(kind, 0) + 1
+        else:
+            body.append(name)
+    most = max(12, len(body) // 6)
+
+    def split(prefix, inside):
+        kids, here = {}, 0
+        for name in inside:
+            head, slash, _ = name[len(prefix):].partition("/")
+            if slash:
+                kids.setdefault(prefix + head + "/", []).append(name)
+            else:
+                here += 1
+        if not kids or (prefix and len(inside) <= most):
+            here, kids = len(inside), {}
+        if here:
+            out.append({"prefix": prefix, "files": here})
+        for k in sorted(kids):
+            split(k, kids[k])
+    split("", body)
+    return out, aside
 
 
 def cmd_facts(a):
@@ -236,13 +298,16 @@ def cmd_facts(a):
     again = read_pr(root)
     if any(pr[k] != again[k] for k in ("head_sha", "head_ref", "base_sha", "base_ref")):
         raise Stop(4, "PR", "読んでいる途中で head か base が変わった。facts からやり直す")
-    out = {"repo": repo, "number": number, "state": pr["state"], "title": pr["title"], "head_sha": pr["head_sha"], "head_ref": pr["head_ref"],
-           "base_sha": pr["base_sha"], "base_ref": pr["base_ref"], "merge_base": merge, "files": files, "groups": groups(files),
+    parts, aside = groups([f["filename"] for f in files])
+    out = {"repo": repo, "number": number, "state": again["state"], "title": pr["title"], "head_sha": pr["head_sha"], "head_ref": pr["head_ref"],
+           "base_sha": pr["base_sha"], "base_ref": pr["base_ref"], "merge_base": merge, "files": files, "groups": parts, "aside": aside,
            "plans": [read_plan(p, files) for p in a.plan], "state_files": states}
     write_atomic(a.out, json.dumps(out, ensure_ascii=False, indent=1) + "\n")
-    say("%s #%d（%s）: 変更 %d ファイル" % (repo, number, pr["state"], len(files)))
+    say("%s #%d（%s）: 変更 %d ファイル" % (repo, number, again["state"], len(files)))
     for p in out["plans"]:
         say("計画 %s: 差分の %d ファイルのうち %d が出てくる" % (p["path"], len(files), p["matched"]))
+    if again["state"] != "open":  # HTML だけを見る用途があるので止めない。止めるのは publish（GitHub を読み直して決める）
+        say("警告: この PR は%s、図解を載せられない（build までは作れる）" % ("マージ済みで" if again["merged"] else "閉じていて"))
 
 
 # ---------------------------------------------------------------- データの検査: 読む・秘密
@@ -270,7 +335,8 @@ def load_facts(path):
         shas = [f["head_sha"], f["merge_base"]]
         ok = m and all(re.match(r"[0-9a-f]{40}\Z", s) for s in shas) and all(isinstance(x["filename"], str) for x in f["files"])
         ok = ok and isinstance(f["title"], str) and f["base_ref"] and all("head" in s and "base" in s for s in f["state_files"])
-        ok = ok and isinstance(f["plans"], list) and all(isinstance(p["matched"], int) for p in f["plans"])
+        ok = ok and isinstance(f["plans"], list) and all(isinstance(p["matched"], int) and isinstance(p["transitions"], list) for p in f["plans"])
+        ok = ok and all(isinstance(t["title"], str) and isinstance(t["unread"], int) and all(isinstance(r["no"], int) and isinstance(r["by"], str) for r in t["rows"]) for p in f["plans"] for t in p["transitions"])
     except (KeyError, TypeError):
         ok = False
     if not ok:
@@ -383,35 +449,47 @@ def path(v, where):
     parts = (v[:-1] if v.endswith("/") else v).split("/")
     if any(p in ("", ".", "..") for p in parts):
         bad(where, "repo の直下からの相対パスで書く")
-    if any("*" in p and p != "*" for p in parts):
-        bad(where, "* は、区切り 1 つの全体にだけ使える")
+    if any("**" in p and p != "**" for p in parts) or parts[-1] == "**":
+        bad(where, "** は、区切り 1 つの全体にだけ使え、最後の区切りには書けない")
+
+
+def sides_of(word):
+    """移り変わりの行の端。create（まだ無い）は from だけ、gone（消える）は to だけに、単独で書く"""
+    def check(v, where):
+        if isinstance(v, str) and v != word:
+            bad(where, '"%s" か、値の id の並び（[]）で書く' % word)
+        if v != word:
+            L(ident, 1, 8)(v, where)
+    return check
 
 
 LABEL, LINE = S(60), S(160)
-LAYER = O({"id": ident, "name": LABEL, "paths": L(path, 0, 30)})
+LAYER = O({"id": ident, "name": LABEL, "paths": L(path, 0, 30)}, {"side": E(*SIDES)})
 DOMAIN = O({"id": ident, "name": LABEL, "paths": L(path, 1, 30)}, {"shared": B})
 FLOW = O({"nodes": L(O({"id": ident, "type": E("start", "step", "decision", "fail", "end"), "label": LABEL},
                        {"body": LINE, "kind": E(*KINDS), "lane": E("main", "side")}), 4, 14),
           "edges": L(O({"from": ident, "to": ident}, {"label": LABEL}), 3, 30)})
 VIEW = O({"title": LABEL,
-          "nodes": L(O({"id": ident, "layer": ident, "label": LABEL, "kind": E(*KINDS)},
-                       {"paths": L(path, 1, 30), "domain": ident, "col": N(0, 3)}), 2, 12),
+          "nodes": L(O({"id": ident, "layer": ident, "label": LABEL, "kind": E("act", *KINDS)},
+                       {"paths": L(path, 1, 30), "domain": ident, "col": N(0, 3), "place": ident}), 2, 12),
           "edges": L(O({"from": ident, "to": ident},
                        {"label": LABEL, "type": E("call", "implements"), "via": E(*draw.VIA), "change": E("new", "mod"),
-                        "at": L(path, 1, 5), "allowed": S(80)}), 0, 16)})
+                        "at": L(path, 1, 5), "allowed": S(80)}), 0, 16)}, {"side": E(*SIDES)})
 STATES = O({"title": LABEL, "files": L(path, 1, 5),
-            "nodes": L(O({"id": ident, "label": LABEL, "value": LABEL}, {"initial": B, "final": B}), 2, 8),
-            "edges": L(O({"from": ident, "to": ident, "label": LABEL}, {"new": B, "skip": B}), 1, 12)})
+            "nodes": L(O({"id": ident, "label": LABEL, "value": LABEL}), 2, 8),
+            "moves": L(O({"no": N(1, 99), "from": sides_of("create"), "to": sides_of("gone")},
+                         {"by": E(*draw.BY), "trigger": LABEL, "when": LINE, "then": LINE, "change": E("new", "mod"), "skip": B}), 1, 25)},
+           {"plan_table": O({"plan": N(0, 99), "title": LABEL})})
 SEQUENCE = O({"title": LABEL, "actors": L(O({"id": ident, "label": LABEL, "kind": E(*KINDS)}), 2, 5),
               "steps": L(O({"from": ident, "to": ident, "label": LABEL},
                            {"type": E("call", "async", "reply"), "after": L(N(1, 12), 1, 5), "reason": LINE}), 2, 12)})
 DATA = O({"source": E("plan", "plans", "diff"), "why": O({"problem": S(160, True), "goal": LINE}),
-          "method": L(O({"title": LABEL}, {"body": S(160, True)}), 1, 4), "flow": FLOW, "layer_basis": S(120), "layers": L(LAYER, 1, 8),
+          "method": L(O({"title": LABEL}, {"body": S(160, True)}), 1, 4), "flow": FLOW, "layer_basis": S(120), "layers": L(LAYER, 1, 12),
           "views": L(VIEW, 1, 6)},
          {"source_note": S(120, True), "domain_basis": S(120), "domains": L(DOMAIN, 1, 8),
           "domain_rule": O({"basis": S(120), "forbids": L(E("from-shared", *draw.VIA), 1, 9)}), "adapter_name": S(16),
           "states": L(STATES, 0, 2), "sequences": L(SEQUENCE, 0, 2),
-          "omitted": O({}, {"states": LINE, "sequences": LINE, "fail": LINE}), "changes_from_plan": L(LINE, 0, 10)})
+          "omitted": O({}, dict.fromkeys(("states", "sequences", "fail") + SIDES, LINE)), "changes_from_plan": L(LINE, 0, 10)})
 
 
 def unique(items, where):
@@ -484,8 +562,25 @@ def check_flow(f):
             bad("flow.nodes[%d]" % i, "終わりにも失敗の行き先にも届かない")
 
 
-def check_omitted(d):
+def check_sides(d):
+    """side を使うなら、views の先頭に表示・操作の順で各 1 枚まで。戻り値は、使った side"""
+    sides = [v.get("side") for v in d["views"]]
+    used = [s for s in sides if s]
+    if used and (sides[:len(used)] != used or used not in (["show"], ["act"], ["show", "act"])):
+        bad("views", "side のある図は、先頭に show・act の順で各 1 枚までにする")
+    for i, x in enumerate(d["layers"]):
+        if x.get("side") and x["side"] not in used:
+            bad("layers[%d].side" % i, "その side の図が無い")
+    return used
+
+
+def check_omitted(d, used):
     lacks = {"states": not d["states"], "sequences": not d["sequences"], "fail": not any(n["type"] == "fail" for n in d["flow"]["nodes"])}
+    for k in SIDES:
+        if used:
+            lacks[k] = k not in used
+        elif k in d["omitted"]:
+            bad("omitted." + k, "side を使わない図では書けない")
     for k, lack in lacks.items():
         if lack and k not in d["omitted"]:
             bad("omitted." + k, "図に無いので、無い理由を 1 行書く")
@@ -503,7 +598,7 @@ def check_shape(d):
     if total > MAX_FIGURES:
         bad("図の合計", "%d 枚ある。流れを含めて %d 枚までにする" % (total, MAX_FIGURES))
     check_flow(d["flow"])
-    check_omitted(d)
+    check_omitted(d, check_sides(d))
     if "domains" in d:
         if "domain_basis" not in d:
             bad("domain_basis", "無い。domains があるときは要る")
@@ -514,18 +609,50 @@ def check_shape(d):
 
 
 # ---------------------------------------------------------------- データの検査: 差分との照合
+def part_fits(spec, name):
+    """1 つの区切りの照合。* だけなら何でもよい（空は無い）。間の文字列は左から順に、最初に見つかった所を取る"""
+    if spec == "*":
+        return bool(name)
+    head, *rest = spec.split("*")
+    if not rest:
+        return name == head
+    tail = rest.pop()
+    at, end = len(head), len(name) - len(tail)
+    if at > end or not name.startswith(head) or not name.endswith(tail):
+        return False
+    for x in rest:
+        at = name.find(x, at, end)
+        if at < 0:
+            return False
+        at += len(x)
+    return True
+
+
 def matches(spec, name):
-    a, b = spec.rstrip("/").split("/"), name.split("/")
-    return (len(a) < len(b) if spec.endswith("/") else len(a) == len(b)) and all(x in ("*", y) for x, y in zip(a, b))
+    """** は 0 個以上の区切り、* は 1 つの区切りの中。ほかの字は、[id] の角括弧も含めて、ただの文字（fnmatch は角括弧を特別に扱う）。
+    正規表現にすると、* の多い指定で後戻りが増えて終わらないので、届く位置の集合を 1 区切りずつ進める"""
+    names, at = name.split("/"), {0}
+    for p in spec.rstrip("/").split("/"):
+        if p == "**":
+            at = set(range(min(at), len(names))) if at else at
+        else:
+            at = {i + 1 for i in at if i < len(names) and part_fits(p, names[i])}
+    return any(i < len(names) for i in at) if spec.endswith("/") else len(names) in at
+
+
+def detail(spec):
+    """指定の詳しさ。大きい方が勝つ: ファイルの指定 > 深さ（** を除く）> 文字だけの区切りの数 > * の少なさ"""
+    parts = [p for p in spec.rstrip("/").split("/") if p != "**"]
+    return (not spec.endswith("/"), len(parts), sum("*" not in p for p in parts), -spec.count("*"))
 
 
 def owners(items, name):
-    """最も詳しい指定（区切りが多い、同じなら * が少ない）を持つもの。同点なら 2 つ以上を返す"""
+    """最も詳しい指定を持つもの。同点なら 2 つ以上を返す"""
     best, out = None, []
     for x in items:
         for spec in x.get("paths", []):
             if matches(spec, name):
-                k = (spec.rstrip("/").count("/"), -spec.count("*"))
+                k = detail(spec)
                 if best is None or k > best:
                     best, out = k, [x]
                 elif k == best and x not in out:
@@ -533,7 +660,14 @@ def owners(items, name):
     return out
 
 
-def assign(view, where, files):
+def on_side(view, layers, name):
+    """side のある図で数えるファイルか。画面のディレクトリを指す箱が、表示の図では部品、操作の図では hook だけを数えるようにする。
+    層が無い・1 つに決まらないファイルは残し、箱の層を確かめるところで止める"""
+    got = owners(layers, name) if view.get("side") else []
+    return len(got) != 1 or got[0].get("side") == view["side"]
+
+
+def assign(view, where, files, layers):
     """差分のファイルを、1 つの図の中で 1 つの箱にだけ割り当てる"""
     specs = {}
     for i, n in enumerate(view["nodes"]):
@@ -547,10 +681,14 @@ def assign(view, where, files):
                 bad(at, "同じ指定が別の箱（か同じ箱）にもある")
             specs[p] = i
             if not any(matches(p, f) for f in files):
-                bad(at, "差分に当たるファイルが無い指定がある")
+                flat = lambda s: unicodedata.normalize("NFC", s)
+                alike = any(matches(flat(p), flat(f)) for f in files)  # 濁点などの持ち方だけが違う名前。見た目では気づけない
+                bad(at, "差分に当たるファイルが無い指定がある" + ("（見た目は同じで、文字の形が違う）。facts のファイル名をそのまま写す" if alike else ""))
     own = {n["id"]: [] for n in view["nodes"]}
     for f in files:
         got = owners(view["nodes"], f)
+        if got and not on_side(view, layers, f):
+            continue
         if len(got) > 1:
             bad(where + ".nodes", "1 つのファイルが、同じ詳しさで 2 つの箱に当たる")
         if got:
@@ -559,7 +697,7 @@ def assign(view, where, files):
         at = "%s.nodes[%d]" % (where, i)
         n["files"] = len(own[n["id"]])
         if n["kind"] in OWN and not own[n["id"]]:
-            bad(at + ".paths", "差分に当たるファイルが残らない（どれも、より詳しい指定の箱に入る）")
+            bad(at + ".paths", "差分に当たるファイルが残らない（どれも、より詳しい指定の箱か、別の side の層に入る）")
         if n["kind"] == "new" and any(files[f]["status"] != "added" for f in own[n["id"]]):
             bad(at, "kind が new なのに、新規でないファイルを含む。mod にするか、箱を分ける")
     return own
@@ -578,6 +716,35 @@ def place_of(items, names, at, what):
     return {k: len(v) for k, v in count.items()}
 
 
+def check_acts(d, view, where, shown):
+    """操作の箱。領域は、操作する場所の箱と同じにする（書き手が別の領域を書けると、またぐ結合が領域の中の扱いになり、検査を抜ける）"""
+    acts = 0
+    for i, n in enumerate(view["nodes"]):
+        at = "%s.nodes[%d]" % (where, i)
+        if n["kind"] != "act":
+            if "place" in n:
+                bad(at + ".place", "act の箱にだけ書ける")
+            continue
+        acts += 1
+        if view.get("side") != "act":
+            bad(at + ".kind", "act は、操作の図（side が act）だけで使える")
+        if shown is None:
+            if "place" in n:
+                bad(at + ".place", "表示の図が無いときは書けない")
+            continue
+        if "place" not in n:
+            bad(at + ".place", "無い。操作する場所の、表示の図の箱の id を書く")
+        if n["place"] not in shown:
+            bad(at + ".place", "その id の箱が、表示の図に無い")
+        if "domain" in n:
+            bad(at + ".domain", "place があるときは書けない（場所の箱と同じ領域になる）")
+        n["spot"], n["fresh"] = shown[n["place"]]["label"], shown[n["place"]]["kind"] == "new"
+        if "domains" in d:
+            n["domain"] = shown[n["place"]]["domain"]
+    if view.get("side") == "act" and not acts:
+        bad(where + ".nodes", "操作の図には、操作（act）の箱が 1 個以上要る")
+
+
 def check_boxes(d, view, where, own):
     layers = {x["id"]: x for x in d["layers"]}
     doms = {x["id"]: x for x in d.get("domains", [])}
@@ -586,6 +753,8 @@ def check_boxes(d, view, where, own):
         at = "%s.nodes[%d]" % (where, i)
         if n["layer"] not in layers:
             bad(at + ".layer", "その id の層が無い")
+        if view.get("side") and layers[n["layer"]].get("side") != view["side"]:
+            bad(at + ".layer", "この図と side の違う層の箱は置けない")
         per.setdefault(n["layer"], []).append((at, n))
         if doms:
             if "col" in n:
@@ -628,7 +797,8 @@ def check_boxes(d, view, where, own):
         bad(where + ".nodes", "1 枚に出せる領域は 5 つまで。2 枚目以降に分ける")
 
 
-def check_edges(d, view, where, own, files):
+def check_edges(d, view, where, own, files, spots):
+    """spots = 表示の図の、箱 → ファイル。操作の箱はファイルを持たず、結合が書いてあるのは場所の箱のファイル"""
     by = {n["id"]: n for n in view["nodes"]}
     shared = {x["id"] for x in d.get("domains", []) if x.get("shared")}
     forbids = d.get("domain_rule", {}).get("forbids", [])
@@ -656,14 +826,16 @@ def check_edges(d, view, where, own, files):
             bad(at + ".at", "無い。増えた・変えた結合には、それが書いてあるファイルが要る")
         if "at" in ed and "change" not in ed:
             bad(at + ".at", "change が無いとき（前からの結合）は書けない")
-        if a["kind"] == "new" and ed.get("change") != "new":
-            bad(at + ".change", "new にする。新しい箱から、前からの結合は出ない")
+        if (a["kind"] == "new" or a.get("fresh")) and ed.get("change") != "new":
+            bad(at + ".change", "new にする。新しい箱（操作の箱なら、新しい場所）から、前からの結合は出ない")
         for k, p in enumerate(ed.get("at", [])):
             if p not in files:
                 bad("%s.at[%d]" % (at, k), "差分に無いファイル")
             if files[p]["status"] == "removed":
                 bad("%s.at[%d]" % (at, k), "この PR で消したファイル")
-            if p not in own[ed["from"]]:
+            if a["kind"] == "act" and p not in spots.get(a.get("place"), []):
+                bad("%s.at[%d]" % (at, k), "操作する場所（place）の箱のファイルでない。場所をこの PR で変えていなければ前からの結合なので、change を書かない")
+            if a["kind"] != "act" and p not in own[ed["from"]]:
                 bad("%s.at[%d]" % (at, k), "依存する側の箱のファイルでない")
         ed["bad"] = ed["via"] in forbids or ("from-shared" in forbids and a["domain"] in shared)
         if "allowed" in ed:
@@ -675,27 +847,29 @@ def check_edges(d, view, where, own, files):
 
 
 def check_views(d, files):
-    """戻り値は、1 枚目の図に入らないファイル"""
+    """戻り値は、1 枚目の図に入らないファイル。画面の PR（side のある図）では、どの図にも入らないファイル"""
     unique(d["layers"], "layers")
     unique(d.get("domains", []), "domains")
-    rest = None
+    whole, seen, spots, shown = any(v.get("side") for v in d["views"]), set(), {}, None
     for i, view in enumerate(d["views"]):
         where = "views[%d]" % i
         by = unique(view["nodes"], where + ".nodes")
         # 領域をまたぐ結合は、同じ 2 つの箱の間に種類の違うものが 2 本ありうる
         ends(view["edges"], by, where + ".edges", lambda ed: "via" in ed)
-        own = assign(view, where, files)
+        check_acts(d, view, where, shown)
+        own = assign(view, where, files, d["layers"])
         check_boxes(d, view, where, own)
-        check_edges(d, view, where, own, files)
-        if rest is None:
-            used = {f for v in own.values() for f in v}
-            rest = [f for f in files if f not in used]
+        check_edges(d, view, where, own, files, spots)
+        if view.get("side") == "show":
+            shown, spots = by, own
+        if i == 0 or whole:
+            seen.update(f for v in own.values() for f in v)
     for key, field, what in (("layers", "layer", "層"), ("domains", "domain", "領域")):
         used = {n.get(field) for v in d["views"] for n in v["nodes"]}
         for i, x in enumerate(d.get(key, [])):
             if x["id"] not in used:
                 bad("%s[%d]" % (key, i), "どの図にも使わない%sは書けない" % what)
-    return rest
+    return [f for f in files if f not in seen]
 
 
 def has_word(value, text):
@@ -713,26 +887,80 @@ def new_words(sf):
     return out
 
 
+def check_moves(st, where):
+    """移り変わりの行。どの行を図のどこに置くかは描く側が決めるので、ここでは行として成り立つかだけを見る"""
+    by, seen = unique(st["nodes"], where + ".nodes"), set()
+    born = [m for m in st["moves"] if m["from"] == "create"]
+    if not 1 <= len(born) <= 4:
+        bad(where + ".moves", "作る行（from が create）は 1〜4 行にする（今は %d 行）" % len(born))
+    if not 1 <= len(st["moves"]) - len(born) <= 12:
+        bad(where + ".moves", "作る行を除いて 1〜12 行にする（今は %d 行）" % (len(st["moves"]) - len(born)))
+    for j, m in enumerate(st["moves"]):
+        at = "%s.moves[%d]" % (where, j)
+        if m["no"] in seen:
+            bad(at + ".no", "同じ番号が 2 つある")
+        seen.add(m["no"])
+        for k in ("from", "to"):
+            for n, i in enumerate(m[k] if isinstance(m[k], list) else []):
+                if i not in by:
+                    bad("%s.%s[%d]" % (at, k, n), "その id の値が無い")
+                if i in m[k][:n]:
+                    bad("%s.%s[%d]" % (at, k, n), "同じ値が 2 つある")
+        if m["from"] == "create" and m["to"] == "gone":
+            bad(at, "まだ無いものが消えるだけなので、移り変わりではない")
+        if m["from"] == m["to"] and len(m["from"]) == 1:
+            bad(at, "どこからとどこへが同じ 1 つの値なので、移り変わりではない")
+        if m.get("skip"):
+            if "change" in m:
+                bad(at, "change と skip は一緒に書けない。skip は間の状態を省いた印で、実在する移り変わりではない")
+            if "by" in m:
+                bad(at + ".by", "skip の行には書けない（省いた間の種別は 1 つに決まらない）")
+            if "一部" not in st["title"]:
+                bad(where + ".title", "間の状態を省いた（skip）ので、題名に「一部」と書く")
+        for k in ("by", "trigger") if not m.get("skip") else ():
+            if k not in m:
+                bad("%s.%s" % (at, k), "無い")
+    pairs = [(a, b) for m in st["moves"] for a in ([""] if m["from"] == "create" else m["from"]) for b in ([] if m["to"] == "gone" else m["to"])]
+    live = reach([""], pairs)
+    for j, n in enumerate(st["nodes"]):
+        if n["id"] not in live:
+            bad("%s.nodes[%d]" % (where, j), "始まり（create の行）から届かない")
+    return by
+
+
+def compare_plan(st, where, plans, notes):
+    """計画の表との食い違いを伝える。計画は意図、図は差分で、食い違いが正しいこともあるので止めない"""
+    at, part = where + ".plan_table", "一部" in st["title"]
+    if st["plan_table"]["plan"] >= len(plans):
+        bad(at + ".plan", "facts に、その位置の計画が無い")
+    tables = [t for t in plans[st["plan_table"]["plan"]]["transitions"] if t["title"] == st["plan_table"]["title"]]
+    if len(tables) != 1:
+        bad(at + ".title", "その計画の「状態の移り変わり」に、同じ見出しが 2 つ以上ある" if tables else "その計画の「状態の移り変わり」に、その見出しが無い")
+    plan, unread = {}, tables[0]["unread"]
+    for r in tables[0]["rows"]:
+        plan.setdefault(r["no"], []).append(r["by"])
+    here = {m["no"]: draw.BY[m["by"]] for m in st["moves"] if not m.get("skip")}  # skip は図だけの合成の行
+    lack, more, other = sorted(set(plan) - set(here)), sorted(set(here) - set(plan)), sorted(n for n in here if len(plan.get(n, [])) == 1 and plan[n][0] != here[n])
+    say_ = lambda text: notes.append("%s: 計画の表と違う — %s" % (where, text))
+    if lack:
+        say_("図に無い行: %d 件" % len(lack) if part else "図に無い番号: " + "・".join(map(str, lack)))
+    if unread:
+        say_("番号を読めない行: %d 件" % unread)
+    if any(len(v) > 1 for v in plan.values()):
+        say_("同じ番号が 2 つ以上ある: " + "・".join(str(n) for n in sorted(plan) if len(plan[n]) > 1))
+    if more and not unread:  # 読めない行にあるかもしれないときは、無いと言わない
+        say_("計画に無い番号: " + "・".join(map(str, more)))
+    if other:
+        say_("種別が違う番号: " + "・".join(map(str, other)))
+
+
 def check_states(d, facts, notes):
     known = {s["path"]: s for s in facts["state_files"]}
     for i, st in enumerate(d["states"]):
         where = "states[%d]" % i
-        by = unique(st["nodes"], where + ".nodes")
-        ends(st["edges"], by, where + ".edges")
-        first = [n["id"] for n in st["nodes"] if n.get("initial")]
-        if len(first) != 1:
-            bad(where + ".nodes", "initial はちょうど 1 つにする")
-        for j, ed in enumerate(st["edges"]):
-            if by[ed["from"]].get("final"):
-                bad("%s.edges[%d]" % (where, j), "final の状態からは出られない")
-            if ed.get("skip") and ed.get("new"):
-                bad("%s.edges[%d]" % (where, j), "new と skip は一緒に書けない。skip は間の状態を省いた印で、実在する移り変わりではない")
-            if ed.get("skip") and "一部" not in st["title"]:
-                bad(where + ".title", "間の状態を省いた（skip）ので、題名に「一部」と書く")
-        seen = reach(first, [(ed["from"], ed["to"]) for ed in st["edges"]])
-        for j, n in enumerate(st["nodes"]):
-            if n["id"] not in seen:
-                bad("%s.nodes[%d]" % (where, j), "始まりの状態から届かない")
+        by = check_moves(st, where)
+        if "plan_table" in st:
+            compare_plan(st, where, facts["plans"], notes)
         for j, p in enumerate(st["files"]):
             if p not in known:
                 bad("%s.files[%d]" % (where, j), "facts の --state-file に渡していない")
@@ -742,9 +970,9 @@ def check_states(d, facts, notes):
             if not head and not base:
                 bad("%s.nodes[%d].value" % (where, j), "files の中に無い")
             n["kind"] = "same" if head and base else "new" if head else "gone"
-        for j, ed in enumerate(st["edges"]):
-            if ed.get("new") and "gone" in (by[ed["from"]]["kind"], by[ed["to"]]["kind"]):
-                bad("%s.edges[%d]" % (where, j), "この PR で廃止した状態に、足した移り変わりはつなげない")
+        for j, m in enumerate(st["moves"]):
+            if m.get("change") == "new" and any(by[x]["kind"] == "gone" for k in ("from", "to") if isinstance(m[k], list) for x in m[k]):
+                bad("%s.moves[%d]" % (where, j), "この PR で廃止した状態に、足した移り変わりはつなげない")
         drawn = {n["value"] for n in st["nodes"]}
         more = ["%s:L%d" % (t["path"], line) for t in texts for w, line in new_words(t).items() if w not in drawn]
         if more:
@@ -777,15 +1005,28 @@ def check_sequences(d):
 
 # ---------------------------------------------------------------- build
 def outside(d):
-    """規約の外の結合の数。2 枚目以降の詳細に同じ結合をもう一度描いても、1 つと数える"""
-    seen = {}
+    """規約の外の結合の数。1 枚の図の中では 1 本ずつ数える。図をまたぐと同じ結合かを決める手がかりが無いので、
+    両端の領域と名前・種類・文字・change が全部同じなら、同じ結合をもう一度描いたものとみなす"""
+    most = {}
     for v in d["views"]:
-        label = {n["id"]: n["label"] for n in v["nodes"]}
+        ends_, here = {n["id"]: (n.get("domain"), n["label"]) for n in v["nodes"]}, {}
         for ed in v["edges"]:
             if ed.get("bad"):
-                seen[(label[ed["from"]], label[ed["to"]], ed["via"], ed["label"])] = ed.get("change", "")
-    n = list(seen.values())
-    return "規約の外: 新規 %d・変更 %d・前から %d" % (n.count("new"), n.count("mod"), n.count(""))
+                k = (ed.get("change", ""), ends_[ed["from"]], ends_[ed["to"]], ed["via"], ed["label"])
+                here[k] = here.get(k, 0) + 1
+        for k, n in here.items():
+            most[k] = max(n, most.get(k, 0))
+    count = lambda change: sum(n for k, n in most.items() if k[0] == change)
+    return "規約の外: 新規 %d・変更 %d・前から %d" % (count("new"), count("mod"), count(""))
+
+
+def unnamed(v, names, key=""):
+    """パスの欄（paths・at・files）の値から、差分のファイル名と同じものを除いた写し。box@2x.png の @ はメールアドレスの形に見える"""
+    if isinstance(v, dict):
+        return {k: unnamed(x, names, k) for k, x in v.items()}
+    if isinstance(v, list):
+        return ["" if key in ("paths", "at", "files") and isinstance(x, str) and x in names else unnamed(x, names) for x in v]
+    return v
 
 
 def make(facts_path, data_path):
@@ -793,7 +1034,9 @@ def make(facts_path, data_path):
     facts = load_facts(facts_path)
     data = load_json(data_path, "data", 3, no_repeat)
     secret = secret_finder()
-    scan(data, "data", lambda s: secret(s) or EMAIL.search(s) or "://" in s)
+    scan(data, "data", lambda s: secret(s) or "://" in s)
+    parts = [f["filename"].split("/") for f in facts["files"]]
+    scan(unnamed(data, {"/".join(p[:i]) + ("/" if i < len(p) else "") for p in parts for i in range(1, len(p) + 1)}), "data", EMAIL.search)
     # 題名とファイル名は PR の画面に既に出ている。URL の形は誤検知になるので、秘密だけを見る
     scan({"title": facts["title"], "files": [f["filename"] for f in facts["files"]]}, "facts", secret)
     check_shape(data)

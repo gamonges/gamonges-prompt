@@ -99,7 +99,7 @@ if kind in S["raw"]:  # 200 なのに、期待と違う中身
 
 if kind == "GET pr":
     p = S["pr"]
-    done({"number": p["number"], "state": p["state"], "title": p["title"], "body": p["body"],
+    done({"number": p["number"], "state": p["state"], "title": p["title"], "body": p["body"], **({"merged": p["merged"]} if "merged" in p else {}),
           "changed_files": p.get("changed_files", len(S["files"])), "head": {"sha": p["head"], "ref": p["head_ref"]},
           "base": {"sha": p["base"], "ref": p["base_ref"]}})
 if kind == "GET files":
@@ -283,6 +283,14 @@ def flow_full():
             ("p2", "d3", ""), ("p3", "d3", ""), ("d3", "p4", "はい"), ("d3", "f2", "いいえ"), ("f2", "p1", "やり直す"), ("p4", "e", ""))]}
 
 
+def flow_tangled():
+    """決まりには合うが、枝が多くて重ならずに描けない流れ"""
+    out = {1: (10, 5, 6), 2: (1, 8, 4), 3: (12, 11, 1), 5: (2, 6, 9), 6: (13, 8, 3), 7: (5, 6, 4), 8: (9, 10, 11), 9: (7, 12, 6)}
+    kind = lambda i: "start" if i == 0 else "decision" if i in out else "step" if i == 4 else "fail" if i == 10 else "end"
+    return {"nodes": [dict({"id": "n%d" % i, "type": kind(i), "label": "箱 %d" % i}, **({"kind": "new"} if kind(i) in ("step", "decision") else {})) for i in range(14)],
+            "edges": [{"from": "n0", "to": "n2"}, {"from": "n4", "to": "n3"}] + [{"from": "n%d" % a, "to": "n%d" % b, "label": "条件が %d 件そろう" % b} for a in out for b in out[a]]}
+
+
 def flow_small():
     return {"nodes": [{"id": "s", "type": "start", "label": "画面を開く"}, {"id": "p", "type": "step", "label": "一覧を絞る", "kind": "mod"},
                       {"id": "q", "type": "step", "label": "件数を出す", "kind": "new"}, {"id": "e", "type": "end", "label": "表示"}],
@@ -310,10 +318,11 @@ def server():
                       {"from": "u1", "to": "m2", "label": "状態を進める"}, {"from": "u2", "to": "i1", "label": "記録を読む"}, {"from": "u1", "to": "m3", "label": "保存を頼む"},
                       {"from": "i2", "to": "m3", "label": "実装", "type": "implements"}]}],
         "states": [{"title": "取込の記録", "files": ["src/domain/status.ts"], "nodes": [
-            {"id": "a", "label": "受付", "value": "ACCEPTED", "initial": True}, {"id": "b", "label": "取込中", "value": "IMPORTING"},
-            {"id": "c", "label": "失敗", "value": "FAILED"}, {"id": "x", "label": "中断", "value": "PAUSED", "final": True}],
-            "edges": [{"from": "a", "to": "b", "label": "取込を始める"}, {"from": "b", "to": "c", "label": "保存に失敗", "new": True},
-                      {"from": "c", "to": "b", "label": "やり直す", "new": True}, {"from": "b", "to": "x", "label": "中断する"}]}],
+            {"id": "a", "label": "受付", "value": "ACCEPTED"}, {"id": "b", "label": "取込中", "value": "IMPORTING"},
+            {"id": "c", "label": "失敗", "value": "FAILED"}, {"id": "x", "label": "中断", "value": "PAUSED"}],
+            "moves": [{"no": 1, "from": "create", "to": ["a"], "by": "event", "trigger": "ファイルが届く"}, {"no": 2, "from": ["a"], "to": ["b"], "by": "time", "trigger": "取込を始める"},
+                      {"no": 3, "from": ["b"], "to": ["c"], "by": "event", "trigger": "保存に失敗", "change": "new"},
+                      {"no": 4, "from": ["c"], "to": ["b"], "by": "hand", "trigger": "やり直す", "change": "new"}, {"no": 5, "from": ["b"], "to": ["x"], "by": "hand", "trigger": "中断する"}]}],
         "sequences": [{"title": "保存の確定と在庫の引き当て", "actors": [
             {"id": "w", "label": "取込の処理", "kind": "mod"}, {"id": "db", "label": "注文の DB", "kind": "ext"}, {"id": "q", "label": "待ち行列", "kind": "ext"}, {"id": "s", "label": "在庫の処理", "kind": "mod"}],
             "steps": [{"from": "w", "to": "db", "label": "取込の記録に鍵をかける"},
@@ -337,7 +346,7 @@ LAYERS = [{"id": i, "name": n, "paths": ["src/*/%s/" % p]} for i, n, p in L4]
 
 def domain_base(doms, nodes, edges, rule=True):
     """nodes: (id, 領域, 層, 名前, kind, ファイル数)。edges: (from, to, 文字, via, change)"""
-    names = {"sales": "販売", "stock": "在庫", "bill": "請求", "ship": "配送", "shared": "共有"}
+    names = {"sales": "販売", "stock": "在庫", "bill": "請求", "ship": "配送", "shared": "共有", "reg": "登録"}
     sub = {i: p for i, _, p in L4}
     files, ns, own = [], [], {}
     for i, dom, layer, label, kind, n in nodes:
@@ -397,6 +406,40 @@ def busy():
         ("u4", "m1", "引き取りの要否の決まりを使う", "internal", "mod"), ("i4", "a2", "倉庫の名前を引く", "adapter", ""),
         ("u3", "u5", "返金の承認を求める", "shared", "new"), ("u3", "m5", "返金の操作を記録に残す", "implements", "new"),
         ("u4", "u5", "手配の承認を求める", "shared", ""), ("i4", "i3", "請求の状態を一覧に出す", "read", "mod")])
+
+
+W_FILES = [entry("web/routes/orders/index.tsx"), entry("web/screens/orders/OrdersPage.tsx"), entry("web/screens/orders/toRows.ts", "added"), entry("web/screens/orders/useOrdersFilter.ts", "added"),
+           entry("web/features/orders/parts/OrderTable.tsx"), entry("web/features/orders/useOrders.ts"), entry("web/features/orders/format.ts"), entry("web/features/orders/api/fetchOrders.ts"),
+           entry("web/features/stock/parts/StockBadge.tsx", "added"), entry("web/features/stock/useStock.ts", "added"), entry("web/features/stock/api/fetchStock.ts", "added"),
+           entry("web/shared/ui/Badge.tsx"), entry("web/shared/api/client.ts"), entry("web/tests/orders.test.ts", "added")]
+
+
+def front():
+    """画面の PR。hook と変換が機能・画面の両方に、API が 2 か所にある。表示の図に 6、操作の図に 7、どちらにも入らないものが 1"""
+    lay = lambda i, name, side, *paths: {"id": i, "name": name, "side": side, "paths": list(paths)}
+    box = lambda i, layer, label, kind, *paths: {"id": i, "layer": layer, "label": label, "kind": kind, "paths": list(paths)}
+    d = domain_base([], [], [], rule=False)[0]
+    d.update({
+        "layer_basis": "画面のファイルの役割", "domain_basis": "web/features/ の直下のディレクトリ",
+        "layers": [lay("rt", "ルート", "show", "web/routes/**/index.*"), lay("pg", "ページ", "show", "web/routes/", "web/screens/"), lay("pt", "ドメイン側のコンポーネント", "show", "web/features/*/parts/"),
+                   lay("ui", "共通コンポーネント", "show", "web/shared/ui/"), lay("op", "操作", "act"), lay("hk", "hook", "act", "web/**/use*", "web/features/"), lay("ap", "API アクセス", "act", "web/features/*/api/", "web/shared/api/")],
+        "domains": [{"id": "order", "name": "注文", "paths": ["web/routes/orders/", "web/screens/orders/", "web/features/orders/"]}, {"id": "stock", "name": "在庫", "paths": ["web/features/stock/"]},
+                    {"id": "common", "name": "共通", "paths": ["web/shared/"], "shared": True}],
+        "views": [
+            {"title": "注文の一覧に在庫を出す", "side": "show", "nodes": [
+                box("r1", "rt", "注文の一覧のルート", "mod", "web/routes/orders/"), box("g1", "pg", "注文の一覧のページ", "mod", "web/screens/orders/"), box("p1", "pt", "注文の表", "mod", "web/features/orders/parts/"),
+                box("p2", "pt", "在庫の札", "new", "web/features/stock/"), box("c1", "ui", "札", "mod", "web/shared/ui/")],
+             "edges": [{"from": "r1", "to": "g1", "label": "開く"}, {"from": "g1", "to": "p1", "label": "並べる"},
+                       {"from": "g1", "to": "p2", "label": "在庫の数を出す", "via": "adapter", "change": "new", "at": ["web/screens/orders/OrdersPage.tsx"]},
+                       {"from": "p2", "to": "c1", "label": "札の見た目を使う", "via": "shared", "change": "new", "at": ["web/features/stock/parts/StockBadge.tsx"]}]},
+            {"title": "絞り込みと在庫の取得", "side": "act", "nodes": [
+                {"id": "o1", "layer": "op", "label": "条件で絞り込む", "kind": "act", "place": "g1"}, {"id": "o2", "layer": "op", "label": "在庫を確かめる", "kind": "act", "place": "p2"},
+                box("h0", "hk", "絞り込みの条件", "new", "web/screens/orders/"), box("h1", "hk", "注文の取得", "mod", "web/features/orders/"), box("h2", "hk", "在庫の取得", "new", "web/features/stock/"),
+                box("a1", "ap", "注文の API", "mod", "web/features/orders/api/"), box("a2", "ap", "在庫の API", "new", "web/features/stock/api/"), box("a3", "ap", "通信の共通部分", "mod", "web/shared/api/")],
+             "edges": [{"from": "o1", "to": "h0", "label": "条件を渡す"}, {"from": "h0", "to": "h1", "label": "取り直す"}, {"from": "h1", "to": "a1", "label": "呼ぶ"}, {"from": "o2", "to": "h2", "label": "開く"}, {"from": "h2", "to": "a2", "label": "呼ぶ"},
+                       {"from": "o1", "to": "h2", "label": "絞った注文の在庫を取り直す", "via": "adapter", "change": "new", "at": ["web/screens/orders/OrdersPage.tsx"]},
+                       {"from": "a1", "to": "a3", "label": "通信する", "via": "shared"}, {"from": "a2", "to": "a3", "label": "通信する", "via": "shared", "change": "new", "at": ["web/features/stock/api/fetchStock.ts"]}]}]})
+    return d, copy.deepcopy(W_FILES)
 
 
 def world(d_files):
@@ -485,15 +528,19 @@ def over(a, b, m=0.):
     return min(a[2], b[2]) - max(a[0], b[0]) > m and min(a[3], b[3]) - max(a[1], b[1]) > m
 
 
+def has_word(classes, c):
+    return c in classes.split()
+
+
 def has(el, c):
-    return c in (el.get("class") or "").split()
+    return has_word(el.get("class") or "", c)
 
 
 class Pic:
     def __init__(self, svg):
         self.name = svg.get("aria-label")
         self.view = [float(v) for v in svg.get("viewBox").split()]
-        self.boxes, self.lines, self.words, self.pills, self.dots, self.frames, self.heads, self.halo = [], [], [], [], [], [], [], []
+        self.boxes, self.lines, self.words, self.pills, self.dots, self.frames, self.heads, self.halo, self.zones = [], [], [], [], [], [], [], [], []
         for el in svg:
             c = el.get("class") or ""
             if el.tag == "g" and has(el, "n"):
@@ -506,9 +553,19 @@ class Pic:
                 self.frames.append((bbox(el[2]), el[3].text, el[4].text))
             elif el.tag == "g" and has(el, "layer"):
                 self.heads.append((bbox(el[1]), "".join(t.text for t in el if t.tag == "text" and has(t, "fg"))))
-            elif el.tag == "path" and (has(el, "ed") or has(el, "tip")):
+            elif el.tag == "g" and has(el, "trunk"):  # 同じ箱・同じ理由の例外の線。道を分け合ってよい
+                b = "ed al b%d" % len(self.lines)
+                self.lines += [(points(x.get("d")), b) for x in el]
+            elif el.tag == "g" and has(el, "fr"):  # 枠: 四角・見出しの文字・見出しの番号
+                self.zones.append((bbox(el[1]), (tbox(el[2]), el[2].text), [(bbox(x[0]), x[1].text, x.get("class")) for x in el[3:]]))
+            elif el.tag == "g" and has(el, "mk"):  # 「作る」「消える」（丸と、外の文字）・「どの値からも」（箱と、中の文字）
+                shape, word = el[1], el[-1]
+                r = [float(shape.get(k)) for k in ("cx", "cy", "r")] if shape.tag == "circle" else None
+                self.boxes.append(((r[0] - r[2], r[1] - r[2], r[0] + r[2], r[1] + r[2]) if r else bbox(shape), [] if r else [tbox(word)], el[0].text, c, [word.text]))
+                self.words += [(tbox(word), word.text)] if r else []
+            elif el.tag == "path" and (has(el, "ed") or has(el, "tip") or has(el, "mv")):
                 self.lines.append((points(el.get("d")), c))
-            elif el.tag == "g" and c.startswith("p-"):
+            elif el.tag == "g" and c.startswith(("p-", "q-")):
                 self.pills.append((bbox(el[0]), el[1].text, c))
             elif el.tag == "circle":
                 x, y, r = (float(el.get(k)) for k in ("cx", "cy", "r"))
@@ -523,6 +580,29 @@ class Pic:
         for i, b in enumerate(self.boxes):
             if b[0][0] - 1 <= x <= b[0][2] + 1 and b[0][1] - 1 <= y <= b[0][3] + 1:
                 return i
+        for i, z in enumerate(self.zones):
+            if z[0][0] - 1 <= x <= z[0][2] + 1 and z[0][1] - 1 <= y <= z[0][3] + 1:
+                return ("枠", i)
+
+    def framed(self, segs):
+        """枠と線・箱の重なり。線の端が枠の中の箱なら枠に入ってよい。枠が端の線は、縁で止まる"""
+        bad, within = [], lambda p, z: z[0] + 2 < p[0] < z[2] - 2 and z[1] + 2 < p[1] < z[3] - 2
+        for z, head, marks in self.zones:
+            names = [head[0]] + [q for q, _, _ in marks]
+            bad += ["枠の見出しが枠の外"] * sum(1 for q in names if q[0] < z[0] or q[2] > z[2] or q[1] < z[1] or q[3] > z[3])
+            bad += ["枠の見出しどうしが重なる" for i, q in enumerate(names) for o in names[i + 1:] if over(q, o)]
+            bad += ["枠の見出しに箱が重なる" for q in names for b in self.boxes if over(q, b[0])]
+            bad += ["枠の見出しに番号が重なる" for q in names for o, _, _ in self.pills if over(q, o)]
+            bad += ["枠の縁に箱が重なる: %s" % b[2] for b in self.boxes if over(z, b[0]) and not (within(b[0][:2], z) and within(b[0][2:], z))]
+            for i, _, s, vert in segs:
+                bad += ["枠の見出しに線が重なる" for q in names if over((s[0] - .5, s[1] - .5, s[2] + .5, s[3] + .5), q)]
+                pts = self.lines[i][0]
+                if over((s[0] - .5, s[1] - .5, s[2] + .5, s[3] + .5), z, 2) and not (within(pts[0], z) or within(pts[-1], z)):
+                    bad.append("関係の無い線が枠に入る")
+                k = 0 if vert else 1
+                bad += ["枠の縁の上を走る線" for v in (z[k], z[k + 2]) if abs(s[k] - v) < 3 and min(s[3 - k], z[3 - k]) - max(s[1 - k], z[1 - k]) > 4]
+        bad += ["枠どうしが重なる" for i, z in enumerate(self.zones) for o in self.zones[i + 1:] if over(z[0], o[0])]
+        return bad
 
     def problems(self):
         """線路を探す図（流れ・つながり・状態・関係）の重なりを数える"""
@@ -531,7 +611,9 @@ class Pic:
             t = self.target(pts)
             if t is None:
                 bad.append("行き先が箱でない線")
-            key = ("x", i) if "tip" in c else t
+            if has_word(c, "both") and self.target(pts[::-1]) is None:
+                bad.append("両向きの線の始点が箱でない")
+            key = ("x", i) if "tip" in c or "mv" in c else c if " b" in c else t
             for a, b in zip(pts, pts[1:]):
                 segs.append((i, key, (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])), abs(a[0] - b[0]) < .01))
         fat = lambda s, m: (s[0] - m, s[1] - m, s[2] + m, s[3] + m)
@@ -558,14 +640,16 @@ class Pic:
             if q[0] < 0 or q[2] > self.view[2] or q[1] < self.view[1] or q[3] > self.view[1] + self.view[3]:
                 bad.append(name + " が枠の外")
         for q, t, _ in self.pills:  # 番号が矢じりに重なると、どちら向きか読めない
-            for pts, c in self.lines:
+            for pts, c in self.lines + [(x[::-1], c) for x, c in self.lines if has_word(c, "both")]:
                 (ax, ay), (bx, by) = pts[-2:]
                 back = min(12, abs(ax - bx) + abs(ay - by))
                 tip = (bx, by, bx + ((ax > bx) - (ax < bx)) * back, by + ((ay > by) - (ay < by)) * back)
-                if "tip" in c and over(q, (min(tip[0], tip[2]) - 1, min(tip[1], tip[3]) - 1, max(tip[0], tip[2]) + 1, max(tip[1], tip[3]) + 1)):
+                if ("tip" in c or "mv" in c) and over(q, (min(tip[0], tip[2]) - 1, min(tip[1], tip[3]) - 1, max(tip[0], tip[2]) + 1, max(tip[1], tip[3]) + 1)):
                     bad.append("番号 " + t + " が矢じりに重なる")
+        bad += self.framed(segs)
         for f, _, _ in self.frames:
             for v in (f[0], f[2]):
+                bad += ["文字 %s が領域の枠に重なる" % t for q, t in self.words if q[0] < v < q[2] and q[1] < f[3] and q[3] > f[1]]
                 bad += ["領域の枠の上を走る線" for _, _, s, vert in segs if vert and abs(s[0] - v) < 3 and s[3] - s[1] > 8]
         return bad + self.inside()
 
@@ -636,6 +720,18 @@ def t_facts():
         w = World(SERVER_FILES)
         w.set(change={"GET pr:2": ch})
         ok("facts: 読む途中で %s と rc=4" % name, w.facts() == 4 and not os.path.exists(w.p("facts.json")), w.err)
+    # open でない PR。欄の無い応答は、マージ済みとみなさない
+    MERGED, CLOSED = "警告: この PR はマージ済みで、図解を載せられない", "警告: この PR は閉じていて、図解を載せられない"
+    for name, pr, later, want in (
+            ("open", {}, None, ""), ("マージ済み", {"state": "closed", "merged": True}, None, MERGED), ("取り下げ", {"state": "closed", "merged": False}, None, CLOSED),
+            ("閉じていて merged の欄が無い", {"state": "closed"}, None, CLOSED), ("読む途中でマージされた", {}, {"state": "closed", "merged": True}, MERGED)):
+        w = World(SERVER_FILES, **pr)
+        if later:
+            w.set(change={"GET pr:2": {"pr": later}})
+        rc = w.facts()
+        got = json.load(open(w.p("facts.json"), encoding="utf-8")) if rc == 0 else {}
+        ok("facts: %s の PR は rc=0 で、載せられるかを伝える" % name, rc == 0 and [x for x in (MERGED, CLOSED) if x in w.err] == ([want] if want else [])
+           and got.get("state") == ("closed" if want else "open") and ("（%s）" % got.get("state")) in w.err, "rc=%d %s" % (rc, w.err))
     for name, kind, raw in (("JSON でない PR", "GET pr", "<html>"), ("欄の無い PR", "GET pr", "{}"), ("一覧でない差分", "GET files", "{}"), ("平らな一覧", "GET files", '[{"filename": "a"}]'),
                             ("要素が辞書でない一覧", "GET files", '[["a"]]'), ("ファイル名が文字列でない一覧", "GET files", '[[{"filename": 1}]]'),
                             ("本文が文字列でない PR", "GET pr", json.dumps({"state": "open", "title": "x", "body": 1, "changed_files": 10, "head": {"sha": HEAD, "ref": "x"}, "base": {"sha": TIP, "ref": "main"}})), ("分岐元の無い比較", "GET compare", "{}")):
@@ -688,6 +784,12 @@ def t_facts():
     open(w.p("body.md"), "w", encoding="utf-8").write("---\ntype: Plan\n---\n# 計画 C\ntitle: 本文の行\n---\n")
     rc = w.facts("--plan", w.p("body.md"))
     ok("facts: 計画の題名を、frontmatter の外の title: から取らない", rc == 0 and json.load(open(w.p("facts.json"), encoding="utf-8"))["plans"][0]["title"] == "計画 C", w.err)
+    # /design・/revise が上書きの前に残した写し（knowledge.py snapshot の印つき）も、計画として読める
+    kept = "---\ntype: Implementation Plan\ntitle: 計画 D\nstatus: deprecated\nsuperseded_by: tmp/plan.md\narchived_reason: 別の作業の計画に置き換え\n---\n# 実装計画\n`shared/skills/create-pr/SKILL.md` を直す\n"
+    open(w.p("plan.archived-20260101-0900-別の作業の計画に置き換え.md"), "w", encoding="utf-8").write(kept)
+    rc = w.facts("--plan", w.p("plan.archived-20260101-0900-別の作業の計画に置き換え.md"))
+    pl = json.load(open(w.p("facts.json"), encoding="utf-8"))["plans"] if rc == 0 else [{}]
+    ok("facts: 退避された計画の写しも、題名と matched を読める", (pl[0].get("title"), pl[0].get("matched")) == ("計画 D", 1), (rc, pl, w.err))
     ok("facts: 無い計画は rc=2", w.facts("--plan", w.p("none.md")) == 2, w.err)
 
 
@@ -739,7 +841,7 @@ def t_five():
             ("改行", lambda d: d["why"].update(goal="a\nb"), "why.goal", "改行"), ("長すぎる本文", lambda d: d["why"].update(goal="あ" * 161), "why.goal", "160"),
             ("同じ欄が 2 つ", lambda d: json.dumps(d, ensure_ascii=False).replace('"source": "plan"', '"source": "plan", "source": "diff"'), "data", "2 つ"),
             ("計画ありで課題が空", lambda d: d["why"].update(problem=""), "why.problem", "空"),
-            ("真偽の値の型", lambda d: d["states"][0]["nodes"][0].update(initial="yes"), "states[0].nodes[0].initial", "true")):
+            ("真偽の値の型", lambda d: d["states"][0]["moves"][0].update(skip="yes"), "states[0].moves[0].skip", "true")):
         refuse(w, base, "build: %s は rc=3" % name, ch, where, word)
 
 
@@ -753,7 +855,9 @@ def t_diff():
             ("ext の箱のパス", lambda d: node(d, "m3").update(paths=["docs/"]), "views[0].nodes[5].paths", "書けない"),
             ("パスの無い mod の箱", lambda d: node(d, "u1").pop("paths"), "views[0].nodes[1].paths", "無い"),
             ("repo の外を指すパス", lambda d: node(d, "u1").update(paths=["../x/"]), "views[0].nodes[1].paths", "相対"),
-            ("* を名前の一部に使うパス", lambda d: node(d, "u1").update(paths=["src/use*/import.ts"]), "views[0].nodes[1].paths", "全体にだけ"),
+            ("** を名前の一部に使うパス", lambda d: node(d, "u1").update(paths=["src/use**/import.ts"]), "views[0].nodes[1].paths", "** は"),
+            ("** で終わるディレクトリ", lambda d: node(d, "u1").update(paths=["src/usecase/**/"]), "views[0].nodes[1].paths", "** は"),
+            ("** で終わる指定", lambda d: node(d, "u1").update(paths=["src/usecase/**"]), "views[0].nodes[1].paths", "** は"),
             ("無い層を指す箱", lambda d: node(d, "u1").update(layer="zz"), "views[0].nodes[1].layer", "その id の層"),
             ("領域が無いのに domain のある箱", lambda d: node(d, "m3").update(domain="sales"), "views[0].nodes[5].domain", "domains が無い"),
             ("無い箱を指す矢印", lambda d: edge(d, "a1", "u1").update(to="zz"), "views[0].edges[0].to", "無い"),
@@ -844,6 +948,26 @@ def t_secret():
     ok("秘密: 形の誤りより先に見る", w.build(d) == 3 and "秘密" in w.err and "extra" not in w.err, w.err)
     t = world_server(title="鍵を替える " + SECRETS[0][1])
     ok("秘密: PR の題名も見る", t.build(server()) == 3 and "秘密" in t.err and SECRETS[0][1] not in t.err, t.err)
+    # ファイル名の @ は、メールアドレスの形に見える。差分の名前と同じパスの欄の値だけは止めない
+    x, files = eight()
+    home = node(x, "m1")["paths"][0]
+    png, folder = home + "box@2x.png", home + "kit@2.x/"
+    node(x, "m1")["paths"] += [png, folder]
+    edge(x, "m1", "m2").update(change="mod", at=[png])
+    f, x = world((x, files + [entry(png), entry(folder + "a.ts")]))
+    leak, _ = world((x, files + [entry(png), entry(folder + "a.ts"), entry(home + SECRETS[0][1])]))
+    ok("秘密: 差分のファイル名とディレクトリに @ があっても、paths と at に書ける", f.build(x) == 0, f.err)
+    for name, ch, where in (("名前の欄", lambda y: node(y, "m1").update(label=png), ".label"), ("欄の名前", lambda y: y["why"].update({png: "x"}), "why"), ("パスでない一覧", lambda y: y.update(changes_from_plan=[png]), "changes_from_plan[0]"),
+                            ("差分に無い名前", lambda y: node(y, "m1")["paths"].append(home + "ghost@3x.png"), ".paths[3]"), ("秘密の形の、差分にあるファイル名", lambda y: node(y, "m1")["paths"].append(home + SECRETS[0][1]), "views[0].nodes[2].paths[3]")):
+        at = leak if name.startswith("秘密") else f
+        refuse(at, x, "秘密: @ のあるファイル名を許しても、%sは rc=3" % name, ch, where, "秘密")
+        ok("秘密: %sの値を stderr に出さない" % name, "2x.png" not in at.err and "ghost" not in at.err and SECRETS[0][1] not in at.err, at.err)
+    name = "src/domain/state@2x.ts"
+    f = World(SERVER_FILES + [entry(name)], {"head:" + name: " ".join(VALS), "base:" + name: " ".join(VALS)})
+    f.planned("--state-file", name)
+    x = values([move(1, "create", ["V0"], "hand", "作る"), move(2, ["V0"], ["V1"], "hand", "変える"), move(3, ["V1"], ["V2"], "hand", "変える")])
+    x["states"][0]["files"] = [name]
+    ok("秘密: @ のあるファイル名は、状態の図の files にも書ける", f.build(x) == 0, f.err)
     # 検査の関数が読めない版の組（worker-spec.py の無い写し）
     lone = os.path.join(BASE, "lone-" + str(os.getpid()), "skills/create-pr/scripts")
     if not os.path.isdir(lone):
@@ -972,6 +1096,32 @@ def t_flow():
             ("先へ進む失敗", lambda d: e(d, "f2", "p1").update(to="p4"), "flow.edges[10]", "前の箱"), ("分岐が 1 本", lambda d: d["flow"]["edges"].remove(e(d, "d1", "f1")) or d["flow"]["nodes"].remove(n(d, "f1")), "flow.nodes[2]", "2〜3"),
             ("始まりに kind", lambda d: n(d, "s").update(kind="new"), "flow.nodes[0].kind", "書けない"), ("箱が 15 個", lambda d: d["flow"]["nodes"].extend({"id": "y%d" % i, "type": "end", "label": "x"} for i in range(4)), "flow.nodes", "14")):
         refuse(w, server(), "流れ: %sは rc=3" % name, ch, where, word)
+    refuse(w, dict(server(), flow=flow_tangled()), "流れ: 描けなければ、流れの図でできる直し方を出す", lambda d: None, "flow", "箱を減らすか、枝をまとめるか、脇の道に lane を使う")
+    ok("流れ: 描けないときの案内に、できない直し方（図を分ける）を出さない", "図を分ける" not in w.err, w.err)
+
+
+def t_kinsoku():
+    """禁則"""
+    head, tail = "、。）」？ー・』】］｝，．：；！々ぁぃぅぇぉっゃゅょァィゥェォッャュョ", "「『【（［｛"
+    # 4 列に並べた箱の名前は 1 行に全角 11 字。12 字目に行頭の禁則の字、11 字目に行末の禁則の字を置く。続けて並ぶもの・英単語のとなりも入れる
+    names = ["箱の名前を長めに書いた" + c + "続きの語" for c in head] + ["箱の名前を長めに書い" + c + "続きの語です" for c in tail]
+    names += ["箱の名前を長めに書いた」）を続ける", "箱の名前を長めに書い）」、続ける", "箱の名前を長めに書（「続ける語句", "箱の名前を長め（OrderImport）", "箱の名前の OrderLine、続きの語"]
+    f = [entry("b/c%d.ts" % i) for i in range(12)]
+    w = World(f)
+    w.planned()
+    lines = {}
+    for k in range(0, len(names), 8):
+        part = names[k:k + 8]
+        d, _ = screen()
+        d["layers"] = [{"id": "b", "name": "中身", "paths": ["b/"]}]
+        d["views"] = [{"title": "全体", "nodes": [{"id": "b%d" % i, "layer": "b", "label": t, "kind": "mod", "paths": ["b/c%d.ts" % i]} for i, t in enumerate(part)] + [{"id": "z%d" % i, "layer": "b", "label": "相手", "kind": "ext"} for i in range(8 - len(part))], "edges": []}]
+        w.build(d)
+        lines.update({b[2]: b[4][:-1] for p in pics(w.html()) if p.name == "全体" for b in p.boxes})
+    got = [lines.get(t, []) for t in names]
+    ok("禁則: どの名前も、切れずに 2 行になる", all(len(x) == 2 and "".join(x) == t for x, t in zip(got, names)), [x for x, t in zip(got, names) if len(x) != 2 or "".join(x) != t])
+    ok("禁則: 行頭に来てはいけない字が、行頭に来ない", not [x for x in got if x and x[-1][0] in head], [x for x in got if x and x[-1][0] in head])
+    ok("禁則: 行末に来てはいけない字が、行末に来ない", not [x for x in got if x and x[0][-1] in tail], [x for x in got if x and x[0][-1] in tail])
+    ok("禁則: 送った先で英単語を割らない", not [x for x in got if len(x) == 2 and re.search(r"[A-Za-z]\Z", x[0]) and re.match(r"[A-Za-z]", x[1])], got[-2:])
 
 
 def t_letters():
@@ -993,6 +1143,45 @@ def t_letters():
         ok("字数: %sは、案内された数なら入り、1 字多ければ入らない" % x[0], (put(x, "あ" * n), put(x, "あ" * (n + 1))) == (0, 3), "%d 字 %s" % (n, w.err))
     ok("字数: 丸数字と矢印を全角として数え、入らない名前を止める", put(places[0], "①→" * 12) == 3 and places[0][1] in w.err, w.err)
     ok("字数: 丸数字と矢印の名前が、箱からはみ出さない", put(places[0], "①→" * 10) == 0 and not sum((p.problems() for p in pics(w.html()) if p.name == "処理の流れ"), []), w.err)
+
+
+def t_cut():
+    """名前の切れ"""
+    CUT = re.compile(r"警告: (\S+): 図の中で名前が切れた（全角で (\d+) 字まで）")
+    said = lambda w: CUT.findall(w.err)
+    long = "あ" * 60
+    w = world_server()
+    e, ed = world(eight())
+    four = domain_base(["sales", "stock", "bill", "ship"], [("a", "sales", "uc", "受付", "new", 1), ("b", "stock", "uc", "在庫", "new", 1), ("c", "bill", "uc", "請求", "new", 1), ("h", "ship", "uc", "配送", "new", 1)],
+                       [("a", "b", "頼む", "adapter", "new"), ("c", "h", "頼む", "adapter", "new")])
+    four[0]["layers"] = four[0]["layers"][1:2]
+    r, rd = world(four)
+    for name, ww, base in (("領域の無い図", w, server()), ("領域のある図", e, ed), ("領域どうしの関係つきの図", r, rd)):
+        ok("切れ: %s — 入る名前では、警告が出ない" % name, ww.build(base) == 0 and "名前が切れた" not in ww.err, ww.err)
+    for name, ww, base, where, put in (
+            ("領域の無い図の箱", w, server(), "views[0].nodes[1].label", lambda d, v: node(d, "u1").update(label=v)), ("領域の無い図の層", w, server(), "layers[2].name", lambda d, v: d["layers"][2].update(name=v)),
+            ("領域のある図の箱", r, rd, "views[0].nodes[1].label", lambda d, v: node(d, "b").update(label=v)), ("領域のある図の層", r, rd, "layers[0].name", lambda d, v: d["layers"][0].update(name=v)),
+            ("領域", r, rd, "domains[1].name", lambda d, v: d["domains"][1].update(name=v)), ("関係の図にも出る領域", r, rd, "domains[2].name", lambda d, v: d["domains"][2].update(name=v))):
+        d = copy.deepcopy(base)
+        put(d, long)
+        rc = ww.build(d)
+        got = said(ww)
+        n = int(got[0][1]) if got else 0
+        ok("切れ: %sの名前が長ければ、場所と入る字数を 1 回だけ出し、止めない" % name, rc == 0 and [x[0] for x in got] == [where] and 3 < n < 60, "rc=%d %s" % (rc, ww.err))
+        for k, want in ((n, []), (n + 1, [(where, str(n))])):
+            put(d, "あ" * k)
+            ok("切れ: %sの名前は、案内された数%s" % (name, "なら切れない" if not want else "より 1 字多ければ切れる"), ww.build(d) == 0 and said(ww) == want, "%d 字 %s" % (n, ww.err))
+    # 列を減らして描き直す図: 描けなかった回の警告を残さない
+    b, d = world(busy())
+    node(d, "u1")["label"] = long
+    ok("切れ: 描き直した図でも、同じ場所の警告は 1 回", b.build(d) == 0 and [x[0] for x in said(b)] == ["views[0].nodes[1].label"], b.err)
+    deep = "src/very_long_directory_name_for_the_api_layer/and_one_more_level_below/"
+    p = World([entry(deep + "a.ts"), entry("src/usecase/b.ts")])
+    p.planned()
+    d, _ = screen()
+    d["layers"] = [{"id": "a", "name": "API 層", "paths": [deep]}, {"id": "b", "name": "処理", "paths": ["src/usecase/"]}]
+    d["views"] = [{"title": "全体", "nodes": [{"id": "a", "layer": "a", "label": "入口", "kind": "mod", "paths": [deep]}, {"id": "b", "layer": "b", "label": "処理", "kind": "mod", "paths": ["src/usecase/"]}], "edges": [{"from": "a", "to": "b"}]}]
+    ok("切れ: 層のディレクトリの行が切れても、名前の警告は出さない", p.build(d) == 0 and "…" in p.html() and "名前が切れた" not in p.err, p.err)
 
 
 def t_layers():
@@ -1084,68 +1273,599 @@ def t_layers():
     refuse(full, d, "層: 重ならずに描けなければ、崩れた図を出さずに rc=3", lambda x: None, "views[0]", "図を分ける")
 
 
+def move(no, src, dst, by, trigger, **more):
+    return dict({"no": no, "from": src, "to": dst, "by": by, "trigger": trigger}, **more)
+
+
+VALS = ["V%d" % i for i in range(8)]
+
+
+def values(moves, n=3, title="貸出の可否"):
+    """値 V0〜 の図だけを差し替えた題材"""
+    d = server()
+    d["states"] = [{"title": title, "files": ["src/domain/status.ts"], "nodes": [{"id": v, "label": "状態 " + v, "value": v} for v in VALS[:n]], "moves": moves}]
+    return d
+
+
+def world_values():
+    m = World(SERVER_FILES, {"head:src/domain/status.ts": " ".join(VALS), "base:src/domain/status.ts": " ".join(VALS)})
+    m.planned("--state-file", "src/domain/status.ts")
+    return m
+
+
+def figure(w, name="貸出の可否"):
+    return next((p for p in pics(w.html()) if p.name == name), None)
+
+
+def rows_of(w):
+    """図の下の移り変わりの表。(番号, どこから, きっかけ, 種別, 条件, どこへ, その後, この PR)"""
+    t = re.search(r'<table class="mt9">.*?</table>', w.html(), re.S)
+    return [[re.sub(r"<[^>]+>", "", c) for c in re.findall(r"<td[^>]*>(.*?)</td>", r)] for r in re.findall(r"<tr[^>]*><td.*?</tr>", t.group(0), re.S)] if t else []
+
+
+def numbers(p):
+    """図の札と、枠の見出しに出ている番号"""
+    return {int(n) for t in [t for _, t, _ in p.pills] + [t for z in p.zones for _, t, _ in z[2]] for n in t.split(" ")[0].split("・")}
+
+
 def t_states():
     """状態"""
     w = world_server()
     w.build(server())
-    p = next((p for p in pics(w.html()) if p.name == "取込の記録"), None)
-    ok("状態: 図がある", p is not None)
+    p = figure(w, "取込の記録")
+    ok("状態: 図がある", p is not None, w.err)
     if not p:
         return
     tag = {b[2]: b[4][-1] for b in p.boxes}
-    ok("状態: 新規・既存・廃止がファイルの前後から決まる", (tag["FAILED"], tag["IMPORTING"], tag["PAUSED"], tag["ACCEPTED"]) == ("新規", "既存", "終わり · 廃止", "始まり · 既存"), tag)
-    ok("状態: 足した移り変わりだけが太い線", sum(1 for _, c in p.lines if "nw" in c.split()) == 2 and len(p.lines) == 4)
+    ok("状態: 新規・既存・廃止がファイルの前後から決まる", (tag["FAILED"], tag["IMPORTING"], tag["PAUSED"], tag["ACCEPTED"]) == ("新規", "既存", "終わり · 廃止", "既存"), tag)
+    ok("状態: 足した移り変わりだけ、番号の縁が新規の色", {t.split(" ")[0]: c.split()[0] for _, t, c in p.pills} == {"1": "q-old", "2": "q-old", "3": "q-new", "4": "q-new", "5": "q-old"} and ".q-new .pl{stroke:var(--new)" in w.html() and ".q-mod .pl{stroke:var(--mod)" in w.html(), p.pills)
+    ok("状態: 自動だけが緑の太線で、手で変えるものは細い", sorted(c for _, c in p.lines) == ["mv auto"] * 3 + ["mv hand"] * 2 and ".mv.auto{stroke:var(--auto);stroke-width:3" in w.html(), p.lines)
     ok("状態: 重なりが無い", not p.problems(), p.problems()[:5])
     st = lambda d: d["states"][0]
     for name, ch, where, word in (
             ("ファイルに無い値", lambda d: st(d)["nodes"][2].update(value="BROKEN"), "states[0].nodes[2].value", "無い"),
             ("別の語の一部としてだけ現れる値", lambda d: st(d)["nodes"][2].update(value="FAIL"), "states[0].nodes[2].value", "無い"),
             ("省いた理由が無い", lambda d: d.update(states=[]), "omitted.states", "理由"), ("描いたのに理由がある", lambda d: d["omitted"].update(states="x"), "omitted.states", "ある"),
-            ("廃止の状態への新しい移り変わり", lambda d: st(d)["edges"][3].update(new=True), "states[0].edges[3]", "廃止"), ("始まりが無い", lambda d: st(d)["nodes"][0].pop("initial"), "states[0].nodes", "initial"),
-            ("終わりから出る矢印", lambda d: st(d)["nodes"][2].update(final=True), "states[0].edges[2]", "final"), ("始まりから届かない状態", lambda d: st(d)["edges"].pop(), "states[0].nodes[3]", "届かない"),
-            ("新規・既存を書いた", lambda d: st(d)["nodes"][0].update(kind="new"), "states[0].nodes[0]", "知らない"), ("facts に渡していないファイル", lambda d: st(d).update(files=["src/api/import/route.ts"]), "states[0].files[0]", "--state-file")):
+            ("廃止の状態への新しい移り変わり", lambda d: st(d)["moves"][4].update(change="new"), "states[0].moves[4]", "廃止"), ("作る行が無い", lambda d: st(d)["moves"].pop(0) and None, "states[0].moves", "create"),
+            ("始まりから届かない状態", lambda d: st(d)["moves"].pop() and None, "states[0].nodes[3]", "届かない"),
+            ("新規・既存を書いた", lambda d: st(d)["nodes"][0].update(kind="new"), "states[0].nodes[0]", "知らない"), ("facts に渡していないファイル", lambda d: st(d).update(files=["src/api/import/route.ts"]), "states[0].files[0]", "--state-file"),
+            ("前の形の edges", lambda d: st(d).update(edges=[]), "states[0]", "知らない"),
+            ("消えるから出る行", lambda d: st(d)["moves"][1].update({"from": "gone"}), "states[0].moves[1].from", "create"), ("無いから消えるへの行", lambda d: st(d)["moves"][1].update({"from": "create", "to": "gone"}), "states[0].moves[1]", "移り変わりではない"), ("作るへ向かう行", lambda d: st(d)["moves"][1].update(to="create"), "states[0].moves[1].to", "gone"),
+            ("create を並びの中に書いた行", lambda d: st(d)["moves"][1].update({"from": ["create"]}), "states[0].moves[1].from[0]", "無い"),
+            ("無い id から", lambda d: st(d)["moves"][1].update({"from": ["a", "zz"]}), "states[0].moves[1].from[1]", "無い"), ("無い id へ", lambda d: st(d)["moves"][1].update(to=["zz"]), "states[0].moves[1].to[0]", "無い"),
+            ("並びの中の重複", lambda d: st(d)["moves"][1].update({"from": ["a", "a"]}), "states[0].moves[1].from[1]", "2 つ"), ("同じ 1 つの値への行", lambda d: st(d)["moves"][3].update({"from": ["b"]}), "states[0].moves[3]", "同じ"),
+            ("種別が無い", lambda d: st(d)["moves"][1].pop("by") and None, "states[0].moves[1].by", "無い"), ("種別が 3 語でない", lambda d: st(d)["moves"][1].update(by="auto"), "states[0].moves[1].by", "使えない語"),
+            ("きっかけが無い", lambda d: st(d)["moves"][1].pop("trigger") and None, "states[0].moves[1].trigger", "無い"), ("同じ番号", lambda d: st(d)["moves"][2].update(no=2), "states[0].moves[2].no", "2 つ"),
+            ("作る行が 5 つ", lambda d: st(d)["moves"].extend(move(10 + i, "create", ["a"], "hand", "登録 %d" % i) for i in range(4)), "states[0].moves", "4"),
+            ("作る行を除いて 13 行", lambda d: st(d)["moves"].extend(move(10 + i, ["a"], ["b"], "hand", "進める %d" % i) for i in range(9)), "states[0].moves", "12")):
         refuse(w, server(), "状態: %sは rc=3" % name, ch, where, word)
     d = server()
     st(d)["nodes"].pop(2)
-    st(d)["edges"] = [x for x in st(d)["edges"] if "c" not in (x["from"], x["to"])]
+    st(d)["moves"] = [x for x in st(d)["moves"] if "c" not in x["from"] and "c" not in x["to"] or x["from"] == "create"]
     ok("状態: 図に無い値が足されていれば、止めずに場所を出す", w.build(d) == 0 and "図に無い値の候補: 1 件" in w.err and "src/domain/status.ts:L4" in w.err and "FAILED" not in w.err, w.err)
     r = World([entry("src/domain/status.ts", "renamed", "src/domain/old.ts")] + SERVER_FILES[:5] + SERVER_FILES[6:], {"head:src/domain/status.ts": STATUS_NEW, "base:src/domain/old.ts": STATUS_OLD})
     r.planned("--state-file", "src/domain/status.ts")
-    ok("状態: 改名しても、前からの値は既存のまま", r.build(server()) == 0 and {b[2]: b[4][-1] for p in pics(r.html()) if p.name == "取込の記録" for b in p.boxes}.get("IMPORTING") == "既存", r.err)
+    ok("状態: 改名しても、前からの値は既存のまま", r.build(server()) == 0 and {b[2]: b[4][-1] for b in figure(r, "取込の記録").boxes}.get("IMPORTING") == "既存", r.err)
     d = server()
     d["states"], d["omitted"] = [], {"states": "値の移り変わる欄が無い"}
     ok("状態: 無い PR では見出しも出さず、理由を stderr に出す", w.build(d) == 0 and "状態の移り変わり" not in w.html() and "値の移り変わる欄が無い" in w.err and "値の移り変わる欄が無い" not in w.html(), w.err)
-    # 段が多いときは上から下へ並べる
-    vals = ["V%d" % i for i in range(8)]
-    m = World(SERVER_FILES, {"head:src/domain/status.ts": " ".join(vals), "base:src/domain/status.ts": " ".join(vals)})
-    m.planned("--state-file", "src/domain/status.ts")
-    d = server()
-    pairs = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (1, 6), (2, 6), (3, 7), (4, 2), (5, 1), (0, 6), (7, 4)]
-    d["states"] = [{"title": "取込の記録", "files": ["src/domain/status.ts"], "nodes": [dict({"id": v, "label": "状態 " + v, "value": v}, **({"initial": True} if v == "V0" else {})) for v in vals],
-                    "edges": [{"from": "V%d" % a, "to": "V%d" % b, "label": "条件が %d 件そろう" % (a + b)} for a, b in pairs]}]
-    ok("状態: 8 つの状態・12 本でも重ならない", m.build(d) == 0 and not sum((p.problems() for p in pics(m.html()) if p.name == "取込の記録"), []), m.err + str([p.problems()[:5] for p in pics(m.html()) if p.name == "取込の記録"]))
-    keep(m, "states-many")
 
-    def chain(pairs, n=5, title="取込の記録"):
-        x = server()
-        x["states"] = [{"title": title, "files": ["src/domain/status.ts"], "nodes": [dict({"id": v, "label": "状態 " + v, "value": v}, **({"initial": True} if v == "V0" else {})) for v in vals[:n]],
-                        "edges": [dict({"from": "V%d" % a, "to": "V%d" % b, "label": "進む"}, **({k: True} if k else {})) for a, b, k in pairs]}]
-        return x
-    ways = [(0, 1), (1, 2), (1, 3), (2, 4), (4, 2), (0, 4)]
-    ok("状態: 足した矢印と前からの矢印が、同じ終点で合流しない", m.build(chain([p + ("new" if p == (1, 2) else "",) for p in ways])) == 0 and not mixed(m, "取込の記録"), m.err + str(m.html() and mixed(m, "取込の記録")))
-    m.build(chain([p + ("",) for p in ways]))
-    tips = [tuple(round(v) for v in pts[-1]) for p in pics(m.html()) if p.name == "取込の記録" for pts, _ in p.lines]
-    ok("状態: 同じ種類の矢印は合流できる", len(tips) == 6 and len(set(tips)) < 6, tips)
+    # 段が多いときは上から下へ並べる
+    m = world_values()
+    pairs = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (1, 6), (2, 6), (3, 7), (4, 2), (5, 1), (0, 6), (7, 4)]
+    most = values([move(1, "create", ["V0"], "hand", "登録")] + [move(i + 2, ["V%d" % a], ["V%d" % b], ("hand", "time", "event")[i % 3], "条件が %d 件そろう" % (a + b)) for i, (a, b) in enumerate(pairs)], 8)
+    ok("状態: 8 つの状態・作る行と 12 本でも重ならない", m.build(most) == 0 and not figure(m).problems() and numbers(figure(m)) == set(range(1, 14)), m.err or figure(m).problems()[:5])
+    keep(m, "states-many")
 
     # 値が 9 つ以上あり、始まりから離れた移り変わりだけが変わる
     part = "取込の記録（一部）"
-    far = chain([(0, 1, "skip"), (1, 2, "new")], 3, part)
-    ok("状態: 間の状態を省いた矢印で、始まりから離れた移り変わりを描ける", m.build(far) == 0 and "間の状態を省いた" in m.html() and "前からある移り変わり" not in m.html()
-       and sorted(c for p in pics(m.html()) if p.name == part for _, c in p.lines) == ["ed nw", "ed rp"], m.err)
-    for name, ch, at, word in (("省いた矢印も無く、始まりから届かない", lambda d: st(d)["edges"].pop(0) and None, "states[0].nodes[1]", "届かない"), ("省いた矢印を、足した移り変わりにする", lambda d: st(d)["edges"][0].update(new=True), "states[0].edges[0]", "new と"),
-                               ("省いたのに、題名に「一部」が無い", lambda d: st(d).update(title="取込の記録"), "states[0].title", "一部")):
+    skip = {"no": 2, "from": ["V0"], "to": ["V1"], "skip": True}
+    far = values([move(1, "create", ["V0"], "hand", "登録"), skip, move(3, ["V1"], ["V2"], "event", "進む", change="new")], 3, part)
+    ok("状態: 間の状態を省いた矢印で、始まりから離れた移り変わりを描ける", m.build(far) == 0 and "間の状態を省いた" in m.html() and sorted(c for _, c in figure(m, part).lines) == ["mv auto", "mv hand", "mv skip"] and rows_of(m)[1][3] == "間を省いた", m.err)
+    for name, ch, at, word in (("省いた矢印も無く、始まりから届かない", lambda d: st(d)["moves"].pop(1) and None, "states[0].nodes[1]", "届かない"), ("省いた矢印を、足した移り変わりにする", lambda d: st(d)["moves"][1].update(change="new"), "states[0].moves[1]", "change と"),
+                               ("省いた矢印に種別を書く", lambda d: st(d)["moves"][1].update(by="hand"), "states[0].moves[1].by", "skip"), ("省いたのに、題名に「一部」が無い", lambda d: st(d).update(title="取込の記録"), "states[0].title", "一部")):
         refuse(m, far, "状態: %sなら rc=3" % name, ch, at, word)
-    ok("状態: 省いた矢印が無い図に、省いたという凡例は出ない", m.build(chain([(0, 1, ""), (1, 2, "new")], 3)) == 0 and "間の状態を省いた" not in m.html() and "前からある移り変わり" in m.html(), m.err)
+    ok("状態: 省いた矢印が無い図に、省いたという凡例は出ない", m.build(values([move(1, "create", ["V0"], "hand", "登録"), move(2, ["V0"], ["V1", "V2"], "hand", "進む")])) == 0 and "間の状態を省いた" not in m.html() and "人の操作で移る" in m.html() and "時刻や出来事で" not in m.html(), m.err)
+
+
+def t_frames():
+    """枠と自動の矢印"""
+    m, ABC = world_values(), VALS[:3]
+    base = [move(1, "create", ABC, "hand", "担当者が登録"), move(2, ABC, ABC, "hand", "担当者が変更")]
+    loan = values(base + [move(3, ["V0"], ["V1"], "time", "期限切れ", when="期限日の翌日 0:00 を過ぎた", then="期限切れの日を残す", change="new"), move(4, ["V0"], "gone", "event", "本人と判明", change="mod"),
+                          move(5, ABC, "gone", "hand", "削除"), move(6, ABC, "gone", "event", "備品の廃棄")])
+    ok("枠: 描ける", m.build(loan) == 0, m.err)
+    keep(m, "frames")
+    p = figure(m)
+    if not p:
+        return
+    inside = lambda z: {b[2] for b in p.boxes if z[0][0] < b[0][0] and b[0][2] < z[0][2] and z[0][1] < b[0][1] and b[0][3] < z[0][3]}
+    ok("枠: 手で互いに変えられる 3 つの値が、1 つの枠に入る", len(p.zones) == 1 and inside(p.zones[0]) == {"V0", "V1", "V2"} and "手で互いに変えられる" in p.zones[0][1][1] and [t for _, t, _ in p.zones[0][2]] == ["2"], p.zones)
+    ok("枠: 「作る」と「消える」の印がある", {b[2] for b in p.boxes if "mk" in b[3].split()} == {"作る", "消える"} and {"作る", "消える"} <= {t for _, t in p.words}, p.boxes)
+    ok("枠: 全部の番号が図に出る", numbers(p) == {1, 2, 3, 4, 5, 6}, p.pills)
+    ok("枠: 番号の縁の色が、この PR での変更と合う", {t.split(" ")[0]: c.split()[0] for _, t, c in p.pills} == {"1": "q-old", "3": "q-new", "4": "q-mod", "5": "q-old", "6": "q-old"}, p.pills)
+    ok("枠: 自動の札には、置ければきっかけの語も出て、手動には出ない", {"3 期限切れ", "4 本人と判明"} <= {t for _, t, _ in p.pills} and {c.split()[-1] for _, t, c in p.pills if " " in t} == {"auto"}, p.pills)
+    ok("枠: 重なりが無い", not p.problems(), p.problems()[:5])
+    ok("枠: 表が、行ごとに 1 対 1 で並ぶ", rows_of(m) == [
+        ["1", "（無い）", "担当者が登録", "手動", "", "どの値でも", "", "前から"], ["2", "どの値でも", "担当者が変更", "手動", "", "どの値でも", "", "前から"],
+        ["3", "状態 V0", "期限切れ", "自動（時刻）", "期限日の翌日 0:00 を過ぎた", "状態 V1", "期限切れの日を残す", "新規"], ["4", "状態 V0", "本人と判明", "自動（出来事）", "", "（消える）", "", "変更"],
+        ["5", "どの値でも", "削除", "手動", "", "（消える）", "", "前から"], ["6", "どの値でも", "備品の廃棄", "自動（出来事）", "", "（消える）", "", "前から"]], rows_of(m))
+    ok("枠: 凡例は、使った線と縁だけ", all(x in m.html() for x in ("時刻や出来事で、自動に移る", "人の操作で移る", "番号の縁が青 = この PR で足した", "番号の縁が橙 = この PR で変えた")) and "二重線の枠 = 終わり" not in m.html() and "間の状態を省いた" not in m.html())
+    m.build(values(base + [move(3, ["V0"], ["V1"], "time", "期限切れ")]))
+    ok("枠: 前からの行だけなら、縁の色の凡例は出ない", "番号の縁が" not in m.html() and m.html() != "")
+
+    hand = lambda no, a, b, **k: move(no, a, b, "hand", "変える %d" % no, **k)
+    auto = lambda no, a, b, **k: move(no, a, b, "time", "期限切れ", **k)
+    born = lambda k, n: [hand(i + 1, "create", VALS[:n]) for i in range(k)] + [hand(k + 1, VALS[:n], VALS[:n])]
+    one = lambda n: [hand(1, "create", VALS[:n]), hand(2, VALS[:n], VALS[:n])]
+    lines = lambda q, kind: [x for x, c in q.lines if kind in c.split()]
+    for name, n, moves, autos, zones in (
+            ("枠の全部 → 中の 1 つ（値 2 つ）", 2, one(2) + [auto(3, VALS[:2], ["V1"])], 1, 1), ("枠の全部 → 中の 1 つ（値 3 つ）", 3, one(3) + [auto(3, ABC, ["V1"])], 2, 1),
+            ("枠の全部 → 中の 1 つ（値 4 つ）", 4, one(4) + [auto(3, VALS[:4], ["V1"])], 1, 1), ("枠の全部 → 同じ全部", 3, one(3) + [auto(3, ABC, ABC)], 3, 1),
+            ("枠の中の 1 つ → 枠の全部", 3, one(3) + [auto(3, ["V0"], ABC)], 2, 1),
+            ("一方通行", 4, [hand(1, "create", ["V0"]), auto(2, ["V0"], ["V1"]), auto(3, ["V1"], ["V2"]), auto(4, ["V1"], ["V3"]), hand(5, ["V3"], ["V0"]), hand(6, ["V0", "V1"], ["V3"])], 3, 0),
+            ("枠の縁に沿う線路しか近くに無い", 3, [hand(1, "create", ["V0"], change="mod"), hand(2, ABC, ABC, change="mod"), hand(3, ["V0"], ["V1"], change="mod"), move(4, ["V0"], ["V2"], "event", "取り込みが済む"), auto(5, ["V0"], ["V2"], change="new"), auto(6, ABC, ["V0"], change="mod")], 4, 1),
+            ("始まりが、並びの先頭の値でない", 2, [hand(1, "create", ["V1"]), auto(2, ["V1"], ["V0"])], 1, 0),
+            ("枠と一方通行", 5, [hand(1, "create", ["V0"]), auto(2, ["V0"], ["V1"]), hand(3, VALS[1:4], VALS[1:4]), auto(4, ["V1"], ["V2"]), auto(5, VALS[1:4], ["V4"]), auto(6, ["V4"], "gone")], 4, 1),
+            ("作る行が 3 本と枠（値 2 つ）", 2, born(3, 2), 0, 1), ("作る行が 3 本と枠（値 3 つ）", 3, born(3, 3), 0, 1), ("作る行が 3 本と枠（値 4 つ）", 4, born(3, 4), 0, 1), ("作る行が 3 本と枠（値 8 つ）", 8, born(3, 8), 0, 1),
+            ("作る行が 4 本と枠（値 2 つ）", 2, born(4, 2), 0, 1), ("作る行が 4 本と枠（値 3 つ）", 3, born(4, 3), 0, 1), ("作る行が 4 本と枠（値 4 つ）", 4, born(4, 4), 0, 1), ("作る行が 4 本と枠（値 8 つ）", 8, born(4, 8), 0, 1),
+            ("枠 2 つ", 4, [hand(1, "create", VALS[:2]), hand(2, VALS[:2], VALS[:2]), hand(3, VALS[2:4], VALS[2:4]), auto(4, VALS[:2], VALS[2:4]), hand(5, VALS[2:4], VALS[:2])], 1, 2),
+            ("枠の無い 3 つの値の全部 → 消える", 3, [hand(1, "create", ["V0"]), auto(2, ["V0"], ["V1"]), auto(3, ["V1"], ["V2"]), auto(4, ABC, "gone")], 3, 0),
+            ("値 8 つと 12 行（枠つき）", 8, [hand(1, "create", ["V0"]), hand(2, VALS[1:4], VALS[1:4]), auto(3, ["V0"], ["V1"]), auto(4, ["V1"], ["V2"]), auto(5, VALS[1:4], ["V4"]), hand(6, ["V4"], ["V5"]), auto(7, ["V5"], ["V6"]), hand(8, ["V5"], ["V7"]),
+                                               auto(9, ["V6"], "gone"), auto(10, ["V7"], "gone"), hand(11, ["V6"], ["V5"]), hand(12, ["V4"], ["V1"])], 6, 1)):
+        rc = m.build(values(moves, n))
+        q = figure(m)
+        ok("枠: %s — 描けて、番号がそろい、重ならない" % name, rc == 0 and numbers(q) == set(range(1, len(moves) + 1)) and not q.problems() and len(q.zones) == zones and len(rows_of(m)) == len(moves), m.err or (numbers(q), q.problems()[:4], len(q.zones)))
+        ok("枠: %s — 自動の線の数" % name, rc == 0 and len(lines(q, "auto")) == autos, q and q.lines)
+    m.build(values(one(4) + [auto(3, VALS[:4], ["V1"])], 4))
+    ok("枠: 3 つ以上の値から出る行は、「どの値からも」の印から 1 本", marks_of(figure(m)) == {"どの値からも"}, figure(m).boxes)
+    m.build(values([hand(1, "create", ["V0"]), auto(2, ["V0"], ["V1"]), auto(3, ["V1"], ["V2"]), auto(4, ["V2"], ["V3"]), auto(5, ABC, "gone")], 4))
+    ok("枠: 全部の値でなければ、「3 個の値から」と出る", marks_of(figure(m)) == {"3 個の値から"}, figure(m).boxes)
+
+    # 束ねるのは、同じ 2 点の間で、種別と change が両方同じ行だけ
+    two = lambda *more: values(one(3) + list(more))
+    for name, more, want in (("種別も change も同じ", [auto(3, ["V0"], ["V1"], change="new"), move(4, ["V0"], ["V1"], "event", "取り消し", change="new")], {"3・4"}), ("手動と自動", [auto(3, ["V0"], ["V1"]), hand(4, ["V0"], ["V1"])], {"3 期限切れ", "4"}),
+                             ("新規と変更", [auto(3, ["V0"], ["V1"], change="new"), auto(4, ["V0"], ["V1"], change="mod")], {"3 期限切れ", "4 期限切れ"})):
+        rc = m.build(two(*more))
+        got = {t for _, t, _ in figure(m).pills if not t.startswith("1")} if rc == 0 else m.err
+        ok("枠: %sの行は、%s" % (name, "1 本に束ねる" if len(want) == 1 else "別の線にする"), {x.split(" ")[0] for x in got} == {x.split(" ")[0] for x in want} and not figure(m).problems(), got)
+    m.build(values([hand(1, "create", ABC), hand(2, ABC, ABC), hand(3, ABC, ABC, change="new"), hand(4, ABC, ABC, change="new")]))
+    ok("枠: まったく同じ値の行は 1 つの枠にまとめ、見出しの番号にも縁の色が付く", [(t, c.split()[0]) for _, t, c in figure(m).zones[0][2]] == [("2", "q-old"), ("3・4", "q-new")], figure(m).zones)
+    part = copy.deepcopy(loan)
+    part["states"][0]["moves"].append(hand(7, VALS[:2], VALS[:2]))
+    ok("枠: 枠だった組も、値を一部だけ分け合う組が足されれば、両向きの線になる", m.build(part) == 0 and not figure(m).zones and numbers(figure(m)) == set(range(1, 8)) and len(lines(figure(m), "both")) == 3 and not figure(m).problems(), m.err or figure(m).problems()[:4])
+    ok("枠: 自動の行だけでは枠にならない", m.build(values([hand(1, "create", ABC), auto(2, ABC, ABC)])) == 0 and not figure(m).zones, m.err)
+
+    # 行を黙って落とさない（描く側の誤りで線が消えたときの歯止め）
+    code = ("import sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport pr_visual_draw as D\nold = D.move_links\n"
+            "def lose(*args):\n    f, a, links = old(*args)\n    links.pop(next(k for k, v in links.items() if v[0]['no'] == 2))\n    return f, a, links\nD.move_links = lose\n"
+            "try:\n    D.states({'title': 't', 'nodes': [{'id': i, 'label': i, 'value': i, 'kind': 'same'} for i in 'ab'], 'moves': [{'no': 1, 'from': 'create', 'to': ['a', 'b'], 'by': 'hand', 'trigger': 'x'}, {'no': 2, 'from': ['a'], 'to': ['b'], 'by': 'hand', 'trigger': 'x'}]}, 'states[0]')\n"
+            "except D.DrawError as x:\n    print(x.message)\n")
+    r = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok("枠: 図に出ない行があれば、描かずに止める", r.stdout.decode().startswith("図に出ない行がある"), r.stdout.decode() + r.stderr.decode()[-300:])
+    some = code.replace("for i in 'ab']", "for i in 'abc']").replace("'to': ['a', 'b']", "'to': ['a', 'b', 'c']").replace("'from': ['a'], 'to': ['b']", "'from': ['a', 'b'], 'to': ['c']")
+    r = subprocess.run([PY, "-c", some, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok("枠: 番号は残っていて、2 本の線の片方だけが消えても、描かずに止める", some != code and r.stdout.decode().startswith("図に出ない行がある"), r.stdout.decode() + r.stderr.decode()[-300:])
+
+    # 値はコードの語なので、書き手が短くできない。長い値があるときだけ箱が広がる
+    wide = World(SERVER_FILES, {"head:src/domain/status.ts": "V0 AWAITING_APPROVAL_X", "base:src/domain/status.ts": "V0"})
+    wide.planned("--state-file", "src/domain/status.ts")
+    x = values([hand(1, "create", ["V0"]), auto(2, ["V0"], ["V1"])], 2)
+    x["states"][0]["nodes"][1]["value"] = "AWAITING_APPROVAL_X"
+    size = lambda f: {b[0][2] - b[0][0] for b in f.boxes if "st" in b[3].split()}
+    ok("枠: 長い値（大文字の英字で 19 字）でも止まらずに描け、短い値だけの図は狭いまま", wide.build(x) == 0 and size(figure(wide)) == {160} and not figure(wide).problems()
+       and m.build(loan) == 0 and size(figure(m)) == {146}, wide.err or size(figure(wide)))
+
+    # 描けないときの案内
+    code = ("import sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport pr_visual_draw as D\n"
+            "def no(self, edges, where):\n    raise D.DrawError(where, '矢印 %s → %s の通り道が無い。x' % edges[-1][:2])\nD.Frames.draw = no\n"
+            "try:\n    D.states({'title': 't', 'nodes': [{'id': i, 'label': i, 'value': i, 'kind': 'same'} for i in 'ab'], 'moves': [{'no': 1, 'from': 'create', 'to': ['a', 'b'], 'by': 'hand', 'trigger': 'x'}, {'no': 2, 'from': ['a', 'b'], 'to': ['a', 'b'], 'by': 'hand', 'trigger': 'x'}]}, 'states[0]')\n"
+            "except D.DrawError as x:\n    print(x.message)\n")
+    r = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok("枠: 描けない線は、作る・枠などの名前で伝える", r.stdout.decode().startswith("矢印 作る → 枠 の通り道が無い。"), r.stdout.decode() + r.stderr.decode()[-300:])
+    code = ("import sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport pr_visual_draw as D\nD.MAX_WIDTH = 100\n"
+            "try:\n    D.states({'title': 't', 'nodes': [{'id': 'a', 'label': 'a', 'value': 'a', 'kind': 'same'}, {'id': 'b', 'label': 'b', 'value': 'b', 'kind': 'same'}], 'moves': [{'no': 1, 'from': 'create', 'to': ['a', 'b'], 'by': 'hand', 'trigger': 'x'}]}, 'states[0]')\n"
+            "except D.DrawError as x:\n    print(x.where, x.message)\n")
+    r = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok("枠: 描けないときは、値を絞ることを案内する", "states[0]" in r.stdout.decode() and "値を絞り、題名に「一部」と書く" in r.stdout.decode() and "図を分ける" not in r.stdout.decode(), r.stdout.decode() + r.stderr.decode()[-300:])
+
+
+def marks_of(q):
+    """「どの値からも」「どの値へも」などの印の名前"""
+    return {b[2] for b in q.boxes if "any" in b[3].split()}
+
+
+def t_fans():
+    """作る行の広がり"""
+    m = world_values()
+    hand = lambda no, a, b, **k: move(no, a, b, "hand", "変える %d" % no, **k)
+    # 「作る」から多くの値へ広がる図。どの置き方でも描けないときだけ、行き先を印にまとめる。
+    # 3・4・6・8 はまとめないと決まっている。5・7 は今の置き方で描けないだけなので、描けるようになったら期待値を直してよい
+    for n in range(3, 9):
+        fan = [hand(1, "create", VALS[:n]), hand(2, ["V0"], ["V1"])]
+        for rows in (fan, fan + [hand(3, "create", VALS[:n], change="new")]):
+            rc, q = m.build(values(rows, n)), figure(m)
+            ok("広がり: 作る %d 行が %d 個の値へ広がっても描ける" % (len(rows) - 1, n), rc == 0 and numbers(q) == set(range(1, len(rows) + 1)) and not q.problems() and marks_of(q) <= {"どの値へも"}, m.err or (numbers(q), marks_of(q), q.problems()[:4]))
+            if rows is fan:
+                ok("広がり: %d 個の値へ広がる 1 行は、%s" % (n, "「どの値へも」の印に入れる" if n in (5, 7) else "印にまとめず、値ごとに線を引く"), rc == 0 and marks_of(q) == ({"どの値へも"} if n in (5, 7) else set()), m.err or marks_of(q))
+                keep(m, "fan-%d" % n) if n not in (5, 7) else None
+    code = ("import sys, re\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport pr_visual_draw as D\nold = D.draw_moves\n"
+            "def only_gathered(d, where, wide, fold, gap, gather=False):\n    if not gather:\n        raise D.DrawError(where, 'x')\n    return old(d, where, wide, fold, gap, gather)\nD.draw_moves = only_gathered\n"
+            "V = 'abcdefgh'\n"
+            "def show(*rows):\n    moves = [dict({'no': i + 1, 'from': 'create', 'to': list(to), 'by': 'hand', 'trigger': 'x'}, **({'change': c} if c else {})) for i, (to, c) in enumerate(rows)] + [{'no': 9, 'from': ['a'], 'to': ['b'], 'by': 'hand', 'trigger': 'x'}]\n"
+            "    h = D.states({'title': 't', 'nodes': [{'id': i, 'label': i, 'value': i, 'kind': 'same'} for i in V], 'moves': moves}, 'states[0]')\n"
+            "    print(re.findall(r'class=\"mk any\"><title>(.*?)</title>', h), h.count('<path class=\"mv '))\n"
+            "show(('abcde', ''))\nshow(('abcde', ''), ('edcba', 'new'))\nshow(('abcde', ''), ('defgh', ''))\nshow(('abcde', ''), ('abcde', 'new'), ('abcde', 'mod'), ('defgh', ''))\n")
+    r = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok("広がり: 印は行き先の組ごとに 1 つ。同じ組へは change ごとに別の線で入り、別の組は件数が同じでも別の印", r.stdout.decode().split("\n")[:4] == ["['5 個の値へ'] 2", "['5 個の値へ'] 3", "['5 個の値へ', '5 個の値へ'] 3", "['5 個の値へ', '5 個の値へ'] 5"], r.stdout.decode() + r.stderr.decode()[-300:])
+
+
+def t_swaps():
+    """両向きの線"""
+    m = world_values()
+    hand = lambda no, a, b, **k: move(no, a, b, "hand", "変える %d" % no, **k)
+    auto = lambda no, a, b, **k: move(no, a, b, "time", "期限切れ", **k)
+    lines = lambda q, kind: [x for x, c in q.lines if kind in c.split()]
+    # 値を一部だけ分け合う組は、枠を重ねられないので、値の対ごとの両向きの線にする
+    swap = lambda no, *v, **k: hand(no, ["V%d" % i for i in v], ["V%d" % i for i in v], **k)
+    for name, n, rows, both, zones in (
+            ("2 つと 2 つが 1 つを分け合う", 3, [swap(2, 0, 1), swap(3, 2, 1)], 2, 0), ("3 つの組が、2 つの組を含む", 3, [swap(2, 0, 1, 2), swap(3, 0, 1, change="new")], 4, 0),
+            ("3 つと 3 つが 2 つを分け合う", 4, [swap(2, 0, 1, 2), swap(3, 1, 2, 3)], 5, 0), ("重なる組と、重ならない枠", 5, [swap(2, 0, 1), swap(3, 1, 2), swap(4, 3, 4), auto(5, ["V2"], ["V3"])], 2, 1)):
+        rc, q = m.build(values([hand(1, "create", ["V0"])] + rows, n)), figure(m)
+        ok("両向き: %s — 両向きの線で描け、重ならない" % name, rc == 0 and len(lines(q, "both")) == both == m.html().count('marker-start="url(#sb)"') and len(q.zones) == zones and numbers(q) == set(range(1, len(rows) + 2)) and not q.problems(), m.err or (q.lines, len(q.zones), numbers(q), q.problems()[:4]))
+        ok("両向き: %s — 凡例は、使った形だけ" % name, "両向きの矢印 = 手で互いに変えられる" in m.html() and ("枠 = 手で互いに変えられる値" in m.html()) == bool(zones), m.err)
+    ok("両向き: 同じ対の両向きの線は、change が同じ行だけ 1 本に束ねる", m.build(values([hand(1, "create", ["V0"]), swap(2, 0, 1, 2), swap(3, 0, 1), swap(4, 0, 1, change="new")])) == 0 and sorted(t for _, t, _ in figure(m).pills) == ["1", "2", "2", "2・3", "4"], m.err or figure(m).pills)
+    # 描けない組み合わせ。前の行は、作る行を印にまとめて試し直しても描けない。後の行は、1 つの箱から 13 本出る（出入り口は 12）
+    refuse(m, values([hand(1, "create", VALS[:5]), swap(2, *range(5)), swap(3, 0, 1)], 5), "両向き: 印にまとめても描けなければ、値を絞るよう案内して rc=3", lambda d: None, "states[0]", "値を絞り、題名に「一部」と書く")
+    code = ("import sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport pr_visual_draw as D\n"
+            "def stop(d, where, *how):\n    raise D.DrawError(where, '矢印 '.join(['', D.CREATE + '、', D.GONE + '、', '\\nframe1、', '\\nany12、', D.INTO + '1 が引けない']))\nD.draw_moves = stop\n"
+            "try:\n    D.states({'title': 't', 'nodes': [{'id': i, 'label': i, 'value': i, 'kind': 'same'} for i in 'abc'], 'moves': [{'no': 1, 'from': 'create', 'to': ['a', 'b', 'c'], 'by': 'hand', 'trigger': 'x'}]}, 'states[0]')\n"
+            "except D.DrawError as x:\n    print(x.message)\n")
+    r = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok("両向き: 描けないときの案内は、図の中だけの印を読める名前に直す", r.stdout.decode().startswith("矢印 作る、矢印 消える、矢印 枠、矢印 印、矢印 印 が引けない。"), r.stdout.decode() + r.stderr.decode()[-300:])
+    refuse(m, values([hand(1, "create", ["V0"]), swap(2, *range(8)), swap(3, *range(7), change="new")], 8), "両向き: 1 つの箱の出入り口より線が多ければ、rc=3", lambda d: None, "states[0]", "1 つの箱に集まる線が多すぎる")
+
+
+TABLE = """
+| 番号 | どこから | きっかけ | 種別 | 条件 | どこへ | その後に起きること | この PR | 根拠 |
+|---|---|---|---|---|---|---|---|---|
+"""
+
+
+def plan_rows(*rows):
+    """計画の表。rows = (番号, 種別)"""
+    return TABLE + "".join("| %s | V0 | a \\| b | %s | | V1 | | 新規 | x |\n" % r for r in rows) + "\n"
+
+
+def t_transitions():
+    """計画の表"""
+    m = world_values()
+    d = values([move(1, "create", ["V0"], "hand", "登録"), move(2, ["V0"], ["V1"], "time", "期限切れ"), move(3, ["V1"], ["V0"], "event", "取り消し")], 2)
+    P = lambda name, text: open(m.p(name), "w", encoding="utf-8").write(text) and m.p(name)
+    files = "# 計画\n\nsrc/domain/status.ts\n\n"
+
+    def told(*plans, **kw):
+        """計画を facts に渡し、pick の計画の表と比べた結果"""
+        args = [x for i, t in enumerate(plans) for x in ("--plan", P("plan%d.md" % i, t))]
+        rc = m.facts("--state-file", "src/domain/status.ts", *args)
+        x = copy.deepcopy(kw.get("data", d))
+        x["states"][0]["plan_table"] = {"plan": kw.get("pick", 0), "title": kw.get("title", "貸出の可否")}
+        return rc, m.build(x), [l for l in m.err.split("\n") if "計画の表" in l]
+    good = files + "## 状態の移り変わり\n\n### 貸出の可否\n" + plan_rows((1, "手動"), (2, "自動（時刻）"), (3, "自動（出来事）"))
+    rc, built, said = told(good)
+    facts = json.load(open(m.p("facts.json"), encoding="utf-8"))
+    ok("計画の表: facts が、番号と種別だけを写す", facts["plans"][0].get("transitions") == [{"title": "貸出の可否", "rows": [{"no": 1, "by": "手動"}, {"no": 2, "by": "自動（時刻）"}, {"no": 3, "by": "自動（出来事）"}], "unread": 0}], facts["plans"])
+    ok("計画の表: 図と合えば、何も言わない", (rc, built, said) == (0, 0, []), (rc, built, m.err))
+    for name, text, want in (
+            ("計画だけにある番号", good.replace("| 3 |", "| 3 |").rstrip("\n") + "\n| 4 | V1 | x | 手動 | | V0 | | 新規 | x |\n", "図に無い番号: 4"),
+            ("図だけにある番号", files + "## 状態の移り変わり\n\n### 貸出の可否\n" + plan_rows((1, "手動"), (2, "自動（時刻）")), "計画に無い番号: 3"),
+            ("種別の違う番号", good.replace("自動（時刻）", "手動"), "種別が違う番号: 2")):
+        rc, built, said = told(text)
+        ok("計画の表: %sを、止めずに伝える" % name, (rc, built) == (0, 0) and len(said) == 1 and want in said[0] and "states[0]" in said[0], (rc, built, m.err))
+    skip = copy.deepcopy(d)
+    skip["states"][0].update(title="貸出の可否（一部）")
+    skip["states"][0]["moves"][1:] = [{"no": 9, "from": ["V0"], "to": ["V1"], "skip": True}]
+    rc, built, said = told(good, data=skip)
+    ok("計画の表: 「一部」の図では、図に無い番号は件数だけにし、省いた行は比べない", (rc, built) == (0, 0) and len(said) == 1 and "図に無い行: 2 件" in said[0] and "9" not in said[0], m.err)
+    other = good.replace("自動（時刻）", "手動").replace("| 3 |", "| 8 |")
+    ok("計画の表: 同じ見出しが 2 つの計画にあっても、選んだ計画とだけ比べる", told(other, good, pick=1)[1:] == (0, []) and len(told(other, good, pick=0)[2]) == 3, m.err)
+    fenced = files + "```\n## 状態の移り変わり\n### 貸出の可否\n" + plan_rows((7, "手動")) + "```\n\n### 貸出の可否\n" + plan_rows((8, "手動")) + good[len(files):] + "## 次の節\n\n### 貸出の可否\n" + plan_rows((9, "手動"))
+    ok("計画の表: コードの囲みの中と、節の外は読まない", told(fenced)[1:] == (0, []), m.err)
+    odd = good.replace("| 3 | V0", "| 3a | V0").replace("### 貸出の可否\n", "### 貸出の可否\n\n| 呼び名 | 値 |\n|---|---|\n| 5 | x |\n")
+    rc, built, said = told(odd)
+    ok("計画の表: 値の一覧の表は数えず、番号を読めない行は件数を伝え、番号が計画に無いとは言わない", (rc, built) == (0, 0) and len(said) == 1 and "番号を読めない行: 1 件" in said[0], m.err)
+    twice = good.rstrip("\n") + "\n| 3 | V1 | x | 手動 | | V0 | | 新規 | x |\n"
+    rc, built, said = told(twice)
+    ok("計画の表: 同じ番号が 2 つあれば伝え、種別は比べない", (rc, built) == (0, 0) and len(said) == 1 and "同じ番号が 2 つ以上ある: 3" in said[0], m.err)
+    open_end = files + "## 状態の移り変わり\n\n### 貸出の可否\n\n| 番号 | 種別\n|:---:|---\n| 1 | 手動\n| 2 | 自動（時刻）\n| 3 | 自動（出来事）\n"
+    ok("計画の表: 行末の | が無くても、最後の列まで読む", told(open_end) == (0, 0, []), m.err)
+    for name, plans, kw, where, word in (
+            ("計画に無い見出し", (good,), {"title": "別の表"}, "states[0].plan_table.title", "無い"), ("渡していない計画", (good,), {"pick": 1}, "states[0].plan_table.plan", "無い"),
+            ("同じ見出しが 1 つの計画に 2 つ", (good + good[len(files) + len("## 状態の移り変わり\n\n"):],), {}, "states[0].plan_table.title", "2 つ")):
+        rc, built, _ = told(*plans, **kw)
+        ok("計画の表: %sは rc=3" % name, rc == 0 and built == 3 and where in m.err and word in m.err, (rc, built, m.err))
+    told(good)
+    for name, ch in (("無い", lambda p: p.pop("transitions")), ("形が違う", lambda p: p.update(transitions=[{"title": "x"}])), ("前の版（読めない行の数が無い）", lambda p: p["transitions"][0].pop("unread"))):
+        f = json.load(open(m.p("facts.json"), encoding="utf-8"))
+        ch(f["plans"][0])
+        old = open(m.p("facts.json"), encoding="utf-8").read()
+        open(m.p("facts.json"), "w", encoding="utf-8").write(json.dumps(f))
+        ok("計画の表: facts の transitions が%sなら rc=4" % name, m.build(d) == 4 and "facts からやり直す" in m.err, m.err)
+        open(m.p("facts.json"), "w", encoding="utf-8").write(old)
+    # 正典の見本が、そのまま読めるか
+    canon = read(CANON)
+    block = (re.findall(r"````markdown\n(.*?)````", canon, re.S) or [""])[0]
+    m.facts("--plan", P("plan0.md", files + block), "--state-file", "src/domain/status.ts")
+    got = json.load(open(m.p("facts.json"), encoding="utf-8"))["plans"][0]["transitions"]
+    ok("計画の表: 正典の見本の番号と種別が読める", len(got) == 1 and len(got[0]["rows"]) >= 4 and {r["by"] for r in got[0]["rows"]} == {"手動", "自動（時刻）", "自動（出来事）"}, got)
+
+
+def t_front():
+    """画面"""
+    w, d = world(front())
+    ok("画面: 表示と操作の 2 枚が描ける", w.build(d) == 0 and "名前が切れた" not in w.err, w.err)
+    keep(w, "front")
+    h = w.html()
+    ps = {p.name: p for p in pics(h)}
+    if len(ps) != 3:
+        return ok("画面: 流れと合わせて 3 枚ある", False, list(ps))
+    show, act = ps["注文の一覧に在庫を出す"], ps["絞り込みと在庫の取得"]
+    part = h.split("<h2>モジュールのつながり</h2>")[1]
+    ok("画面: 2 枚とも開いていて、「表示: 」「操作: 」と見出しが付く", part.index("<h3>表示: 注文の一覧に在庫を出す</h3>") < part.index("<h3>操作: 絞り込みと在庫の取得</h3>") and "<details>" not in part and "<summary>注文の" not in part)
+    count = lambda p: {b[2]: int(m.group(1)) for b in p.boxes for m in [re.search(r"(\d+) ファイル", b[4][-1])] if m}
+    ok("画面: 画面のディレクトリの変換はページの箱、hook は操作の図の箱に入る", count(show) == {"注文の一覧のルート": 1, "注文の一覧のページ": 2, "注文の表": 1, "在庫の札": 1, "札": 1}, count(show))
+    ok("画面: 機能のディレクトリの変換は hook の箱に入り、部品と API は入らない", count(act) == {"絞り込みの条件": 1, "注文の取得": 2, "在庫の取得": 1, "注文の API": 1, "在庫の API": 1, "通信の共通部分": 1}, count(act))
+    ok("画面: 2 枚に入った数と、入れていない数の合計が、差分の件数と合う", "図に入っているファイル: 13 / 14" in w.err and "図に入れていないファイル 1 件" in h and "web/tests/orders.test.ts" in h.split("図に入れていないファイル")[1], w.err)
+    ok("画面: 層が決めた順に並ぶ", [[x[1] for x in sorted(p.heads, key=lambda x: x[0][1])] for p in (show, act)] == [["ルート", "ページ", "ドメイン側のコンポーネント", "共通コンポーネント"], ["操作", "hook", "API アクセス"]], [p.heads for p in (show, act)])
+    ops = {b[2]: (b[0], b[3], b[4]) for b in act.boxes if "act" in b[3].split()}
+    ok("画面: 操作の箱に、利用者の操作であることと、場所の箱の名前が出る", {k: v[2][-2:] for k, v in ops.items()} == {"条件で絞り込む": ["場所: 注文の一覧のページ", "利用者の操作"], "在庫を確かめる": ["場所: 在庫の札", "利用者の操作"]}, ops)
+    frame = {f[1]: f[0] for f in act.frames}
+    ok("画面: 操作の箱は、場所の箱と同じ領域の列に入る", len(ops) == 2 and all(frame[f][0] <= ops[k][0][0] and ops[k][0][2] <= frame[f][2] for k, f in (("条件で絞り込む", "注文"), ("在庫を確かめる", "在庫"))), (ops, frame))
+    round_ = {has(g, "act"): float(g[1].get("rx")) for s in svgs(h) if s.get("aria-label") == act.name for g in s if g.tag == "g" and has(g, "n")}
+    ok("画面: 操作の箱は、色と角の丸さで見分けられる", round_[True] > 2 * round_[False] and ".act{--c:var(--auto)}" in h, round_)
+    leg = [x for x in re.findall(r'<span>色 = (.*?)</span>', h)]
+    ok("画面: 凡例の「利用者の操作」は、使った図にだけ出る", ["利用者の操作" in x for x in leg] == [False, True], leg)
+    ok("画面: 重なりが無い", not show.problems() + act.problems(), (show.problems() + act.problems())[:5])
+    ok("画面: 別の機能の hook へ向かう操作は、またぐ結合として表に出る", ["注文 → 在庫|条件で絞り込む → 在庫の取得" in "|".join(r[2]).replace("||", "|") or "絞った注文の在庫を取り直す" in r[2][3] for r in table(h)].count(True) == 1 and len(table(h)) == 5, table(h))
+
+    V, A = 0, 1
+    n = lambda x, i, v=A: node(x, i, v)
+    for name, ch, where, word in (
+            ("操作の図が先", lambda x: x["views"].reverse(), "views", "show・act の順"), ("表示の図が 2 枚", lambda x: x["views"][1].update(side="show"), "views", "show・act の順"),
+            ("side のある図が 3 枚目", lambda x: x["views"].insert(0, x["views"].pop()) or x["views"][0].pop("side") and None, "views", "show・act の順"),
+            ("図の無い side の層", lambda x: x["views"].pop() and x["omitted"].update(act="x"), "layers[4].side", "その side の図"),
+            ("片方しか無いのに理由が無い", lambda x: x.update(views=x["views"][:1], layers=x["layers"][:4]), "omitted.act", "理由"), ("両方あるのに理由がある", lambda x: x["omitted"].update(show="x"), "omitted.show", "ある"),
+            ("表示の図に操作の層の箱", lambda x: x["views"][0]["nodes"].append({"id": "z", "layer": "hk", "label": "x", "kind": "ext", "domain": "order"}), "views[0].nodes[5].layer", "side"),
+            ("表示の図に操作の箱", lambda x: n(x, "g1", V).update(kind="act") or n(x, "g1", V).pop("paths") and None, "views[0].nodes[1].kind", "操作の図"),
+            ("操作の図に操作の箱が無い", lambda x: x["views"][1].update(nodes=x["views"][1]["nodes"][2:], edges=[e for e in x["views"][1]["edges"] if e["from"] not in ("o1", "o2")]) or x["layers"].pop(4) and None, "views[1].nodes", "1 個以上"),
+            ("操作の箱に paths", lambda x: n(x, "o1").update(paths=["web/screens/orders/"]), "views[1].nodes[0].paths", "書けない"), ("操作の箱に place が無い", lambda x: n(x, "o1").pop("place"), "views[1].nodes[0].place", "無い"),
+            ("表示の図に無い place", lambda x: n(x, "o1").update(place="h1"), "views[1].nodes[0].place", "表示の図"), ("place のある箱に domain", lambda x: n(x, "o1").update(domain="order"), "views[1].nodes[0].domain", "place"),
+            ("操作でない箱に place", lambda x: n(x, "h1").update(place="g1"), "views[1].nodes[3].place", "act の箱"),
+            ("別の side のファイルしか無い箱", lambda x: x["views"][0]["nodes"].append({"id": "z", "layer": "pg", "label": "x", "kind": "new", "paths": ["web/screens/orders/useOrdersFilter.ts"]}), "views[0].nodes[5].paths", "残らない"),
+            ("操作の at が、場所の箱のファイルでない", lambda x: edge(x, "o1", "h2", 1).update(at=["web/features/orders/useOrders.ts"]), "views[1].edges[5].at[0]", "操作する場所"),
+            ("同じ詳しさで 2 つの層に当たるファイル", lambda x: x["layers"][2]["paths"].append("web/features/*/api/"), "views[", "2 つの層")):
+        refuse(w, d, "画面: %sは rc=3" % name, ch, where, word)
+    refuse(w, dict(server(), flow=flow_small(), omitted={"fail": "x"}, states=[], sequences=[]), "画面: 流れの図では act を使えない", lambda x: x["flow"]["nodes"][1].update(kind="act"), "flow.nodes[1].kind", "使えない語")
+    s, sd = world(eight())
+    refuse(s, sd, "画面: side の無い図では act を使えない", lambda x: node(x, "u3").update(kind="act"), "views[0].nodes[10].kind", "操作の図")
+    refuse(s, sd, "画面: side を使わない図では、omitted.show を書けない", lambda x: x["omitted"].update(show="x"), "omitted.show", "side")
+
+    # 場所がこの PR で変わっていない（差分の外の箱）なら、操作から出る結合は前からのもの
+    old = copy.deepcopy(d)
+    old["views"][0]["nodes"].append({"id": "g9", "layer": "pg", "domain": "order", "label": "注文の詳細", "kind": "ext"})
+    n(old, "o1")["place"] = "g9"
+    refuse(w, old, "画面: 差分の外の場所からの結合に change を付けたら、前からの結合だと伝える", lambda x: None, "views[1].edges[5].at[0]", "change を書かない")
+    [edge(old, "o1", "h2", 1).pop(k) for k in ("change", "at")]
+    ok("画面: 差分の外の場所からの結合は、change なしで描ける", w.build(old) == 0, w.err)
+
+    # 場所の箱が新設なら、そこから出る結合も、この PR で新しくできたもの
+    ruled = copy.deepcopy(d)
+    ruled["domain_rule"] = {"basis": "web/AGENTS.md", "forbids": ["internal"]}
+    stock = ["web/features/stock/parts/StockBadge.tsx"]
+    link = lambda x, src, **k: x["views"][1]["edges"].append(dict({"from": src, "to": "h1" if src == "o2" else "h2", "label": "中を直接読む", "via": "internal"}, **k))
+    refuse(w, ruled, "画面: 新設の場所からの結合に change が無ければ rc=3（「前から」に数えない）", lambda x: link(x, "o2"), "views[1].edges[8].change", "new にする")
+    refuse(w, ruled, "画面: 新設の場所からの結合は mod にもできない", lambda x: link(x, "o2", change="mod", at=stock), "views[1].edges[8].change", "new にする")
+    new = copy.deepcopy(ruled)
+    link(new, "o2", change="new", at=stock)
+    ok("画面: 新設の場所からの結合は、new なら描けて「新規」に数える", w.build(new) == 0 and "規約の外: 新規 1・変更 0・前から 0" in w.err, w.err)
+    link(ruled, "o1")
+    ok("画面: 前からある場所からの結合は、change なしで「前から」に数える", w.build(ruled) == 0 and "規約の外: 新規 0・変更 0・前から 1" in w.err, w.err)
+
+    # 領域が 5 つだと箱が狭い。例外の番号は箱の札にしか出ないので、切らずに残す
+    five, five_files = front()
+    five["domain_rule"] = {"basis": "web/AGENTS.md", "forbids": ["internal"]}
+    edges = five["views"][1]["edges"]
+    edge(five, "o1", "h2", 1).update(via="internal", allowed="移行が終わるまで許す")
+    for i in range(2):
+        five["domains"].insert(2, {"id": "x%d" % i, "name": "機能 %d" % i, "paths": ["web/x%d/" % i]})
+        five["views"][1]["nodes"] += [{"id": "e%d%s" % (i, k), "layer": k, "label": "ほかの機能 %d" % i, "kind": "ext", "domain": "x%d" % i} for k in ("hk", "ap")]
+        edges.insert(6, {"from": "o1", "to": "e%dhk" % i, "label": "読む", "via": "internal", "allowed": "移行が終わるまで許す"})
+    edges.insert(6, {"from": "o1", "to": "e0ap", "label": "読む", "via": "internal", "allowed": "移行が終わるまで許す"})
+    v, five = world((five, five_files))
+    said = lambda: [t for p in pics(v.html()) for b in p.boxes if b[2] == "条件で絞り込む" for t in b[4] if "例外" in t]
+    ok("画面: 領域が 5 つでも、操作の箱の札で例外の番号が全部読める", v.build(five) == 0 and said() == ["例外 1〜4"], v.err or said())
+    code = ("import sys, itertools\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport pr_visual_draw as D\n"
+            "bad = [c for n in range(1, 11) for c in itertools.combinations(range(1, 11), n) if D.units(D.exceptions(c, 117, 10.5)) * 10.5 > 117]\n"
+            "print(len(bad), D.exceptions((1, 3, 5, 7, 9, 10), 117, 10.5), D.exceptions((1, 3), 117, 10.5))\n")
+    r = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok("画面: 1〜10 のどの番号の組でも、領域が 5 つの箱の幅に入る（入る間は・で区切る）", r.stdout.decode().strip() == "0 例外 1,3,5,7,9,10 例外 1・3", r.stdout.decode() + r.stderr.decode()[-300:])
+
+    # 片方の図だけの PR
+    only = copy.deepcopy(d)
+    only.update(views=only["views"][1:], layers=only["layers"][4:])
+    only["omitted"]["show"] = "画面の部品は変わらない"
+    for x in ("o1", "o2"):
+        n(only, x, 0).pop("place")
+        n(only, x, 0)["domain"] = "order"
+    n(only, "h0", 0)["paths"] = ["web/screens/orders/use*"]
+    [edge(only, "o1", "h2").pop(k) for k in ("change", "at")]
+    only["views"][0]["edges"].remove(edge(only, "o2", "h2"))
+    ok("画面: hook や API だけを変えた PR は、操作の図だけを、理由つきで出す", w.build(only) == 0 and "図にしなかったもの show: 画面の部品は変わらない" in w.err and "<h3>操作: " in w.html() and "<h3>表示: " not in w.html() and "場所: " not in w.html(), w.err)
+    refuse(w, only, "画面: 表示の図が無いのに place があれば rc=3", lambda x: n(x, "o1", 0).update(place="g1"), "views[0].nodes[0].place", "表示の図が無い")
+    refuse(w, only, "画面: 表示の図が無い操作の箱には domain が要る", lambda x: n(x, "o1", 0).pop("domain"), "views[0].nodes[0].domain", "無い")
+
+    # サーバーの箱が 3 枚目だけにある PR
+    m, md = world((d, W_FILES + [entry("server/api/orders.ts"), entry("server/api/stock.ts", "added")]))
+    md = copy.deepcopy(md)
+    md["layers"].append({"id": "sv", "name": "サーバーの API 層", "paths": ["server/api/"]})
+    md["domains"][0]["paths"].append("server/api/orders.ts")
+    md["domains"][1]["paths"].append("server/api/stock.ts")
+    md["views"].append({"title": "サーバー", "nodes": [{"id": "s1", "layer": "sv", "label": "注文を返す", "kind": "mod", "paths": ["server/api/orders.ts"]}, {"id": "s2", "layer": "sv", "label": "在庫を返す", "kind": "new", "paths": ["server/api/stock.ts"]},
+                                                     {"id": "s0", "layer": "ap", "label": "注文の API", "kind": "mod", "paths": ["web/features/orders/api/"]}], "edges": [{"from": "s0", "to": "s1", "label": "HTTP で呼ぶ"}]})
+    ok("画面: 3 枚目だけにあるサーバーの箱も、2 枚に出たファイルも、1 回ずつ数える", m.build(md) == 0 and "図に入っているファイル: 15 / 16" in m.err and "図に入れていないファイル 1 件" in m.html(), m.err)
+    ok("画面: 3 枚目からは畳む", m.html().split("<h2>モジュールのつながり</h2>")[-1].count("<details><summary>サーバー</summary>") == 1 and m.html().count("<h3>表示: ") == 1)
+
+    # 領域が 6 つの画面は、入らない領域を 3 枚目に分ける
+    names = ["会員", "返品", "請求"]
+    more = [entry("web/features/x%d/parts/P.tsx" % i) for i in range(3)]
+    s, sd = world((d, W_FILES + more))
+    sd = copy.deepcopy(sd)
+    sd["domains"][2:2] = [{"id": "x%d" % i, "name": t, "paths": ["web/features/x%d/" % i]} for i, t in enumerate(names)]
+    boxes = [{"id": "q%d" % i, "layer": "pt", "label": "札 %d" % i, "kind": "mod", "paths": ["web/features/x%d/parts/" % i]} for i in range(3)]
+    six = copy.deepcopy(sd)
+    six["views"][0]["nodes"] += boxes
+    refuse(s, six, "画面: 1 枚に領域 6 つは rc=3", lambda x: None, "views[0].nodes", "領域は 5 つまで")
+    sd["views"].append({"title": "ほかの機能", "nodes": boxes, "edges": []})
+    ok("画面: 入らない領域は、side の無い 3 枚目に分けて描ける", s.build(sd) == 0 and "図に入っているファイル: 16 / 17" in s.err, s.err)
+    # 領域を分けない画面の repo
+    flat = copy.deepcopy(d)
+    for k in ("domains", "domain_basis"):
+        flat.pop(k)
+    for v in flat["views"]:
+        v["edges"] = [{k: e[k] for k in ("from", "to", "label")} for e in v["edges"]]
+    ok("画面: 領域を分けない repo でも、2 枚と操作の箱が描ける", w.build(flat) == 0 and w.html().count("場所: 注文の一覧の") == 1 and not sum((p.problems() for p in pics(w.html())), []), w.err or sum((p.problems() for p in pics(w.html())), [])[:4])
+
+
+def t_globs():
+    """指定の当て方"""
+    # 1 つの箱に 1 つの指定を持たせ、箱のファイル数で、どの指定に入ったかを見る
+    def owned(files, specs):
+        w = World([entry(f) for f in files])
+        w.planned()
+        d, _ = screen()
+        top = sorted({f.split("/")[0] + "/" for f in files})
+        d["layers"] = [{"id": "a", "name": "全部", "paths": top}]
+        d["views"] = [{"title": "全体", "nodes": [{"id": "n%d" % i, "layer": "a", "label": "箱 %d" % i, "kind": "mod", "paths": [p]} for i, p in enumerate(specs)] + [{"id": "z", "layer": "a", "label": "相手", "kind": "ext"}], "edges": []}]
+        rc = w.build(d)
+        return rc, [int(re.search(r"(\d+) ファイル", b[4][-1]).group(1)) for p in pics(w.html()) if p.name == "全体" for b in p.boxes if "ファイル" in b[4][-1]], w.err
+    for name, files, specs, want in (
+            ("** は 0 区切りにも 2 区切りにも当たる", ["s/useA.ts", "s/x/y/useB.ts", "s/x/other.ts"], ["s/**/use*"], [2]),
+            ("** の後のディレクトリの指定は、その下の全部に当たる", ["s/a/parts/x.ts", "s/parts/y/z.ts", "s/a/z.ts"], ["s/**/parts/"], [2]),
+            ("区切りの一部の * は、区切りをまたがない", ["s/index.tsx", "s/index.d/x.ts", "s/sub/index.ts"], ["s/index.*"], [1]),
+            ("角括弧はただの文字", ["s/[id]/page.ts", "s/i/page.ts", "s/d/page.ts"], ["s/[id]/"], [1]),
+            ("角括弧と * を並べても、ただの文字", ["s/[id].ts", "s/[id]x.ts", "s/i.ts"], ["s/[id]*"], [2]),
+            ("点は、どの字でもよい印ではない", ["s/aXts", "s/a.ts"], ["s/a.*"], [1]),
+            ("完全一致は、** の指定より先", ["s/x/useA.ts", "s/x/useB.ts"], ["s/**/use*", "s/x/useA.ts"], [1, 1]),
+            ("名前の指定は、深いディレクトリの指定より先", ["s/a/b/c/useA.ts", "s/a/b/c/x.ts"], ["s/**/use*", "s/a/b/c/"], [1, 1]),
+            ("深さが同じなら、文字だけの区切りが多い方", ["s/a/x/f.ts", "s/b/x/f.ts"], ["s/*/x/", "s/a/x/"], [1, 1]),
+            ("深さに ** は数えない", ["s/a/x/f.ts", "s/q/w/x/f.ts"], ["s/**/x/", "s/a/x/"], [1, 1]),
+            ("** を足しても、深い指定にはならない", ["s/a/x/f.ts", "s/q/x/f.ts"], ["s/**/x/", "s/a/"], [1, 1]),
+            ("文字だけの区切りの数も同じなら、* の少ない方", ["s/useAForm.ts", "s/useB.ts"], ["s/use*", "s/use*Form*"], [1, 1])):
+        rc, got, err = owned(files, specs)
+        if name.endswith("* の少ない方"):  # 2 つ目は * が多いので、両方が 1 つ目に入り、2 つ目は空で止まる
+            ok("指定: %s" % name, rc == 3 and "views[0].nodes[1].paths" in err and "残らない" in err, (rc, got, err))
+        else:
+            ok("指定: %s" % name, rc == 0 and got == want, (rc, got, err))
+    rc, _, err = owned(["s/a/x/f.ts"], ["s/*/x/", "s/a/*/"])
+    ok("指定: 同じ詳しさで 2 つに当たれば、止める", rc == 3 and "同じ詳しさで 2 つの箱" in err, (rc, err))
+    # 見た目が同じで、文字の形だけが違う名前
+    rc, _, err = owned(["s/\u304b\u3099.ts"], ["s/\u304c.ts"])
+    ok("指定: 濁点の持ち方だけが違うファイル名は、写し直すよう案内する", rc == 3 and "facts のファイル名をそのまま写す" in err, (rc, err))
+    rc, _, err = owned(["s/\u304b\u3099.ts"], ["s/\u304e.ts"])
+    ok("指定: 別の名前なら、その案内は出ない", rc == 3 and "当たるファイルが無い" in err and "そのまま写す" not in err, (rc, err))
+    # * の多い指定。照合の時間を、別のプロセスで区切って測る（固まってもテストが止まらない）
+    code = ("import sys, time\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport pr_visual as V\nt = time.time()\n"
+            "got = [V.matches('**/*a*a*a/' * 3, 'a' * 40 + '/' + '/'.join(['a' * 30] * 12) + '/b'), V.matches('*a' * 20 + 'b', 'a' * 200)]\nprint(got, time.time() - t < 1)\n")
+    try:
+        out = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10).stdout.decode().strip()
+    except subprocess.TimeoutExpired:
+        out = "10 秒で終わらない"
+    ok("指定: * の多い指定でも、照合がすぐ終わる", out == "[True, False] True", out)
+    # 意味は、正規表現で書いた決まりと同じ
+    code = r"""
+import random, re, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import pr_visual as V
+def rule(spec):
+    out = "".join("(?:[^/]+/)*" if p == "**" else ("[^/]+" if p == "*" else "[^/]*".join(re.escape(x) for x in p.split("*"))) + "/" for p in spec.rstrip("/").split("/"))
+    return re.compile((out + ".+" if spec.endswith("/") else out[:-1]) + r"\Z", re.S)
+r, hit, diff = random.Random(11), 0, []
+word = lambda s, a, b: "".join(r.choice(s) for _ in range(r.randint(a, b)))
+for _ in range(20000):
+    name = "/".join(word("ab.[", 1, 4) for _ in range(r.randint(1, 5)))
+    parts = [r.choice(["**", "*", word("ab*", 1, 5), word("ab.[*", 1, 4)]) for _ in range(r.randint(1, 4))]
+    end = r.choice(["", "/"])
+    if parts[-1] == "**" and not end:
+        parts[-1] = "*"
+    spec = "/".join(parts) + end
+    want = rule(spec).match(name) is not None
+    hit += want
+    if V.matches(spec, name) != want:
+        diff.append((spec, name, want))
+print(hit, len(diff), diff[:2])
+"""
+    r = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    n = r.stdout.decode().split(" ", 2)
+    ok("指定: 無作為の 2 万組で、当たる・当たらないが決まりと同じ", len(n) == 3 and 2000 < int(n[0]) < 18000 and n[1] == "0", r.stdout.decode()[:300] + r.stderr.decode()[-300:])
+    # 今までの書き方（** も、区切りの一部の * も使わない）では、どの指定が勝つかが変わらない
+    code = (r"""
+import random, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import pr_visual as V
+def matches(spec, name):
+    a, b = spec.rstrip("/").split("/"), name.split("/")
+    return (len(a) < len(b) if spec.endswith("/") else len(a) == len(b)) and all(x in ("*", y) for x, y in zip(a, b))
+def before(items, name):
+    best, out = None, []
+    for x in items:
+        for spec in x["paths"]:
+            if matches(spec, name):
+                k = (spec.rstrip("/").count("/"), -spec.count("*"))
+                if best is None or k > best:
+                    best, out = k, [x]
+                elif k == best and x not in out:
+                    out.append(x)
+    return out
+r, hit, many, diff = random.Random(7), 0, 0, []
+for _ in range(1000):
+    name = "/".join(r.choice("ab") for _ in range(r.randint(1, 4)))
+    items = [{"id": i, "paths": ["/".join(r.choice(["a", "b", "*"]) for _ in range(r.randint(1, 4))) + r.choice(["", "/"]) for _ in range(3)]} for i in range(4)]
+    old, new = before(items, name), V.owners(items, name)
+    hit, many = hit + bool(old), many + (len(old) > 1)
+    if old != new:
+        diff.append((name, items))
+print(hit, many, len(diff), diff[:1])
+""")
+    r = subprocess.run([PY, "-c", code, SCRIPTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    n = r.stdout.decode().split(" ", 3)
+    ok("指定: 今までの書き方では、無作為の 1,000 組の割り当てが前と同じ", len(n) == 4 and int(n[0]) > 500 and int(n[1]) > 50 and n[2] == "0", r.stdout.decode()[:300] + r.stderr.decode()[-300:])
+
+
+def t_groups():
+    """まとまり"""
+    def grouped(names):
+        w = World([entry(x) for x in names])
+        w.facts()
+        f = json.load(open(w.p("facts.json"), encoding="utf-8"))
+        return {g["prefix"]: g["files"] for g in f["groups"]}, f.get("aside")
+    deep = ["app/src/features/%s/f%d.ts" % (k, i) for k, n in (("orders", 9), ("stock", 9), ("returns", 8)) for i in range(n)]
+    odd = ["app/src/features/orders/__tests__/a.ts", "app/src/features/orders/b.test.ts", "app/src/c.stories.tsx", "app/mocks/d.ts", "svc/e_test.go", "app/src/i18n/ja.json", "app/src/routes.gen.ts", "pnpm-lock.yaml", "app/x.snap"]
+    g, aside = grouped(deep + odd + ["app/src/main.ts"])
+    ok("まとまり: 1 か所に集まる差分は、件数の多い所だけを下へ割る", g == {"app/src/": 1, "app/src/features/orders/": 9, "app/src/features/returns/": 8, "app/src/features/stock/": 9}, g)
+    ok("まとまり: テスト・文言・生成物は、別に件数で出す", aside == {"テスト・見本": 5, "文言": 1, "生成物": 3}, aside)
+    ok("まとまり: まとまりと別に数えたものの合計が、差分の件数と合う", aside is not None and sum(g.values()) + sum(aside.values()) == 36, (g, aside))
+    g, aside = grouped(["a.ts", "docs/b.md", "src/c.ts", "src/x/d.ts"])
+    ok("まとまり: 浅く小さい差分は、いちばん上のディレクトリまで", g == {"": 1, "docs/": 1, "src/": 2} and aside == {}, (g, aside))
+    g, aside = grouped(["src/contest/latest.ts", "src/i18next.ts", "lib/testing.ts"])
+    # 残り 120 件なら 20 件までのディレクトリは割らない。12 件で割ると、大きい差分でまとまりが細かくなりすぎる
+    big = ["svc/m%d/f%d.ts" % (k, i) for k in range(5) for i in range(20)] + ["lib/a/f%d.ts" % i for i in range(10)] + ["lib/b/f%d.ts" % i for i in range(10)]
+    ok("まとまり: 大きい差分では、割らずに残す件数も増える", grouped(big)[0] == dict([("lib/", 20)] + [("svc/m%d/" % k, 20) for k in range(5)]), grouped(big))
+    w = World(SERVER_FILES + [entry("src/api/import/handler.test.ts", "added")], {"head:src/domain/status.ts": STATUS_NEW, "base:src/domain/status.ts": STATUS_OLD})
+    w.planned("--state-file", "src/domain/status.ts")
+    ok("まとまり: 別に数えたテストも、箱のディレクトリにあれば箱の件数に入る", w.build(server()) == 0 and "図に入っているファイル: 9 / 11" in w.err, w.err)
+    ok("まとまり: 名前の一部が似ているだけのファイルは、別に数えない", aside == {} and sum(g.values()) == 3, (g, aside))
 
 
 def t_sequence():
@@ -1225,7 +1945,7 @@ def t_domains():
     ok("領域: 何から決めたかが出る", "領域の決め方: src/ の直下" in w.html())
     s = world_server()
     s.build(server())
-    ok("領域: 無い repo では、区切り・表・凡例が出ない", s.html() and not re.search(r'class="d[ht]|<table|領域|Event は', s.html()))
+    ok("領域: 無い repo では、区切り・表・凡例が出ない", s.html() and not re.search(r'class="d[ht]|<th>依存する側|領域|Event は', s.html()))
     for name, ch, where, word in (
             ("1 つの箱に 2 つの領域", lambda x: node(x, "a1").update(paths=["src/sales/api/a1/", "src/stock/api/a2/"], kind="mod") or x["views"][0]["nodes"].remove(node(x, "a2")) or x["views"][0].update(edges=[e for e in x["views"][0]["edges"] if "a2" not in (e["from"], e["to"])]), "views[0].nodes[0]", "領域ごとに分ける"),
             ("どの領域にも無いファイル", lambda x: x["domains"][1].update(paths=["src/zz/"]), "views[0].nodes", "どの領域にも"), ("mod の箱に domain", lambda x: node(x, "a1").update(domain="sales"), "views[0].nodes[0].domain", "書けない"),
@@ -1238,6 +1958,13 @@ def t_domains():
     two["views"][0]["edges"] = [e for e in two["views"][0]["edges"] if "a2" not in (e["from"], e["to"])]
     w.build(two)
     ok("領域: 2 つの領域の名前と件数を出す", "販売 4" in w.err and "在庫 3" in w.err, w.err)
+    # 領域の中の矢印の文字が長く、線の横に置くと必ず領域の枠に掛かる
+    wide = domain_base(["sales", "stock"], [("a", "sales", "api", "受付", "new", 1), ("b", "sales", "uc", "処理", "new", 1), ("c", "stock", "uc", "在庫", "new", 1)],
+                       [("a", "b", "とても長い矢印の文字をここに書いておくと、箱の幅よりもずっと広くなる", "", ""), ("b", "c", "頼む", "adapter", "new")])
+    wide[0]["layers"] = wide[0]["layers"][:2]
+    ww, wd = world(wide)
+    q = next((p for p in pics(ww.html()) if p.name == "全体"), None) if ww.build(wd) == 0 else None
+    ok("領域: 文字の置き場所が領域の枠の上しか無ければ、番号にして下に書く", q and not q.words and len(q.dots) == 1 and not q.problems() and "とても長い矢印" in ww.html(), ww.err or (q.words, q.problems()))
     d2, files = eight()
     files.append(entry("db/tables/stock_items.sql"))
     d2["domains"][1]["paths"].append("db/tables/stock_items.sql")
@@ -1352,6 +2079,23 @@ def t_rule():
     ok("規約の外: 変えたものにも前からのものにも印が付く", bad == {"5": "変更", "6": "前から", "7": "前から"}, bad)
     ok("規約の外: 図の番号にも赤い縁が付く", {t.split(" ")[0] for p in pics(w.html()) for _, t, c in p.pills if "bad" in c} == {"5", "6", "7"} and "赤い縁 = 規約の外" in w.html())
     ok("規約の外: 件数を stderr に出す", "規約の外: 新規 0・変更 1・前から 2" in w.err, w.err)
+    # 名前も文字も同じ結合が 2 本。片方を黙って落とさない
+    x = copy.deepcopy(d)
+    node(x, "i4")["label"] = node(x, "i1")["label"]
+    edge(x, "i4", "i3").update(via="read", label=edge(x, "i1", "i3")["label"])
+    ok("規約の外: 同じ図の中の同じ見た目の結合は、1 本ずつ数える", w.build(x) == 0 and "規約の外: 新規 0・変更 1・前から 2" in w.err, w.err)
+    edge(x, "i4", "i3").update(change="mod", at=[node(d, "i4")["paths"][0] + "f0.ts"])
+    ok("規約の外: 領域・名前・種類・文字・change が全部同じでも、同じ図の中なら 1 本ずつ数える", w.build(x) == 0 and "規約の外: 新規 0・変更 2・前から 1" in w.err, w.err)
+    x = copy.deepcopy(d)
+    node(x, "m1")["label"] = node(x, "m2")["label"]
+    x["views"].append({"title": "逆向き", "nodes": [copy.deepcopy(node(x, i)) for i in ("m1", "m2")], "edges": [dict(edge(x, "m1", "m2"), **{"from": "m2", "to": "m1"})]})
+    ok("規約の外: 別の図にあって領域だけが違う結合は、別の結合に数える", w.build(x) == 0 and "規約の外: 新規 0・変更 1・前から 3" in w.err, w.err)
+    more = copy.deepcopy(edge(d, "m1", "m2"))
+    x = copy.deepcopy(d)
+    x["views"].append({"title": "詳細", "nodes": [copy.deepcopy(node(d, i)) for i in ("m1", "m2")], "edges": [more]})
+    ok("規約の外: 詳細の図に同じ結合をもう一度描いても、1 本と数える", w.build(x) == 0 and "規約の外: 新規 0・変更 1・前から 2" in w.err, w.err)
+    more.update(change="new", at=[node(d, "m1")["paths"][0] + "f0.ts"])
+    ok("規約の外: 詳細の図だけにある新規の結合は、同じ名前の前からの結合に紛れない", w.build(x) == 0 and "規約の外: 新規 1・変更 1・前から 2" in w.err, w.err)
     a = copy.deepcopy(d)
     edge(a, "m1", "m2")["allowed"] = "移行が終わるまで許す"
     w.build(a)
@@ -1372,6 +2116,77 @@ def t_rule():
     marked = [sorted(t.split(" ")[0] for _, t, c in p.pills if "bad" in c) for p in pics(b.html()) if p.pills]
     ok("規約の外: 領域どうしの関係の図にも、つながりの図と同じ印が付く", len(marked) == 2 and marked[0] == marked[1] == sorted(r[2][0] for r in table(b.html()) if "bad" in r[0]) and len(marked[0]) == 2, marked)
     refuse(w, d, "規約の外: 知らない語の forbids は rc=3", lambda x: x["domain_rule"].update(forbids=["port"]), "domain_rule.forbids[0]", "使えない")
+
+
+def registry(more=()):
+    """登録簿から 4 つの領域の中へ、規約が許す例外が出る"""
+    doms = ["sales", "stock", "bill", "ship"]
+    d, files = domain_base(["reg"] + doms, [("r", "reg", "uc", "登録簿", "mod", 2)] + [(x + l, x, l, "%s %s" % (x, l), "mod", 1) for x in doms for l in ("api", "uc")],
+                           [("r", x + "uc", "登録する", "internal", "new" if x == "ship" else "") for x in doms] + list(more))
+    d["layers"] = [x for x in d["layers"] if x["id"] in ("api", "uc")]
+    for x in doms:
+        edge(d, "r", x + "uc")["allowed"] = "登録簿だけは中を直接使う"
+    return d, files
+
+
+def t_allowed():
+    """例外の線"""
+    al = lambda p: [(pts, c) for pts, c in p.lines if "al" in c.split()]
+    fig = lambda w: next(p for p in pics(w.html()) if p.frames)
+    tags = lambda p: {b[2]: [t for t in b[4] if "例外" in t] for b in p.boxes if any("例外" in t for t in b[4])}
+    ends = lambda p: [[(a, b) for a, b in zip(x, x[1:])][0] for x, _ in al(p)]
+    # 同じ所から出て、同じ向きに進む線の組の数
+    shared = lambda p: sum(1 for i, (a, b) in enumerate(ends(p)) for c, _ in ends(p)[i + 1:] if a == c)
+    w, d = world(registry([("salesuc", "stockapi", "在庫を頼む", "adapter", "new"), ("billuc", "stockapi", "在庫を頼む", "adapter", "")]))
+    ok("例外の線: 描ける", w.build(d) == 0 and "名前が切れた" not in w.err, w.err)
+    keep(w, "allowed")
+    p = fig(w)
+    ok("例外の線: 細い灰色の実線で 4 本、行き先も 4 つ", len(al(p)) == 4 and len({p.target(x) for x, _ in al(p)}) == 4 and ".ed.al{stroke:var(--ext);stroke-width:1.2}" in w.html(), al(p))
+    ok("例外の線: 線の上に例外の番号が無く、ほかの番号は残る", {t.split(" ")[0] for _, t, _ in p.pills} == {"5", "6"}, p.pills)
+    ok("例外の線: 出どころの箱の札に番号が出る", tags(p) == {"登録簿": ["例外 1〜4"]}, tags(p))
+    ok("例外の線: 表には全部の行が、番号・新規・理由つきで残る", [(r[2][0], r[2][4], "例外: 登録簿だけは中を直接使う" in r[2][2]) for r in table(w.html())] == [("1", "前から", True), ("2", "前から", True), ("3", "前から", True), ("4", "新規", True), ("5", "新規", False), ("6", "前から", False)], table(w.html()))
+    ok("例外の線: 重なりが無い", not sum((x.problems() for x in pics(w.html())), []), sum((x.problems() for x in pics(w.html())), [])[:5])
+    ok("例外の線: 凡例に、使ったときだけ出る", "細い灰色 = 規約が許す例外" in w.html())
+    o = next(p for p in pics(w.html()) if p.name == "領域どうしの関係")
+    ok("例外の線: 関係の図では、全部が例外の組だけを細くし、番号は残す", len(al(o)) == 4 and {t.split(" ")[0] for _, t, _ in o.pills} == {"1", "2", "3", "4", "5", "6"}, (o.lines, o.pills))
+
+    two = copy.deepcopy(d)
+    edge(two, "r", "stockuc")["allowed"] = "移行が終わるまで許す"
+    w.build(two)
+    p, by = fig(w), {}
+    for x, c in al(p):
+        by.setdefault(c, []).append(x)
+    ok("例外の線: 理由が違えば束ねない", sorted(len(v) for v in by.values()) == [1, 3] and not p.problems() and len({x[0] for x in by[next(k for k, v in by.items() if len(v) == 1)]} & {x[0] for v in by.values() if len(v) == 3 for x in v}) == 0, (by, p.problems()[:4]))
+    ok("例外の線: 番号は、理由によらず箱の札にまとめる", tags(p) == {"登録簿": ["例外 1〜4"]}, tags(p))
+
+    mix = copy.deepcopy(d)
+    edge(mix, "r", "stockuc").pop("allowed")
+    ok("例外の線: 描ける（例外でないものと混ざる）", w.build(mix) == 0, w.err)
+    p = fig(w)
+    ok("例外の線: 例外でない internal は、二重線のまま番号つきで、札は続かない番号を・でつなぐ", tags(p) == {"登録簿": ["例外 1・3・4"]} and [c for _, t, c in p.pills if t.startswith("2")] == ["p-old bad"] and len(al(p)) == 3 and [r[1] for r in table(w.html())][1] == "double" and 'class="core"' in w.html(), (tags(p), p.pills))
+    ok("例外の線: 例外でないものと混ざっても、重なりが無い", not p.problems(), p.problems()[:5])
+    pair = copy.deepcopy(d)
+    pair["views"][0]["edges"].insert(1, {"from": "r", "to": "salesapi", "label": "頼む", "via": "adapter"})
+    w.build(pair)
+    o = next(p for p in pics(w.html()) if p.name == "領域どうしの関係")
+    ok("例外の線: 関係の図では、例外でないものが混ざる組は細くしない", len(al(o)) == 3 and any(t.startswith("1・2") for _, t, _ in o.pills), (o.lines, o.pills))
+
+    many = [("salesuc", "stockapi"), ("billuc", "stockapi"), ("shipuc", "billapi"), ("salesuc", "billapi")]
+    miss = []
+    for n in range(len(many) + 1):
+        x, xd = world(registry([(a, b, "頼む", "adapter", "new") for a, b in many[:n]]))
+        if x.build(xd) or fig(x).problems():
+            miss.append((n, x.err))
+    ok("例外の線: ほかの結合が 0〜4 本あっても描ける", not miss, miss)
+    full = copy.deepcopy(d)
+    full["views"][0]["edges"] += [dict(edge(d, "r", x + "uc"), to=x + "api") for x in ("sales", "stock", "bill", "ship")]
+    ok("例外の線: 例外が 8 本でも描け、同じ理由の線は道を分け合う", w.build(full) == 0 and not fig(w).problems() and shared(fig(w)) > 0, (w.err, shared(fig(w)), fig(w).problems()[:3]))
+    for i, e in enumerate(x for x in full["views"][0]["edges"] if x.get("allowed")):
+        e["allowed"] = "理由 %d" % i
+    ok("例外の線: 8 本の理由がどれも違えば、道を分け合わない", w.build(full) == 0 and not fig(w).problems() and shared(fig(w)) == 0, (w.err, shared(fig(w)), fig(w).problems()[:3]))
+    b, bd = world(busy())
+    edge(bd, "u4", "m1")["allowed"] = "引き取りの決まりだけは共有する"
+    ok("例外の線: 込み入った図に混ざっても描ける", b.build(bd) == 0 and tags(fig(b)) == {"引き取りを手配する": ["例外 5"]} and not fig(b).problems(), b.err or (tags(fig(b)), fig(b).problems()[:4]))
 
 
 def t_busy():
@@ -1645,6 +2460,8 @@ def section(text, head):
     return "\n".join(out)
 
 
+CANON = "shared/skills/design/reference/state-transitions.md"
+FRONT = "shared/skills/create-pr/reference/pr-visual-frontend.md"
 GUIDE = "shared/skills/create-pr/reference/pr-visual.md"
 
 
@@ -1659,6 +2476,21 @@ def t_guide():
     w.planned("--state-file", "src/sales/domain/import-status.ts")
     ok("正典: データの見本がそのまま描ける", sample and w.build(sample) == 0, w.err)
     cmds = re.findall(r"^python3 <skill>/scripts/pr_visual\.py (\w+) .*$", g, re.M)
+    f = read(FRONT)
+    block = re.findall(r"```json\n(.*?)```", f, re.S)
+    sample = json.loads(block[0]) if block else {}
+    w = World([entry("web/pages/orders/OrderPage.tsx"), entry("web/pages/orders/toRows.ts"), entry("web/features/stock/components/StockBadge.tsx", "added"), entry("web/features/stock/useStock.ts", "added"),
+               entry("web/features/stock/api/getStock.ts", "added"), entry("web/features/stock/format.ts", "added"), entry("web/components/Badge.tsx"), entry("web/tests/OrderPage.test.tsx")])
+    w.planned()
+    ok("正典: 画面の見本がそのまま描ける", sample and w.build(sample) == 0 and "名前が切れた" not in w.err and "図に入れていないファイル 1 件" in w.html(), w.err)
+    ok("正典: 画面の見本は重ならず、表示と操作の 2 枚が出る", sample and not sum((p.problems() for p in pics(w.html())), []) and "<h3>表示: " in w.html() and "<h3>操作: " in w.html())
+    ok("正典: 画面の層の名前と並びが決めたとおり", re.findall(r"^\| (表示|操作) \| ([^|]+?) \|", section(f, "## 層"), re.M) == [("表示", "ルート"), ("表示", "ページ"), ("表示", "ドメイン側のコンポーネント"), ("表示", "共通コンポーネント"), ("操作", "操作"), ("操作", "hook"), ("操作", "API アクセス")], section(f, "## 層")[:400])
+    for head, words in (("## 層", ["`web/**/use*`", "規約はディレクトリの割り当てに使う"]), ("## 領域", ["業務の機能ごと", "共通", "最も多く使う機能", "画面の名前が指す機能", "`domain_basis`"]), ("## 変換・定数・型のファイル", ["持つ側の箱", "件数"]),
+                        ("## またぐ結合", ["`adapter`", "`internal`", "`shared`", "`place` の箱のファイル"]), ("## 図の出し方", ["表示だけ", "操作だけ", "`omitted.show`", "`omitted.act`", "サーバーの図を 3 枚目から"])):
+        s = section(f, head)
+        ok("正典: 画面の「%s」に要る決まりがある" % head.strip("# "), s and all(x in s for x in words), [x for x in words if x not in s])
+    first = section(g, "## 層の決め方")
+    ok("正典: 画面の PR は、規約の層より先に、画面の手順へ回す", 0 < first.find("`./pr-visual-frontend.md`") < first.find("1. repo の規約") and "画面の repo なら「画面" not in g, first[:300])
     ok("正典: 3 つのコマンドの形がある", set(cmds) == {"facts", "build", "publish"}, cmds)
     for line in re.findall(r"^python3 <skill>/scripts/pr_visual\.py .*$", g, re.M):
         line = line.split(" #")[0]
@@ -1672,10 +2504,10 @@ def t_guide():
     line = {"solid": "実線", "dash": "破線", "dot": "点線", "double": "二重線"}
     ok("正典: 結合の種類の表が、図に出る語・線と同じ", rows == {k: (SHORT[k], VIA_WORDS[k], line[SHAPE[k]]) for k in SHORT}, rows)
     for head, words in (
-            ("## 手順", ["mktemp -d tmp/pr-visual/", "git show <SHA>:<パス>", "作業ツリーのファイルは読まない", "10 分", "sha256", "--require-marker", "changes_from_plan"]),
-            ("## 計画の選び方", ["`matched`", "`plan`", "`plans`", "`diff`", "`--plan` なしで `facts`"]), ("### topic の PR の計画の集め方", ["--state merged", "リポジトリが同じ", "同じ worktree", "worktree が空", "`source_note`"]),
+            ("## 手順", ["mktemp -d tmp/pr-visual/", "git show <SHA>:<パス>", "作業ツリーのファイルは読まない", "10 分", "sha256", "--require-marker", "changes_from_plan", "`## 状態の移り変わり`", "`plan_table`"]),
+            ("## 計画の選び方", ["`tmp/plan.archived-*.md`", "`tmp/plan.md` が当たらないときだけ", "名前の日時が最も新しい 1 つ", "`tmp/fix-plan*.md` は入れない", "写しの名前は書かない", "`matched`", "`plan`", "`plans`", "`diff`", "`--plan` なしで `facts`"]), ("### topic の PR の計画の集め方", ["tmp/plan.archived-*.md", "--state merged", "リポジトリが同じ", "同じ worktree", "worktree が空", "`source_note`"]),
             ("## 層の決め方", ["repo の規約（`CLAUDE.md`・`AGENTS.md`・`docs/` の設計の文書）が層を名付けている", "4 つをそろえるために足さない", "`layer_basis`", "`infrastructure`・`infra`・`persistence`・`adapters`"]), ("## 領域の決め方", ["repo の規約か検査の設定が、領域の一覧かディレクトリの分け方を書いている", "`domains` を書かない", "`shared`", "`adapter_name`"]),
-            ("## またぐ結合の拾い方", ["依存する側 → される側", "Event は、受け取る側が依存する側", "規約が例外として許す結合は、`allowed` に理由を書く"]), ("## 状態と順番の図を出す条件", ["問い 1", "問い 2", "`omitted`"]), ("## 大きな PR", ["12 箱", "lockfile"]),
+            ("## またぐ結合の拾い方", ["依存する側 → される側", "Event は、受け取る側が依存する側", "規約が例外として許す結合は、`allowed` に理由を書く"]), ("## 状態と順番の図を出す条件", ["問い 1", "問い 2", "`omitted`", "`../../design/reference/state-transitions.md`"]), ("## 大きな PR", ["12 箱", "lockfile"]),
             ("## スタックの PR", ["`flow.json`", "`other`", "gh stack view --json", "`--visual`"]), ("## 作らない場合", ["文言・依存の版・設定値だけ", "`--visual`"]), ("## 載せ直す場合", ["テストの追加", "守る順番"]), ("## 書かないもの", ["社内の固有名", "オーナーの許可を取って削除する"]),
             ("## 終了コード", ["| 3 |", "| 4 |", "| 6 |", "| 7 |"])):
         s = section(g, head)
@@ -1713,6 +2545,8 @@ def t_wiring():
     ok("create-pr: どの終了コードでも Phase 7 へ進む", "どの終了コードでも Phase 7 へ進む" in s66)
     ok("create-pr: 6.6 は gh pr create の後・7 の前", c and c.index("gh pr create \\") < c.index("### Phase 6.5") < c.index("### Phase 6.6") < c.index("### Phase 7"))
     ok("create-pr: 報告に、図解の URL・理由・やり直しの 1 行がある", "図解" in s8 and "/create-pr --visual <PR の URL>" in s8)
+    told = next((x for x in s8.split("\n") if x.startswith("- 図解（Phase 6.6）")), "")
+    ok("create-pr: 報告に、計画の表との食い違いの行も入れる（スクリプトが出す語と同じ）", "「計画の表と違う」" in told and "計画の表と違う — " in read("shared/skills/create-pr/scripts/pr_visual.py"), told)
     ok("create-pr: 単独の PR の図を本文に入れない", "本文に図を入れない。図解は Phase 6.6" in c and "`./reference/pr-description-template.md` の「全体像ブロック」の形で図を入れる" not in c)
     ok("create-pr: 条件付きで読む表に正典がある", re.search(r"^\| `\./reference/pr-visual\.md` \|.*Phase 6\.6.*--visual", c, re.M) is not None)
     t = read("shared/skills/stack-pr-submit/SKILL.md")
@@ -1721,9 +2555,29 @@ def t_wiring():
     ok("stack-pr-submit: 5.6 が新しい PR だけを対象に、正典の手順を行う", "../create-pr/reference/pr-visual.md" in s56 and "新しく作った PR" in s56 and "--require-marker" in s56)
     ok("stack-pr-submit: 1 本の失敗で止めない", "次のレイヤーへ進む" in s56 and "共通の流れ" in s56 and "flow.json" in s56)
     ok("stack-pr-submit: 報告に図解がある", "図解" in s6 and "--visual" in s6)
+    ok("stack-pr-submit: 報告に、図解の警告と、計画の表との食い違いの行も入れる", any("「警告:」" in x and "「計画の表と違う」" in x and "図解" in x for x in s6.split("\n")) and "警告: " in read("shared/skills/create-pr/scripts/pr_visual.py"))
     ok("配線: 2 つの skill が、rc=7 の次の行動を手順書の表に任せる", all("rc=7 の理由と次の行動" in x for x in (c, t)))
     i = section(read("shared/skills/implement/SKILL.md"), "### Phase 7")
     ok("implement: 構造が変わった修正の後の載せ直しを案内する", "/create-pr --visual" in i and "載せ直す場合" in i)
+    over = section(read("shared/skills/design/reference/phase-details.md"), "## フェーズ 1.5")
+    ok("design: 計画の上書きは、写しを残してから行う", "knowledge.py snapshot ./tmp/plan.md" in over and "破棄" not in over, over)
+    ok("design: 書いてよい物の例外に、上書きの前の写しがある", "`./tmp/plan.archived-*.md`" in read("shared/skills/design/SKILL.md").split("## 補助ドキュメントへの参照")[0])
+    canon = read(CANON)
+    head = lambda t: re.findall(r"^\| 番号 \| どこから \|.*\|$", t, re.M)
+    first = [x.strip() for x in (head(canon) or [""])[0].strip("|").split("|")]
+    ok("状態の表: 正典の列の並びが、ひな形と、図の下の表に合う", len(first) == 9 and set(head(canon)) == set(head(read("shared/skills/design/reference/plan-template.md"))) and len(set(head(canon))) == 1
+       and '"%s"' % '", "'.join(first[:8]) in read("shared/skills/create-pr/scripts/pr_visual_draw.py"), first)
+    for h, words in (("## いつ書くか", ["同じ 1 件が、時間とともに決まった値の間を移る欄があるか", "2 つとも「はい」"]), ("## 表", ["手動", "自動（時刻）", "自動（出来事）", "（無い）", "（消える）", "どの値でも"]),
+                     ("## 抜けの点検", ["終わりでよいか", "失敗・取り消し・時間切れ", "終わりに届くか", "届かない値"]), ("## 欠けの重さ", ["Warning", "`Fix Plan`", "`fix-plan.md`"])):
+        ok("状態の表: 正典の「%s」に要る決まりがある" % h.strip("# "), all(x in section(canon, h) for x in words), [x for x in words if x not in section(canon, h)])
+    for rel, ref in (("design/SKILL.md", "./reference/state-transitions.md"), ("design/reference/phase-details.md", "./state-transitions.md"), ("design/reference/plan-template.md", "state-transitions.md"),
+                     ("review-plan/SKILL.md", "../design/reference/state-transitions.md"), ("state-machine/SKILL.md", "../design/reference/state-transitions.md"), ("create-pr/reference/pr-visual.md", "../../design/reference/state-transitions.md")):
+        text = read("shared/skills/" + rel)
+        ok("状態の表: %s が正典を指し、列の並びを写していない" % rel, "`%s`" % ref in text and (rel.endswith("plan-template.md") or not head(text)), rel)
+    r = next((x for x in read("shared/skills/review-plan/SKILL.md").split("\n") if x.startswith("- [ ] **状態の移り変わり**")), "")
+    ok("状態の表: review-plan は、修正計画に当てない", "修正計画には当てない" in r and "`Fix Plan`" in r and "`fix-plan.md`" in r, r)
+    sm = read("shared/skills/state-machine/SKILL.md")
+    ok("状態の表: /state-machine は後付けの入口で、自動では起動しない", "disable-model-invocation: true" in sm.split("---")[1] and "後付け" in sm and "/plan-lgtm" in sm and "┌" not in sm and "Phase" not in sm, sm[:300])
     # 行番号の参照が、指す行の中身と合っているか（ずれても何も失敗しないため）
     lines = c.split("\n")
     for rel, word in (("shared/skills/series-run/SKILL.md", "`Skill` ツールで呼べない"), ("shared/skills/series-run/reference/stage-type.md", "gh pr create")):
@@ -1744,7 +2598,7 @@ def t_terms():
     ok("用語: できた HTML に直す前の語が無く、直した語がある", w.html() and not [x for x in old if x in w.html()] and all(x in w.html() for x in ("Adapter", "Event", "インターフェース", "テーブル", "外部キー")))
 
 
-TESTS = [t_facts, t_five, t_diff, t_big, t_secret, t_noplan, t_escape, t_colors, t_flow, t_letters, t_layers, t_states, t_sequence, t_domains, t_cross, t_change, t_rule, t_busy, t_stack,
+TESTS = [t_facts, t_five, t_diff, t_big, t_secret, t_noplan, t_escape, t_colors, t_flow, t_kinsoku, t_letters, t_cut, t_layers, t_front, t_globs, t_groups, t_states, t_frames, t_fans, t_swaps, t_transitions, t_sequence, t_domains, t_cross, t_change, t_rule, t_allowed, t_busy, t_stack,
          t_publish, t_seen, t_stale, t_fail, t_marker, t_guide, t_template, t_wiring, t_terms]
 for t in TESTS:
     if ONLY in t.__doc__:
