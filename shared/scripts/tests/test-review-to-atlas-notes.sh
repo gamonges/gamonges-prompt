@@ -831,10 +831,20 @@ data という名前は規約の命名に合わない。
 **当たる行**: `src/foo.ts:L30-38`・`src/bar.ts:L5-13`
 
 ログの文言まで同じ 9 行がある。共有の関数に寄せる案。
+
+### M-3. 固定の版に無い項目を読む (要確認)
+**エージェント**: codex(gpt-6.2-sol) | **確信度**: High | **カテゴリ**: correctness
+**ファイル**: `src/foo.ts:L25`
+**根拠**: `G-behavior`
+**期待の出どころ**: `@example/contract@1.2.3` の `Foo.bar`（手元で開けない: 手元は 1.4.0）
+**壊れる行**: `src/foo.ts:L25`
+**確かめ方**: 1.2.3 の型定義に `Foo.bar` が無ければ正しい
+
+固定した版の型に無い項目を読むので undefined になる。
 EOF
     run_script "$R" --pr 38 --atlas-notes "$WORK/atlas-notes"
     assert_eq "T-R20 exit 0" "0" "$(rc)"
-    assert_eq "T-R20 add は 3 回" "3" "$(add_count)"
+    assert_eq "T-R20 add は 4 回" "4" "$(add_count)"
     out_s="$(add_opt 1 body)"
     assert_contains "T-R20 C-1 の body に詳細の段落" "$out_s" "user が見つからないと null を返し"
     assert_contains "T-R20 C-1 の body に根拠" "$out_s" '根拠: `G-behavior`'
@@ -852,6 +862,12 @@ EOF
     assert_contains "T-R20 M-2 の body に当たる行" "$out_s" '当たる行: `src/foo.ts:L30-38`・`src/bar.ts:L5-13`'
     assert_not_contains "T-R20 M-2 の body に欄の太字を残さない" "$out_s" "**当たる行**"
     assert_eq "T-R20 M-2 の位置は **ファイル** の行（当たる行の参照で動かない）" "20" "$(add_opt 3 start-line)"
+    # (要確認) の指摘は **確かめ方** の欄を持つ。欄と知らないと、確かめ方が説明の段落を押し出す
+    out_s="$(add_opt 4 body)"
+    assert_contains "T-R20 M-3 の body に (要確認) の札" "$out_s" "固定の版に無い項目を読む (要確認)"
+    assert_contains "T-R20 M-3 の body に詳細の段落" "$out_s" "固定した版の型に無い項目を読むので undefined になる"
+    assert_contains "T-R20 M-3 の body に確かめ方" "$out_s" '確かめ方: 1.2.3 の型定義に `Foo.bar` が無ければ正しい'
+    assert_not_contains "T-R20 M-3 の body に欄の太字を残さない" "$out_s" "**確かめ方**"
 
     # T-R21: 評価の入口（/review --eval）のレポートは **PR #N** の行の代わりに **評価** の行を持つ。atlas に流さないので止まる
     R="$(make_repo r21)"; set_pr "$(head_of "$R")"; set_list; reset_calls

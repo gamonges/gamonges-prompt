@@ -14,8 +14,8 @@
 # 実行が今回の実行の後で終わりうるが、別のパスにしか書かないので今回の結果を上書きしない。
 # --out の形: {"status","mode","model","elapsed_sec","reason","dropped","result"}。status は ok / skipped /
 # unavailable / usage。result と dropped（形の不正で除いた findings の件数）は ok のときだけ値を持ち、
-# 他は null。companion が成功で終わったのに出力が JSON でない・形が不正なとき、および除いた指摘が
-# あるときは、生の出力を <--out>.raw.txt に残す。
+# 他は null。companion が成功で終わったのに出力が JSON でない・形が不正なとき、review の応答に
+# parseError があるとき、および除いた指摘があるときは、生の出力を <--out>.raw.txt に残す。
 # prompt の ok では result が {"text": <本文の全文>}、dropped が 0（指摘を数えないので、運用ログの findings は
 # null）。本文は JSON として解釈しない。本文が空（空白だけ）なら unavailable。
 # review・plan・prompt の --out は、--out を読み取れればどの終了でも（引数不正を含む）、終わる時に 1 回だけ
@@ -332,6 +332,11 @@ verdict="$("$NODE" -e '
     const stdout = fs.readFileSync(outF, "utf8");
     const stderr = fs.readFileSync(errF, "utf8").trim();
     const fail = (r) => { process.stdout.write(String(r).slice(0, 2000)); process.exit(10); };
+    // 応答の本文は stdout の rawOutput にある。理由は fail で切られるので、置き場所を先頭に書く
+    const failParse = (pe) => {
+        fs.writeFileSync(rawF, stdout);
+        fail("parseError（生の出力は --out と同じ場所の .raw.txt）: " + pe + (stderr ? " / " + stderr : ""));
+    };
     // 写し方（codex-reviewer.md）が使う項目を、companion の review-output.schema.json と同じ基準で見る。
     // plan モードはスキーマを API に渡さずプロンプトで形を指定するだけなので、ここが唯一の検査になる
     const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -351,7 +356,8 @@ verdict="$("$NODE" -e '
         if (rc !== 0) {
             let pe = null;
             try { pe = JSON.parse(stdout).parseError; } catch (e) {}
-            fail(stderr || (pe && "parseError: " + pe) || "companion が rc=" + rc + " で終わった");
+            if (pe) failParse(pe);
+            fail(stderr || "companion が rc=" + rc + " で終わった");
         }
         // exit 0 でも stdout の前に警告行が付くなどで JSON でないことがある。原因を追えるよう生の出力を残す
         let o;
@@ -360,7 +366,7 @@ verdict="$("$NODE" -e '
             const err = stderr.split("\n")[0];
             fail("companion の出力が JSON でない（生の出力は --out と同じ場所の .raw.txt）" + (err ? ": " + err : ""));
         }
-        if (o.parseError) fail("parseError: " + o.parseError);
+        if (o.parseError) failParse(o.parseError);
         if (!valid(o.result)) {
             fs.writeFileSync(rawF, stdout);
             fail("result の形が不正（verdict・findings の項目）");

@@ -152,12 +152,16 @@ if (sub === "adversarial-review") {
         && argv.slice(8).join(" ").trim() !== "";
     if (!ok) bad();
     const base = { review: "Adversarial Review", target: {}, threadId: "th", context: {}, codex: {}, rawOutput: "", reasoningSummary: null };
+    const unparsed = { result: null, rawOutput: "発行処理では、JSON でない文章を返した", parseError: "stream disconnected before completion: boom" };
     switch (mode) {
         case "ok": print({ ...base, result, parseError: null }); process.exit(0);
         case "slow": await sleep(3000); print({ ...base, result: { ...result, summary: "slow" }, parseError: null }); process.exit(0);
         case "badfinding": print({ ...base, result: { ...result, findings: [findings[0], {}] }, parseError: null }); process.exit(0);
         case "badshape": print({ ...base, result: { ...result, findings: "none" }, parseError: null }); process.exit(0);
-        case "parseerror": print({ ...base, result: null, parseError: "stream disconnected before completion: boom" }); process.exit(0);
+        // rawOutput は実物と同じく、JSON でない応答の本文を持つ
+        case "parseerror": print({ ...base, ...unparsed }); process.exit(0);
+        case "parseerror_rc": print({ ...base, ...unparsed }); process.exit(1);
+        case "parseerror_rc_stderr": process.stderr.write("codex warned: " + "x".repeat(3000) + "\n"); print({ ...base, ...unparsed }); process.exit(1);
         case "noresult": print({ ...base, parseError: null }); process.exit(0);
         case "fail": process.stderr.write("codex exploded: rate limited\n"); process.exit(1);
         case "special": process.stderr.write('a "q" b\\c\nline2\n'); process.exit(1);
@@ -229,6 +233,23 @@ FAKE_MODE=parseerror cr review --base main --out "$OUT"
 assert_rc "T2 exit 0 でも parseError なら rc=3" 3 "$RC"
 assert_eq "T2 status:unavailable" unavailable "$(jget "$OUT" o.status)"
 assert_has "T2 reason に parseError の文言" "$(jget "$OUT" o.reason)" "stream disconnected before completion"
+assert_match "T2 reason の先頭に生の出力の置き場所" "$(jget "$OUT" o.reason)" '^parseError（生の出力は --out と同じ場所の \.raw\.txt）'
+assert_has "T2 応答の本文を <out>.raw.txt に残す" "$(cat "$OUT.raw.txt" 2>/dev/null)" "発行処理では、JSON でない文章を返した"
+
+# companion が rc≠0 で終わったときの parseError。理由は 2000 字で切られるので、長い stderr でも置き場所が残ること
+new_case T2b
+FAKE_MODE=parseerror_rc cr review --base main --out "$OUT"
+assert_rc "T2b exit 1 の parseError も rc=3" 3 "$RC"
+assert_match "T2b reason の先頭に生の出力の置き場所" "$(jget "$OUT" o.reason)" '^parseError（生の出力は --out と同じ場所の \.raw\.txt）'
+assert_has "T2b reason に parseError の文言" "$(jget "$OUT" o.reason)" "stream disconnected before completion"
+assert_has "T2b 応答の本文を <out>.raw.txt に残す" "$(cat "$OUT.raw.txt" 2>/dev/null)" "発行処理では、JSON でない文章を返した"
+
+new_case T2c
+FAKE_MODE=parseerror_rc_stderr cr review --base main --out "$OUT"
+assert_rc "T2c 長い stderr でも rc=3" 3 "$RC"
+assert_match "T2c 長い stderr があっても先頭に生の出力の置き場所" "$(jget "$OUT" o.reason)" '^parseError（生の出力は --out と同じ場所の \.raw\.txt）'
+assert_has "T2c reason に stderr" "$(jget "$OUT" o.reason)" "codex warned: xxx"
+assert_has "T2c 応答の本文を <out>.raw.txt に残す" "$(cat "$OUT.raw.txt" 2>/dev/null)" "発行処理では、JSON でない文章を返した"
 
 new_case T3
 FAKE_MODE=noresult cr review --base main --out "$OUT"
@@ -239,6 +260,7 @@ new_case T4
 FAKE_MODE=fail cr review --base main --out "$OUT"
 assert_rc "T4 companion exit 1 は rc=3" 3 "$RC"
 assert_has "T4 reason に stderr の文言" "$(jget "$OUT" o.reason)" "codex exploded: rate limited"
+assert_true "T4 parseError でない失敗では .raw.txt を作らない" "作られている" test ! -e "$OUT.raw.txt"
 
 new_case T5
 FAKE_SETUP=notready cr review --base main --out "$OUT"

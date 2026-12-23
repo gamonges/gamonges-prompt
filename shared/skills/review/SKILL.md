@@ -80,7 +80,7 @@ status: stable
    - **カテゴリ**: correctness | security | performance | design | naming | accessibility | testing | consistency
    - **ファイル**: `src/full/path/to/file.tsx:L42-50`
    - **根拠**: `<正本の path>:L<n>` ／ `<lint・arch spec の規則 ID>` ／ `<汎用の規則 ID（G-behavior 等）>` ／ `<観点ファイルの path>:L<n>`（オーナー固有の観点）（`review-core.md` の 4。示せなければ空のまま書く）
-   - **期待の出どころ**: `<呼び出し元・仕様・テストの path>:L<n>`（根拠が汎用の規則 ID のときだけ）
+   - **期待の出どころ**: `<呼び出し元・仕様・テストの path>:L<n>`（根拠が汎用の規則 ID のときだけ。名指しできるが手元で開けない資料なら、`review-core.md` の 4 の `(要確認)` の形で名前と理由を書き、`**確かめ方**:` の行を足す）
    - **壊れる行**: `<path>:L<n>`（根拠が汎用の規則 ID のときだけ）
    - **当たる行**: `<path>:L<n>`（根拠が観点ファイルの観点のときだけ。重複・統一なら対になる箇所も）
    - **該当箇所**: 具体的なコードや説明
@@ -108,7 +108,7 @@ status: stable
 
 ### 読んだ正本
 
-- `<path>`（全文 / 読んだ範囲）
+- `<渡されたパスのまま。1 本 1 行>`（全文 / <読んだ範囲と理由> / 読んでいない: <理由>）
 - 機械の決まり: 読んだ設定・workflow・スクリプト・spec のパスと、当たった arch spec の状態（`review-core.md` の 8 の表のどれか）。観点ファイルが無ければ「従来の CI exclusion rule」
 
 ### ✅ Good Points
@@ -489,7 +489,7 @@ backend-reviewer / database-reviewer 起動時に渡すチェックリスト（�
   - `tmp/review/_static-scan.md` があれば読む旨。ヒットは「has-many を上限なしで読む箇所」などの候補で、1 件ごとの入口から呼ぶかは呼び出し元をたどって判断する旨（機械の検出は形の観点の材料で、代わりではない）
 - Subagent Output Template
 - 終端の目印 `<!-- review-end: N -->`（上の段落。観点ごと・起動ごとに値を決める）
-- **正本のパスの一覧**（Phase 1.8 と上の 2 で決めたもの。中身は inline せず、パスだけを渡して実行役に読ませる。無ければ「なし」）: すべて全文を読み、観点に関わらないことを理由に読み飛ばさない旨。Phase 1.8 の 3 で選んだ正本には、選んだ理由の 1 行を添える。3 が `選び方なし` のときは、その旨と「入口の正本から差分に当たるものを選んで読む」を添える
+- **正本のパスの一覧**（Phase 1.8 と上の 2 で決めたもの。中身は inline せず、パスだけを渡して実行役に読ませる。無ければ「なし」）: すべて全文を読み、観点に関わらないことを理由に読み飛ばさない旨。Phase 1.8 の 3 で選んだ正本には、選んだ理由の 1 行を添える。3 が `選び方なし` のときは、その旨と「入口の正本から差分に当たるものを選んで読む」を添える。**起動の前に、渡す一覧を `$out_dir/_canon.tsv` に `<観点名><TAB><パス>` の 1 行 1 本で書く**（全観点ぶん。観点名は、結果のファイル名 `<観点名>-review.md` と同じ綴りにする。「なし」の観点は書かない。全観点が「なし」でも空のファイルを作る）。Phase 4 が、読まれなかった正本をこの一覧と照らして数える
 - **共通の reference の絶対パス**: 実行中の review skill の base directory を基点に `./reference/review-core.md` を解決したもの（`typescript-types` と同じ解決。判定の重さ・根拠・判断事項・正本と機械の決まりの扱いはこれに従う旨）
 - **観点ファイルのパス**（Phase 1.8 で見つけたもの。無ければ「なし」）: `## 機械で止まる決まり` を `review-core.md` の 8 で扱い、`## 観点` のオーナー固有の観点のうち自分の観点に関わるものだけを当て、当てて見つけた指摘は根拠にその観点の行と `**当たる行**:` を書く旨（`review-core.md` の 4 の (iv)）
 - **CI exclusion rule**: 「`review-core.md` の 8 に従う」（観点ファイルに `## 機械で止まる決まり` が無いときは、同節の末尾の従来の規則: CI で検出される問題（型エラー、lint 違反、テスト失敗）は指摘しない）
@@ -525,11 +525,12 @@ Codex は再起動の対象にしない（失敗は `--out` の `status` で返�
 
 - 最初に Codex を待ち合わせる: 前景の Bash で `~/.claude/scripts/codex-run.sh wait --out <out> --timeout-sec 570`（起動に使った `<out>`） を呼び（Bash ツールの `timeout` は `600000`）、`./reference/codex-reviewer.md` の「待ちが切れたとき」「結果の扱い」「写し方」に従って Codex の指摘を他のレビュアーの指摘と並べてから、以下の重複統合に進む
 - 完了と判定した観点の `./tmp/review/{agent}-review.md` を 1 本ずつ Read する（未実施の観点はファイルを作らないので読まず、`**観点の状態**:` に載せる）
-- Merge identical issues into one finding, listing all agreeing agents: `[frontend・code-quality]`
+- Merge identical issues into one finding, listing all agreeing agents: `[frontend・code-quality]`。根拠の欄（`**根拠**:`・`**期待の出どころ**:`・`**壊れる行**:`・`**確かめ方**:`・`**当たる行**:`）は 1 組として、次の順で取る側を決める（本文を採らない側だけが、正本の根拠や出どころを持つことがあるため）。(1) `review-core.md` の 4 の条件（`(要確認)` の例外を除く）を満たす側。両方満たすなら、根拠が正本の行・機械の規則 ID・観点の行の側、それも同じなら本文を採る側 (2) どちらも満たさなければ、出どころが `path:L` の側、出どころの名前を書いた側、本文を採る側の順
 - Use **カテゴリタグ** for mechanical matching during deduplication
 - **集約段でのフィルタリング**: finding は捨てずに全件保持する。重さは `./reference/review-core.md` の 3 の適用の順（根拠の確認 → 重さ → 確信度）で決め、確信度は重さを下げない（並べ順と `(Low confidence)` の札だけ）。各区分の中では確信度の低いものを下に置く。根拠の確認は全件が集まった後の「根拠の確認と重さの確定」の段で 1 件ずつ当てる
 - **判断事項**: 観点の実行役の `### 👤 判断事項` と Phase 2 の判断事項の候補を突き合わせ、同じものを 1 件にまとめて、メインが `J-1` から番号を振る（種類と 4 点は `review-core.md` の 5）。判定と判断事項は別の節に置き、1 件にまとめない
 - **読んだ正本**: 観点ごとの `### 読んだ正本` を `*-review.md` に残す（unified.md には写さない。根拠の行が読んだ正本を指しているかの確認に使う）
+- **正本の読み残し**: 全観点の結果が決まった後に 1 回、`python3 "<この skill の base directory>/scripts/canon_gap.py" --dir tmp/review`（`--eval` では `--dir tmp/review-eval`）を流す（base directory のパスには空白が入りうるので引用する。別の Bash 呼び出しでは `$out_dir` が残らないので、値で書く）。選んだ観点が 0 本の回は流さず、何も足さない（`選択なし` だけにする）。1 行目を、ヘッダの `**観点の状態**:` の行の末尾に ` ／ ` でつないでそのまま足す（「なし」「対象なし」でも足す。照合しなかった回と区別するため）。2 行目以降の内訳があれば、サマリーの末尾に `### 正本の読み残し` として写す。rc が 0 以外なら `正本の読み残し: 確かめられず（canon_gap.py が rc=N）` と書いて続ける。読み残しを理由に観点を再起動しない（時間が倍になるため）
 
 #### 2. Generate unified report
 
@@ -566,7 +567,7 @@ Provide the following to the user:
 
 1. **変更サマリ** — 修正の目的（1-2文）、アプローチ要点（2-3項目）、設計判断（該当時のみ）
 2. **👤 判断事項** — 全件。種類と根拠（`path:L`）の 1 行ずつ。0 件なら「判断事項なし（0 件）」
-3. **指摘サマリ** — Critical / Minor / Info 件数（根拠なしで Info に移した件数も）、優先対応項目
+3. **指摘サマリ** — Critical / Minor / Info 件数（根拠なしで Info に移した件数・`(要確認)` で残した件数も）、優先対応項目
    - `**Codex レビュー**:` の状態行（`./reference/codex-reviewer.md` の「記録の文言」。unified.md のヘッダと同じ文言）
    - `**観点の状態**:` の行（unified.md のヘッダと同じ文言）
    - `**Critical の再現**:` の行（unified.md のヘッダと同じ文言。元の worktree を変えた・撤去できなかった worktree があれば、その旨も）
@@ -597,9 +598,13 @@ Phase 4 の集約結果が以下のいずれかに該当する場合、追加の
 
 Phase 5 の edge の統合の後、Phase 5.5 の前に 1 回だけ行う（Phase 5 を行わない回は Phase 4 で unified.md を書いた直後）。全件（観点の実行役・Codex・Phase 5 の edge）が集まった後で、unified.md の Critical・Minor を 1 件ずつ `./reference/review-core.md` の 3 の適用の順で確かめ、結果で同じ unified.md を書き直す（Info への移動・重さの付け直し・番号の振り直し）。
 
+0. 期待の出どころに「手元で開けない」と書いてある項目と、根拠が汎用の規則 ID か空で、`**期待の出どころ**:` に `path:L` が無く、開くものの名前（`<パッケージ>@<版>`・他の repo のファイル・URL など）が欄か本文にある項目（Codex・edge に多い）は、**ほかの欄が埋まっているかによらず**、先にメインが名指しされた版・ファイルを開く（head の git・版が一致する依存・`gh` の読み取り。実行役に開けなくてもメインには開けることがあるため）:
+   - 開けて、指摘どおり: 出どころを `path:L`（他の repo は `<owner>/<repo>` と `path:L`）に書き換え、`（手元で開けない: …）` と `**確かめ方**:` の行を消して 1 へ進む
+   - 開けて、違う: 反証を 1 行足して Info に移す（1〜3 は当てない）
+   - 開けない: `review-core.md` の 4 の「手元で開けない出どころ」の 4 つの条件を見る。欠けた欄と、空の `**根拠**:`（一覧にある汎用の規則 ID だけ）はメインが補ってよい（`**出所**: 根拠はメインが補った` を足す）。根拠が汎用の規則 ID で、4 つをすべて満たせば元の重さで残して `(要確認)` の札を付け、1 のうち書き方・設計の好みの条件だけを当てる（2・3 は当てない）。満たさなければ 1 へ進む
 1. 次のどれかに当たる項目を Info に移し、タイトルの後に `(根拠なし)` の札を付ける:
    - `**根拠**:` の行が無い・空・「なし」
-   - 根拠が汎用の規則 ID で、`**期待の出どころ**:`・`**壊れる行**:` のどちらかが無い・空
+   - 根拠が汎用の規則 ID で、`**期待の出どころ**:`・`**壊れる行**:` のどちらかが無い・空・`path:L` を含まない（0 で `(要確認)` を付けた項目を除く。「公式の文書では」だけの欄を、埋まっているとみなさない）
    - 根拠の規則 ID が `review-core.md` の 4 の一覧に無い汎用の ID
    - 根拠が観点ファイルの観点の行で、`**当たる行**:` が無い・空
    - 書き方・設計の好み・「〜した方がよい」の指摘（観点ファイルの観点に当たるものを除く）
@@ -623,4 +628,4 @@ Phase 4 で unified.md を書いたときだけ行う（Phase 5 を行ったら�
 
 `--eval` では行わない（評価の worktree の `tmp/report.md` は工程の証拠ではないため）。
 
-unified.md を書いた回は Phase 5.5 の結果を unified.md に書いた後（Critical 0 件・実行役の失敗の分岐を含む。Phase 5 を行ったら、その統合も済んだ後）、unified.md を書かなかった回は Phase 4 の後に、1 回だけ書く。`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill review --artifact tmp/review/unified.md --head <Phase 1 の $head_sha の値> --cmd <静的検査などで回したコマンド> --rc <終了コード> … --claim … --unverified …` で `tmp/report.md` に節を足す（回したコマンドが無ければ `--no-cmd`）。`--head` はレビューした版で、PR の後の工程の前提（`check --verify-pr`）が段 P の HEAD と照合する（今の HEAD と違えば rc=4。レビューの間にコミットしたら、レビューをやり直す）。主張は Critical の要旨と件数と再現の件数（`証明 N / 未証明 M / 判定できず K`。証明できた Critical はその旨）、未確認は Codex のレビューが未実施だったこと・未証明の Critical など。終了コードの扱いは正典の表に従う
+unified.md を書いた回は Phase 5.5 の結果を unified.md に書いた後（Critical 0 件・実行役の失敗の分岐を含む。Phase 5 を行ったら、その統合も済んだ後）、unified.md を書かなかった回は Phase 4 の後に、1 回だけ書く。`../brief/reference/report.md` に従い、存在を確かめてから（`test -f ~/.claude/scripts/evidence-report.py`。無ければ「`./setup.sh install` が要る」と報告して止める）、`python3 ~/.claude/scripts/evidence-report.py append --skill review --artifact tmp/review/unified.md --head <Phase 1 の $head_sha の値> --cmd <静的検査などで回したコマンド> --rc <終了コード> … --claim … --unverified …` で `tmp/report.md` に節を足す（回したコマンドが無ければ `--no-cmd`）。`--head` はレビューした版で、PR の後の工程の前提（`check --verify-pr`）が段 P の HEAD と照合する（今の HEAD と違えば rc=4。レビューの間にコミットしたら、レビューをやり直す）。主張は Critical の要旨と件数と再現の件数（`証明 N / 未証明 M / 判定できず K`。証明できた Critical はその旨）、未確認は Codex のレビューが未実施だったこと・未証明の Critical・`(要確認)` の指摘（確かめ方も）・正本の読み残しなど。終了コードの扱いは正典の表に従う
