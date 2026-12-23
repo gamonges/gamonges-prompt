@@ -389,6 +389,18 @@ Kaka の worker の手順（`worker-spec.py` の context・spec・gate・verify-
 - **既知の誤検出**: ヒアドキュメントの本文に例として書いた `orca orchestration worker-start --spec-file <相対パス>` も止まる（本文がシェルに渡るかを区別しない）。文書はファイルの編集ツールで書く。インラインの依頼の本文（`--spec '…'`）に、手書きの `--spec-file` を持つ `orca orchestration worker-start` のコマンドを丸ごと書いたときも、読み直して止まる
 - **入れたら**: Codex の hooks.json の PreToolUse の自前グループに 1 本増える。Codex の `/hooks` で新しい 1 本を信頼する。Orca のプロファイルの settings.json（`~/Library/Application Support/orca/claude-profiles/*/home/settings.json`）は `hooks` のキーを `~/.claude/settings.json` から同期するので、Kaka のセッションを開き直して入ったことを確かめる
 
+### AWS 操作の制限の hook（Claude Code）
+
+チームの AWS 操作の制限（AI による AWS CLI・AWS の認証ディレクトリの操作・本番昇格を、実行の前に止める）を、PreToolUse の末尾の 1 件で Claude Code に効かせる。判定の本体 `~/.local/share/dresscode/aws-guard/guard.py` はチームの導入スクリプトが置く物で、この repo は持たない。導入スクリプトはリンクの設定には書かないので、`claude/settings.json` に手で登録した。
+
+判断記録:
+
+- **登録の形を変えない**: 導入スクリプトの点検は、登録を辞書の完全一致で数える。`matcher`・`timeout` を足したり python のパスを変えたりすると「登録内容が異なる」になる。全ツールで動くが、判定は 1 回 30 ミリ秒ほど（実測）
+- **python は mise の 3.13.1 の絶対パス**: 導入スクリプトは、自分を動かした python を command に書く。その版を消すと command が起動できず、hook は止まらずに**開く**。版を変えるときは登録も同じ python に変え、その python で点検を流す
+- **Codex には写さない**: Codex・Cursor には導入スクリプトが直接入れる。`setup.sh` が Codex へ写すのは command が `/.claude/scripts/` を含む hook だけなので、二重にならない
+- **Orca の bot・worker にも効く**（オーナーの決定、2026-12-23）: Orca が `~/.claude/settings.json` の `hooks` を各プロファイルの settings.json へ写す
+- **既知の誤検出と避け方**: 判定は文字列なので、AWS を操作しないコマンドも止まることがある。ヒアドキュメントで書く文書や報告の本文に AWS のコマンド・認証ディレクトリ・CI の再実行の例を含めるときは、ファイルの編集ツールで書く。CI の再実行は `gh run rerun <ID> -R owner/repo` を単独のコマンドで打つ（複合コマンドや変数の repo は、別の repo でも止まる）
+
 ### 重い処理のロック（マシン全体で 1 本）
 
 型検査・vitest・build・cdk の synth などメモリを大量に使う処理が、worktree・セッションをまたいで同時に走ると PC が落ちる。`heavy-lock.sh` がマシン全体で枠（既定 1 本）を取って子として流し、`hook-require-heavy-lock.sh`（PreToolUse・matcher `Bash`）が、設定に書いた重いコマンドをロックの外で流そうとした Bash を deny して、ロックで包んだコマンドを案内する。
