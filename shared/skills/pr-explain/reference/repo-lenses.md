@@ -34,6 +34,7 @@ repo ごとのレビューの観点は skill の外のファイル（観点フ�
 ## 機械で止まる決まり
 <!-- 読む場所だけを書く。どの規則が error か・どの spec が強制か・どの条件で走るかは写さず、毎回 head から読む（review-core.md の 8） -->
 - lint の設定: `lint.config.ts`（warn は CI を落とさない）
+<!-- 任意。CI が lint を流さない repo だけ、次の書き出しのまま 1 行足す（/review が head で確かめてから、error の規則の違反も指摘に載せる。review-core.md の 8）: - CI は lint を流さない（実行は pre-commit だけ、など） -->
 - アーキテクチャのテスト: `**/*.arch.spec.ts`。実行の条件: `.github/workflows/<PR の検査>.yaml`・`.github/scripts/<spec を選ぶスクリプト>`。強制: 各 spec の強制のフラグ
 
 ## 区分の材料

@@ -113,7 +113,7 @@ bash shared/scripts/tests/test-series-inbox.sh   # series-run の横断の受信
 bash shared/scripts/tests/test-series-record.sh  # series-run の記録の CLI（series_record.py。偽の状態ファイル・偽の gh・偽の worktree。python3 と /usr/bin/python3）と手順書の配線。series_record.py か、series-run の SKILL.md・stage-type.md・state-format.md を編集したら
 bash shared/scripts/tests/test-predeploy-check.sh  # 配備の前の前提の照合の CLI（predeploy_check.py。偽の gh・aws。python3 と /usr/bin/python3）と手順書の配線。predeploy_check.py か、series-run の reference/predeploy.md・SKILL.md の配線を編集したら
 bash shared/scripts/tests/test-review-to-atlas-notes.sh  # review-to-atlas-notes.py の挙動（偽の gh・偽の atlas-notes。python3 と /usr/bin/python3）。スクリプトを編集したら
-bash shared/scripts/tests/test-review-canon-gap.sh  # /review の正本の読み残しの照合（canon_gap.py。python3 と /usr/bin/python3）と手順書の配線。canon_gap.py か、review の SKILL.md・unified.md の雛形・series-run の stage-type.md の行の参照を編集したら
+bash shared/scripts/tests/test-review-canon-gap.sh  # /review の正本の読み残しの照合（canon_gap.py。python3 と /usr/bin/python3）と手順書の配線（観点ファイルの目印の書き出しを含む）。canon_gap.py か、review の SKILL.md・review-core.md の 8・unified.md の雛形・pr-explain の repo-lenses.md・series-run の stage-type.md の行の参照を編集したら
 bash shared/scripts/tests/test-disk-cleanup.sh   # disk-cleanup.sh の挙動（偽のコマンド。/bin/bash 3.2 でも）。disk-cleanup.sh を編集したら
 bash shared/scripts/tests/test-kaizen-registry.sh  # 有効性の確認の登録簿の CLI（kaizen-registry.py。偽の git repo。python3 と /usr/bin/python3）とセッション開始の表示の hook。CLI・hook・正典（series-retro/reference/registry.md）を編集したら
 bash shared/scripts/tests/test-compact-hooks.sh  # 圧縮の前後の hook（hook-precompact-keep.sh・hook-compact-state.sh。偽の git repo・ls-files だけ失敗・差し替える偽の git）。hook か正典（brief/reference/state-file.md）を編集したら

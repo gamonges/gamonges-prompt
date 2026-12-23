@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # /review の正本の読み残しの照合（shared/skills/review/scripts/canon_gap.py）の挙動テストと、
-# review の手順書からの配線。
+# review の手順書からの配線（観点ファイルの目印の行の書き出しが、読む側と書式の側で同じかを含む）。
 #
 # 照合が壊れても「なし」と出るだけでレビューは終わり、読み残しが消えたことに誰も気づけない。
 # 条件ごとに、その条件だけを崩した入力を置く。
@@ -219,7 +219,7 @@ run_output_tests() {
 # ------------------------------------------------------------ 手順書からの配線
 
 run_wiring_tests() {
-    local skill="$SKILLS/review/SKILL.md" write call ref range
+    local skill="$SKILLS/review/SKILL.md" write call ref range marker
     write="$(grep -n '_canon\.tsv' "$skill" | head -1 | cut -d: -f1)"
     call="$(grep -n 'scripts/canon_gap\.py' "$skill" | head -1 | cut -d: -f1)"
     if [[ -n "$write" && -n "$call" && "$write" -lt "$call" ]]; then
@@ -239,6 +239,15 @@ run_wiring_tests() {
         pass "stage-type.md の行の参照が PR の検査を指す"
     else
         fail "stage-type.md の行の参照が PR の検査を指す（参照「${ref}」）"
+    fi
+    # CI が lint を流さない repo の目印。判定する側の書き出しを取り出し、書式の案内の行と比べる。
+    # 片方だけ変わると、どこも失敗せずに error の違反が載らなくなる。旧表記がほかの説明に残っても
+    # 通らないように、ファイル全体では探さない
+    marker="$(sed -n 's/.*`## 機械で止まる決まり` に `\(- [^`]*\)` で始まる行.*/\1/p' "$SKILLS/review/reference/review-core.md")"
+    if [[ -n "$marker" ]] && grep '次の書き出しのまま' "$SKILLS/pr-explain/reference/repo-lenses.md" | grep -qF -- ": ${marker}"; then
+        pass "観点ファイルの目印の書き出しが、判定する側と書式の側で同じ"
+    else
+        fail "観点ファイルの目印の書き出しが、判定する側と書式の側で同じ（判定する側「${marker}」）"
     fi
 }
 
