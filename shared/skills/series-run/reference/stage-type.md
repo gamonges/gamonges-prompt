@@ -31,7 +31,7 @@ series.md の `## 段` に `型` の列があり、値が `kaizen-pr`・`kaizen-
 - 前の工程の完了の証拠は、次の工程の入力（実行条件）を含む。implement の push が無いと `/create-pr` が作る PR の head が無く、pr の工程の open の PR が無いと `/review` が止まる
 - review の worker を claude に固定するのは、Codex では `~/.agents/skills/review` に同名の別実装があると `tmp/review/unified.md` が作られないため（この repo の `README.md:L121`。実行時に読む必要は無い）。recheck を claude に固定するのは、組み込みの `code-review` が Claude Code にしか無いため。ほかの工程は claude を既定にし、状態ファイルの `## 運用の約束` で工程ごとに変えられる
 - 1 つの worktree には同時に 1 体の worker だけを入れる。工程は `tmp/` の成果物を前の工程が書いて次の工程が読むので、並列にするのは worktree の間だけ
-- design と plan-lgtm を別の worker に分けるのは、計画を作るモデルと、レビュー・修正を反復するモデルを別にするため（既定の理由は「worker のモデルと advisor」）。plan-lgtm の worker の問いへの答えでループを抜けるときは、下の「再設計で design に戻す」「plan-lgtm を中断で抜ける」に従う
+- design と plan-lgtm を別の worker に分けるのは、計画を作るモデルと、レビュー・修正を反復するモデルを別にするため（既定の理由は「worker のモデルと effort」）。plan-lgtm の worker の問いへの答えでループを抜けるときは、下の「再設計で design に戻す」「plan-lgtm を中断で抜ける」に従う
 
 ## 改善の段の型（kaizen-pr・kaizen-draft）
 
@@ -155,39 +155,29 @@ implement・fix・fix-light の worker が使う。初回かどうかの判定�
 
 worker を起動する直前に当てる。初回の起動・工程の再試行・2 回目の起動・③の答えでの起動し直し・再設計の巡の design・中断の後の plan-lgtm・push の手順の③の後・再開の復旧（adapter の「再開」の 3）・分割前の状態ファイルの (B) のどれも、この起動の直前を通る（各経路の文にも、この節を指す 1 文を置く）。シリーズの段の worker を上限なしに起動すると、worker と worker の中の subagent が同時に動き、利用上限に当たりうるため、同時に動く worker の数を抑える。
 
-1. 起動の準備を先に済ませる: 「起動の前の確認」・spec の組み立て・入れ替える試行の終了の印（adapter の「再開」の 3 の起動し直し）・「worker のモデルと advisor」の確認（③なら `<工程>: 判断待ち` で、数えない）。その後で adapter の「終わっていない試行を数える」で数える
+1. 起動の準備を先に済ませる: 「起動の前の確認」・spec の組み立て・入れ替える試行の終了の印（adapter の「再開」の 3 の起動し直し）・「worker のモデルと effort」の確認（③なら `<工程>: 判断待ち` で、数えない）。その後で adapter の「終わっていない試行を数える」で数える
 2. 数が `## 運用の約束` の「同時に作業中にする段の上限」（項目が無ければ `./state-format.md` の既定）より少なければ起動する
 3. 満枠なら③にせず起動しない（時間が経てば空く条件なので、順序の待ちと同じ扱い）。作業単位を `<起動する工程>: 枠待ち`、待っている相手を `枠の空き` にし、「次」に起動の仕方・起動元・spec に足す文・（`未着手` からなら）`未着手から` を控える（`./state-format.md` の `## 作業単位`）。`## 工程の記録` の試行の行と起動時の HEAD・時刻は書かない（実際に起動するときに書く）。枠が空いたら SKILL.md の 3 の「枠待ちから起動するとき」で起動する
 4. 数えるのは終わっていない試行（終了の印の無いもの）で、worker が③を問うて待つ試行・権限確認で止まって coordinator が③で回した試行も数える（どちらも答え・承認で再開する）。数えないのは、完了報告を受け入れた試行（`ユーザーの操作待ち` で残した terminal を含む）・止めた試行と、試行の無い `checks: 確認中`・`worktree 待ち`・`未着手`
 5. ③の答えを返して worker が再開する・権限確認の承認で再開するのは新しい試行ではないので、この節を当てない（その試行は既に数えている）
 6. 上限を下げても、生きている worker は止めない。数が上限以上の間は新しく起動しない
 
-## worker のモデルと advisor
+## worker のモデルと effort
 
-worker を起動する直前（工程の再試行を含む）に、その工程の `## 運用の約束` の model と effort と advisor を当てる。agent が codex の工程では、どれも当てない（Codex に advisor は無い）。fix-light の指定が無い運用の約束（fix-light より前に作った状態ファイル）では、fix の指定（agent を含む）を fix-light に当てる（どちらも同じ既定で、ユーザーが fix に決めた指定を外さないため）。
+worker を起動する直前（工程の再試行を含む）に、その工程の `## 運用の約束` の model と effort を当てる。agent が codex の工程の起動では、1〜3 のどれも当てない（どれも Claude Code の設定で、Codex は読まない）。fix-light の指定が無い運用の約束（fix-light より前に作った状態ファイル）では、fix の指定（agent を含む）を fix-light に当てる（どちらも同じ既定で、ユーザーが fix に決めた指定を外さないため）。2 と 3 は、advisor（別のモデルに相談する Claude Code の機能）を使っていた頃の指定を片付ける手順で、残っていなければ何もしない。順番は 2 → 3 → 1（1 で渡す値は、2 で書き直した後の指定を読む）。
 
 1. **model と effort**: adapter の「worker の起動」「工程の再試行」に model と effort を渡す（運用の約束に指定があるときだけ）。effort が無い工程（この項目より前に作った状態ファイルなど）は、effort を渡さない。effort があって model が無い組は、Orca の `--effort` が `--model` を要るので渡せない。③で聞き直す
-2. **組み合わせの確認**: advisor を書く前に、実行モデルと advisor の組を次の表で確かめる。起動のたびに確かめる（初動・再開・再試行・監督の途中で運用の約束を変えた後のどれも、この起動の直前を通るため）。外れていたら `advisorModel` を書かずに起動を止め、③で「advisor を外して起動するか、advisor を替えるか」を聞く。advisor が実行モデルより下位だと、Claude Code はエラーを出さずに advisor を付けないため、黙って起動すると advisor 無しで動く
+2. **古い advisor の指定の置き換え**: `## 運用の約束` のどれかの工程に advisor の指定（「advisor 無し」以外）が残っていれば、残っている全工程をその場で書き直す。model が `claude-sonnet-5-5` か別名 `sonnet` の工程は旧い既定の組とみなし、model と effort を今の既定（`./state-format.md`）に替えて advisor を消す。それ以外の工程は advisor だけを消し、model と effort は残す（model が無ければ、model と effort に今の既定を書く）。agent が codex の工程は advisor だけを消し、model と effort には触れない。ユーザーには聞かず、何を何に替えたかを 1 行で報告する（advisor をやめるのはオーナーの決定で、聞く形にすると複数の作業単位が同じ答えを待つため）。advisor の指定が無い工程の model は、5.5 の ID でもそのまま使う
+3. **残った `advisorModel`**: `<wt>/.claude/settings.local.json` を読み、ファイルか `advisorModel` キーが無ければ何もしない。キーがあり `git -C <wt> check-ignore -q .claude/settings.local.json` が通れば、Bash から python でそのキーだけを外して読み直す（ほかのキーはそのまま書き戻す。Edit・Write ツールは `.claude/` の下の書き込みに確認が出うるので使わない）。無視の対象でない・読めない・外せないときは、起動せずに③でキーを消してもらう（追跡されるファイルを書き換えるとコミットに混ざるため）
 
-   | 実行モデル | 付けられる advisor |
-   |-----------|-------------------|
-   | `claude-fable-5-2` | `claude-fable-5-2` のみ |
-   | `claude-opus-5-5` | `claude-fable-5-2`・`claude-opus-5-5` |
-   | `claude-sonnet-5-5` | `claude-fable-5-2`・`claude-opus-5-5`・`claude-sonnet-5-5` |
-
-   model と advisor の別名は、`opus` を `claude-opus-5-5`、`sonnet` を `claude-sonnet-5-5` と読み替えて引く（この項目より前の状態ファイルの advisor は `opus`）。`fable` は読み替えず、③で完全な ID を聞き直す（解決先がセッションの種類で変わるため。state-format の運用の約束と同じ）。表に無いモデルは組み合わせを判定せず、そのまま書いてよいかを③で聞く（推測で通さない）。advisor が無い工程は確かめない。model が無いのに advisor がある工程は、実行モデルが Claude Code の既定に決まって表を引けないので、同じく③で聞く。出典は Claude Code の docs の advisor の「Choose an advisor model」
-
-   この節の③（1 と 2）を待つ間は、作業単位を起動しようとした工程の `<工程>: 判断待ち` にする（`./state-format.md` の状態の表）。答えのとおりに `## 運用の約束` を直してから、同じ工程を同じ操作（worker の起動か工程の再試行）で起動し直す。そのときも 1 から当て直す（続けて「同時の上限」も当てる）。「そのまま書いてよい」と答えた組は、運用の約束のその工程に「組み合わせはユーザーが確かめ済み」と控え、以後の起動では聞かない（控えないと、起動し直すたびに同じ③が立つ）。その工程の model か advisor を変えたら、控えを外す
-3. **初回の確認**: その worktree で最初に書く前に、`git -C <wt> check-ignore -v .claude/settings.local.json` で無視の対象かを確かめ、結果を `## 運用の約束` に控える。対象でなければ書かずに③で聞く（コミットに混ざるため）
-4. **advisor**: `<wt>/.claude/settings.local.json` の `advisorModel` キーだけを、Bash から python で書き換える（JSON を読み、指定があればキーを足し・指定が無ければ外し、ほかのキーはそのまま書き戻す。ファイルが無く外すだけなら作らない）。Edit・Write ツールは使わない（`.claude/` の下の書き込みに確認が出うる）。前の起動の状態を信じず、起動のたびに工程の指定どおりに書く
-5. **起動の後**: キーを読み直す。指定と違えば（起動の途中で書き換えられた）書き直さずに③で回す（毎回の起動で起きるなら、起動の後に書く形へ替えるかをユーザーが決める）
+この節の③（1 と 3）を待つ間は、作業単位を起動しようとした工程の `<工程>: 判断待ち` にする（`./state-format.md` の状態の表）。答えのとおりに直してから、同じ工程を同じ操作（worker の起動か工程の再試行）で起動し直す。そのときもこの節を最初から当て直す（続けて「同時の上限」も当てる）。古い版が advisor について立てた③（実行モデルとの組・`advisorModel` の書き込み先・書いた後の食い違い）が残っていれば、出し直すときに「advisor は使わなくなったので、どう答えても advisor なしで進む」と添える。答えは記録し、中身によらず 2 で advisor を消して進む。その作業単位に終わっていない試行があれば、起動し直さずに `<工程>: 作業中` に戻す。
 
 既定値（state-format の `## 運用の約束`）の理由。値そのものは state-format だけに置く:
 
 - design: 計画の誤りは下流の全工程に広がるので、計画を作る 1 回だけ最も能力の高いモデルを使う（料金の高いモデルを、レビューと修正の反復に使わないため）
 - plan-lgtm: レビューと修正の反復を、計画を書いたモデルとは別のモデルで回す。レビューは Opus の強み。初回の review-plan が起動する Codex も、もう 1 つの独立した目になる
-- implement・fix・fix-light: LGTM の計画は仕様が明確なので Sonnet で足りる（fix-light は CI・bot の指摘の小さな修正）。迷う箇所だけ advisor に聞く。effort は xhigh より下に留める（xhigh 以上の Sonnet は自分からレビュー用のサブエージェントを起動し、`/implement` のレビューの反復と重なる）
-- review・recheck: レビューは Opus の強み。実装した Sonnet とは違うモデルで読む。recheck は `/code-review` の強さで深さを決めるので、セッションの effort は review より下げる
+- implement・fix・fix-light: 通常の機能・バグ修正に公式が勧める組。advisor は 2027-01-05 UTC に止まるので、1 つのモデルで回す
+- review・recheck: レビューは Opus の強み。実装と同じモデルになるが、別のセッションで読む。別のモデルの目は `/review` が起動する Codex が持つ。recheck は `/code-review` の強さで深さを決めるので、セッションの effort は review より下げる
 - effort を明示するのは、渡さないと worker の effort が設定の継承やモデルの既定（`medium`）で決まり、工程の意図から外れるため
 
 ## pr の工程

@@ -91,7 +91,7 @@ frontmatter に `format: 2` が無い状態ファイルは、design と plan-lgt
 
 1. **旧 spec の印**: `## 工程の記録` の design の行のうち、成否が空で、試行の欄に「分割後の spec」を含まず、その試行の worker がまだ終わっていない（`## adapter` に、完了報告を受け入れていない・止めていない試行として残る）ものの要約に「分割前の spec」と書く（既に書いてあれば書かない）。`design: 作業中` と、旧 worker が問いを出したままの `design: 判断待ち` がこれに当たる
 2. **`design: 済み`**: design の行の要約に判定の 3 点（段の型の「工程の境目での `tmp/` の退避」。旧方式の plan-review.md の 3 点を含む）があれば、`## 工程の記録` に plan-lgtm の行を足し（試行の欄は「（分割前の design の worker）」。その行が既にあれば足さない）、3 点を写して `plan-lgtm: 済み` に読み替える。無ければ状態は変えない（次は plan-lgtm）
-3. **運用の約束の補い**: plan-lgtm の model・effort と、effort の無い工程の effort を、state-format の既定値を推奨にして 1 つの③（`Q-<n>`）で聞く（運用の約束の plan-lgtm が既に「未定（`Q-<n>` 待ち）」なら、その `Q-<n>` を使い、新しく立てない。この形式の状態ファイルには、どの工程にも effort が無い。effort を明示する理由は段の型の「worker のモデルと advisor」）。答えが出るまで、運用の約束の plan-lgtm は「未定（`Q-<n>` 待ち）」と書き、plan-lgtm の worker を起動しない（空のまま起動すると、effort が工程の指定から外れる）。待つ間は、次に plan-lgtm を起動する作業単位だけを `plan-lgtm: 判断待ち` にする（2 で `plan-lgtm: 済み` にした作業単位は変えない）。`Q-<n>` は `未提示` で書くので、答えの前に切れても通常の再開で出し直される
+3. **運用の約束の補い**: plan-lgtm の model・effort と、effort の無い工程の effort を、state-format の既定値を推奨にして 1 つの③（`Q-<n>`）で聞く（運用の約束の plan-lgtm が既に「未定（`Q-<n>` 待ち）」なら、その `Q-<n>` を使い、新しく立てない。この形式の状態ファイルには、どの工程にも effort が無い。effort を明示する理由は段の型の「worker のモデルと effort」）。答えが出るまで、運用の約束の plan-lgtm は「未定（`Q-<n>` 待ち）」と書き、plan-lgtm の worker を起動しない（空のまま起動すると、effort が工程の指定から外れる）。待つ間は、次に plan-lgtm を起動する作業単位だけを `plan-lgtm: 判断待ち` にする（2 で `plan-lgtm: 済み` にした作業単位は変えない）。`Q-<n>` は `未提示` で書くので、答えの前に切れても通常の再開で出し直される
 
 **(B) 「分割前の spec」の印がある行の worker の出来事**: `format: 2` を書いた後も、その worker の完了報告と問いは、4 で処理するときに通常の扱いの代わりに次を当てる。
 
@@ -119,7 +119,7 @@ series-init の手順 9 の報告のうち「次の手順」は出さずに 2 �
 2. adapter の「監督の開始」
 3. series-run.md を state-format の書式で作る（frontmatter の `format: 2` も書く。無いと、次の再開で分割前の状態ファイルとみなされる）。series.md の段から作業単位の行を作り、既定は `未着手`（worktree には実際のパスを書く）、handoff に回った段は `worktree 待ち`、段が 2 つ以上の作業単位、series-init で対象外にした段、1 の確認で横断計画の worktree を分けないと答えた段は `対象外` にする（引き継ぎの入口では、0 で確かめた現在地を書く）。`worktree 待ち` の段ごとに `## ユーザーへの依頼` に `R-<n>`（handoff のパスと、作れるようになる条件。base が別の段を指すなら「その段の implement が push した後」）を立てる。続けて受信箱の `register`（`--terminal` は adapter の「自分の terminal の識別子」）と `render` を行う（`./reference/inbox.md`。失敗しても監督は止めず、7 の 4 で報告する）
 4. 次を 1 回でユーザーに確かめる
-   - `## 運用の約束`（state-format の項目: リポジトリ固有の制約・工程ごとの agent と model と effort と advisor（advisor と実行モデルの組み合わせは、起動の直前にも確かめる。段の型の「worker のモデルと advisor」。ここで外れていれば、この確認の中で一緒に聞く）・環境の準備・検査のコマンド・bot・dispatch する workflow・checks の上限・同時に作業中にする段の上限）。環境の準備・検査のコマンド・bot・dispatch する workflow が空のときは「要らない」「無い」で合っているかも含める（空のまま始めると、最初の工程が環境の不足で失敗し、再試行を 1 回使い切ってからユーザーに回るため。検査と CI を黙って飛ばさないため）
+   - `## 運用の約束`（state-format の項目: リポジトリ固有の制約・工程ごとの agent と model と effort（段の型の「worker のモデルと effort」）・環境の準備・検査のコマンド・bot・dispatch する workflow・checks の上限・同時に作業中にする段の上限）。環境の準備・検査のコマンド・bot・dispatch する workflow が空のときは「要らない」「無い」で合っているかも含める（空のまま始めると、最初の工程が環境の不足で失敗し、再試行を 1 回使い切ってからユーザーに回るため。検査と CI を黙って飛ばさないため）
    - context.md（worktree が無い段は series-init の handoff のファイル `tmp/handoff/<repo>.md`）の「シリーズでの担当」に「前提」（本番に出ていることなど）がある段: 前提を待たずに着手してよいか。待つと答えた段は `対象外`（理由: 前提待ち）にする（series-run は本番の状態を判定しない。段の型の「起動の前の確認」の順序）。聞く前に `./reference/predeploy.md` の照合を流し、表を問いに添える（証跡の提示で、着手の判定には使わない）
 
 ### 3. 起動
@@ -130,8 +130,8 @@ series-init の手順 9 の報告のうち「次の手順」は出さずに 2 �
 
 1. 段の型の「起動の前の確認」を行う。満たさなければ起動せず、③としてユーザーに回す（順序の確認だけは③にせず待つ。段の型の「起動の前の確認」。同時の上限も③にしない。段の型の「同時の上限」）
 2. `./reference/worker-spec.md` の雛形を埋める。「この作業単位に効くユーザーの決定」には、`## ユーザーの決定` のうち効く作業単位にこの作業単位を含む行を写し、配布済みにこの作業単位と口（`spec`）を足す。「前の段から引き継いだ指摘」には、5 の仕分けでこの段に回した指摘を、起動のたびに全件写し（ユーザーの決定と同じ）、届け済みに足す。recheck か fix-light の起動では、「これまでに直さないと決めた指摘」に `## 直さないと決めた指摘` のこの作業単位の行を全件写す（出どころが `推奨で進めた` の行と、取り消した行は写さない: worker-spec）
-3. 段の型の「worker のモデルと advisor」と「同時の上限」をこの順に当てる。満枠なら `<工程>: 枠待ち` にし、この作業単位の残り（3〜5）は行わない（段の型の「同時の上限」）。満たせば、段の型の「工程の基準の HEAD と、試行の起動時の HEAD・時刻」を `## 工程の記録` に書く
-4. adapter の「worker の起動」（モデルと advisor は 3 で当てたもの）。起動し直すときの操作の選び方は、段の型の「失敗したとき」に従う。agent は `## 運用の約束` の指定に従う（review と recheck は claude）
+3. 段の型の「worker のモデルと effort」と「同時の上限」をこの順に当てる。満枠なら `<工程>: 枠待ち` にし、この作業単位の残り（3〜5）は行わない（段の型の「同時の上限」）。満たせば、段の型の「工程の基準の HEAD と、試行の起動時の HEAD・時刻」を `## 工程の記録` に書く
+4. adapter の「worker の起動」（model と effort は 3 で当てたもの）。起動し直すときの操作の選び方は、段の型の「失敗したとき」に従う。agent は `## 運用の約束` の指定に従う（review と recheck は claude）
 5. 作業単位を `<工程>: 作業中` にする
 
 着手できる作業単位を下の順に並べ、先頭から 1〜5 を当ててから、4 の待ち受けに入る（1 体ずつ起動して待たない）。3 で段の型の「同時の上限」を当て、満枠になったら、そこから後の作業単位は起動せず `<工程>: 枠待ち` になる（段の型の「同時の上限」）。既に満枠（adapter の「終わっていない試行を数える」が上限以上）なら、残りの作業単位には 1〜5 を当てずに `<工程>: 枠待ち`（起動の仕方 `worker の起動`・起動元「SKILL.md の 3」）にする。既に `<工程>: 枠待ち` なら何も変えない（2 の spec の配布を、起動しない作業単位に記録しないため）。1 つの worktree には同時に 1 体だけを入れる。
@@ -270,7 +270,7 @@ review の工程の完了の証拠を確かめたら（`review: 済み`）、coo
 
 - series.md を直接書かない（書き手の口は決まっている。`../series-sync/reference/series-format.md` の「書き込みの規則」）
 - 横断計画を書き換えない
-- worker の worktree のソースを coordinator が直さない。例外は `tmp/code-review.md`（段の型の「recheck の工程」の 1 の直接読む経路）・`tmp/fixes.md`（5 の仕分けと、4 の「`完了` にする前」から fix に入るときと、fix-light の起動）・`tmp/checks.md`・`tmp/meaning-card.md`・`tmp/meaning-card.html`・`.claude/settings.local.json` の `advisorModel` キーだけ（段の型の「checks の工程」「worker のモデルと advisor」・`./reference/meaning-card.md`）
+- worker の worktree のソースを coordinator が直さない。例外は `tmp/code-review.md`（段の型の「recheck の工程」の 1 の直接読む経路）・`tmp/fixes.md`（5 の仕分けと、4 の「`完了` にする前」から fix に入るときと、fix-light の起動）・`tmp/checks.md`・`tmp/meaning-card.md`・`tmp/meaning-card.html`・`.claude/settings.local.json`（古い `advisorModel` キーを外すときだけ）（段の型の「checks の工程」「worker のモデルと effort」・`./reference/meaning-card.md`）
 - coordinator は push しない（push は implement・fix・fix-light の worker だけ）
 - 外部への操作は、`## 運用の約束` に書いた `workflow_dispatch` だけを coordinator が行う（段の型の「checks の工程」の 1）。bot の起動を含め、PR へのコメント・レビュー・review thread への返信・resolve はしない（bot は返信でも課金される。返信は人が `/review-comments` で行う。返信の下書きを頼まれたら、`series_record.py reply` で `### 外部への返信の下書き` に記録する。全前提に確かめた方法が要り、投稿はしない）
 - coordinator は `/create-pr` の手順を代わりに行わない（ユーザーが意図して打つという関門を残す）
