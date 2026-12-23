@@ -313,17 +313,21 @@ class Grid:
     def draw(self, edges, where):
         """edges = (from, to, 文字, class) の並び。通せない・文字を置けない矢印は、先頭に回して引き直す。
         回数だけで打ち切る（時計で打ち切ると、描くたびに結果が変わりうる）"""
-        todo, mix, why = list(edges), random.Random(0), ""
+        todo, mix, why, tried = list(edges), random.Random(0), "", {}
         for turn in range(self.tries):
             self.used, self.paths = [], []
             if turn and turn % 6 == 0:  # 同じ並びを行き来しないよう混ぜる。種を固定しているので、毎回同じ図になる
                 mix.shuffle(todo)
+            order = tuple(todo)
+            if order in tried:  # 結果は並びだけで決まる。同じ並びは引き直さない
+                k, why = tried[order]
+                todo.insert(0, todo.pop(k))
+                continue
             for k, edge in enumerate(todo):
                 self.key = self.trunk(edge[2]) or (edge[1], edge[2] if edge[2] in self.cross else edge[3])
                 pts = self.route(edge[0], edge[1])
                 if pts is None:
                     why = "矢印 %s → %s の通り道が無い" % edge[:2]
-                    todo.insert(0, todo.pop(k))
                     break
                 path = Path(edge, pts, self.key)
                 self.paths.append(path)
@@ -333,7 +337,9 @@ class Grid:
                 if miss is None:
                     return
                 why = "矢印 %s → %s の%sを置く場所が無い" % (miss.src, miss.dst, "番号" if miss.label in self.cross else "文字")
-                todo.insert(0, todo.pop(next(i for i, x in enumerate(todo) if x == (miss.src, miss.dst, miss.label, miss.cls))))
+                k = next(i for i, x in enumerate(todo) if x == (miss.src, miss.dst, miss.label, miss.cls))
+            tried[order] = k, why
+            todo.insert(0, todo.pop(k))
         raise DrawError(where, why + "。重ならずに描けないので、" + self.hint)
 
     # ----- 文字と番号を置く -----
@@ -380,6 +386,9 @@ class Grid:
             if p.label in self.cross:
                 (ax, ay), (bx, by) = p.pts[-2:]
                 if hit(q, rect((bx, by), (bx + sign(ax - bx) * 14, by + sign(ay - by) * 14)), 2):
+                    return False
+                (ax, ay), (bx, by) = p.pts[1], p.pts[0]
+                if self.cross[p.label].get("kind") == "both" and hit(q, rect((bx, by), (bx + sign(ax - bx) * 14, by + sign(ay - by) * 14)), 2):
                     return False
         return True
 
@@ -592,6 +601,12 @@ def runs(numbers):
     return "・".join("%d" % a if a == b else ("%d・%d" if b == a + 1 else "%d〜%d") % (a, b) for a, b in out)
 
 
+def exceptions(numbers, px, size):
+    """例外の番号の札。番号はここにしか出ないので、入らなければ区切りを狭くする（またぐ矢印は 10 本までなので、最も狭い箱にも入る）"""
+    out = "例外 " + runs(numbers)
+    return out if units(out) * size <= px else out.replace("・", ",")
+
+
 def draw_box(g, n, at, w, right, up, size, cuts):
     """つながりの図の箱。right = 名前の左右の余白の合計、up = 札の下からの高さ"""
     x1, y1, _, y2 = g.box[n["id"]]
@@ -601,9 +616,10 @@ def draw_box(g, n, at, w, right, up, size, cuts):
         s.append(text(x1 + 10, y1 + 50, short(at + ".place", n["spot"], w - right, 10.5, 1, cuts, "場所: "), "mu", 10.5))
     tag, mine = count_tag(n), [c["no"] for c in g.cross.values() if c["trunk"] and c["from"] == n["id"]]
     if mine and n.get("spot"):
-        tag += " · 例外 " + runs(mine)
+        both = tag + " · 例外 " + runs(mine)
+        tag = both if units(both) * size <= w - right else exceptions(mine, w - right, size)
     elif mine:
-        s.append(text(x1 + 10, y1 + 50, short(at + ".label（例外の番号）", "例外 " + runs(mine), w - right, 10.5, 1, cuts), "tg", 10.5))
+        s.append(text(x1 + 10, y1 + 50, short(at + ".label（例外の番号）", exceptions(mine, w - right, 10.5), w - right, 10.5, 1, cuts), "tg", 10.5))
     return "".join(s) + text(x1 + 10, y2 - up, short(at + ".label（札）", tag, w - right, size, 1, cuts), "tg", size) + "</g>"
 
 
@@ -835,8 +851,8 @@ def connection(d, view, where, warn, cuts):
 
 # ---------- 状態の移り変わり ----------
 BY = {"hand": "手動", "time": "自動（時刻）", "event": "自動（出来事）"}
-CREATE, GONE = "\ncreate", "\ngone"  # 図の中だけの印。値の id には改行が無いので、混ざらない
-LAYOUTS = ((True, 1, 86), (True, 1, 62), (True, 2, 86), (False, 3, 86), (False, 2, 110), (False, 4, 70), (True, 3, 62))  # 左から右か・段の中の折り返し・列の間
+CREATE, GONE, INTO = "\ncreate", "\ngone", "\ninto"  # 図の中だけの印。値の id には改行が無いので、混ざらない
+LAYOUTS = ((True, 1, 86), (True, 1, 62), (True, 2, 86), (False, 3, 86), (False, 2, 110), (False, 4, 70), (True, 3, 62), (True, 2, 140), (True, 4, 140))  # 左から右か・段の中の折り返し・列の間
 
 
 class Frames(Grid):
@@ -876,15 +892,23 @@ def mutual(m):
     return m.get("by") == "hand" and isinstance(m["from"], list) and isinstance(m["to"], list) and len(m["from"]) > 1 and set(m["from"]) == set(m["to"])
 
 
+def boxed(d, m):
+    """枠で描く行か。ほかの組と値を一部だけ分け合う組は、枠を重ねられないので、値の対ごとの両向きの線にする"""
+    mine = set(m["from"])
+    return mutual(m) and not any(mutual(o) and set(o["from"]) != mine and set(o["from"]) & mine for o in d["moves"])
+
+
 def move_kind(m):
-    return "skip" if m.get("skip") else "hand" if m["by"] == "hand" else "auto"
+    return "skip" if m.get("skip") else "both" if mutual(m) else "hand" if m["by"] == "hand" else "auto"
 
 
-def move_links(d):
-    """行を、枠・「どの値からも」の印・線に分ける。戻り値は（枠 → 中の値, 印 → 行, (端, 端, 種別, change) → 行の並び）"""
-    frames, anys, links = {}, {}, {}
+def move_links(d, gather=False):
+    """行を、枠・印・線に分ける。戻り値は（枠 → 中の値, 印 → まとめた値, (端, 端, 種別, change) → 行の並び）。
+    gather なら、3 つ以上の行き先へ「作る」行も印にまとめる"""
+    frames, marks, links = {}, {}, {}
+    order = [n["id"] for n in d["nodes"]]
     for m in d["moves"]:
-        if mutual(m) and not any(set(v) == set(m["from"]) for v in frames.values()):
+        if boxed(d, m) and not any(set(v) == set(m["from"]) for v in frames.values()):
             frames["\nframe%d" % len(frames)] = m["from"]
     home = {i: z for z, v in frames.items() for i in v}
 
@@ -894,6 +918,10 @@ def move_links(d):
         return full + [i for i in v if home.get(i) not in full]
     for m in d["moves"]:
         if mutual(m):
+            pair = sorted(m["from"], key=order.index) if not boxed(d, m) else []
+            for i, a in enumerate(pair):
+                for b in pair[i + 1:]:
+                    links.setdefault((a, b, "both", m.get("change", "")), []).append(m)
             continue
         src = [CREATE] if m["from"] == "create" else side(m["from"])
         dst = [GONE] if m["to"] == "gone" else side(m["to"])
@@ -903,39 +931,45 @@ def move_links(d):
         if len(dst) == 1:
             src = [i for i in src if i != dst[0]]
         if len(src) > 2:
-            anys["\nany%d" % m["no"]] = m
+            marks["\nany%d" % m["no"]] = m["from"]
             src = ["\nany%d" % m["no"]]
+        if gather and src == [CREATE] and len(dst) > 2:
+            mark = next((k for k, v in marks.items() if k.startswith(INTO) and set(v) == set(m["to"])), INTO + str(m["no"]))
+            marks[mark], dst = m["to"], [mark]
         for a in src:
             for b in dst:
                 if a != b:
                     links.setdefault((a, b, move_kind(m), m.get("change", "")), []).append(m)
-    return frames, anys, links
+    return frames, marks, links
 
 
-def move_grid(d, wide, fold, gap):
+def move_grid(d, wide, fold, gap, gather=False):
     """「作る」からの段の順に、枠を 1 まとまりとして置く。段の中は fold 個で折り返す"""
-    frames, anys, links = move_links(d)
+    frames, marks, links = move_links(d, gather)
     ids = [n["id"] for n in d["nodes"]]
     unit = {i: next((z for z, v in frames.items() if i in v), i) for i in ids}
     up = lambda i: unit.get(i, i)
+    ways = [q for a, b, kind, _ in links for q in ([(a, b), (b, a)] if kind == "both" else [(a, b)])]
+    ways += [(k, i) for k, v in marks.items() if k.startswith(INTO) for i in v]
     rank, todo = {CREATE: 0}, [CREATE]
     while todo:
         a = todo.pop(0)
-        for x, y, _, _ in links:
+        for x, y in ways:
             if up(x) == a and up(y) not in rank and y != GONE:
                 rank[up(y)] = rank[a] + 1
                 todo.append(up(y))
     clumps = list(dict.fromkeys(unit[i] for i in ids))
     for u in clumps:
         rank.setdefault(u, 1)
-    for k, m in anys.items():
-        rank[k] = max(rank[unit[i]] for i in m["from"])
+    for k, v in marks.items():
+        if not k.startswith(INTO):
+            rank[k] = max(rank[unit[i]] for i in v)
     if any(b == GONE for _, b, _, _ in links):
         rank[GONE] = max(rank.values()) + 1
     place, sizes, most = {}, [], 0
     for r in sorted(set(rank.values())):
         at, depth = 0, 1
-        for u in [CREATE] + clumps + list(anys) + [GONE]:
+        for u in [CREATE] + clumps + list(marks) + [GONE]:
             if rank.get(u) == r:
                 inner = frames.get(u, [u])
                 for k, i in enumerate(inner):
@@ -957,21 +991,21 @@ def move_grid(d, wide, fold, gap):
         if i in g.box:
             b = g.box[i]
             g.box[i] = (b[0], cy - 15, b[0] + 30, cy + 15) if wide else (cx - 15, b[1], cx + 15, b[1] + 30)
-    for k in anys:
-        b = g.box[k]
-        g.box[k] = (b[0] + 15, b[1] + 16, b[2] - 15, b[3] - 16)
+    for k in marks:
+        b, dy = g.box[k], 0 if k.startswith(INTO) else 16  # 入る線が 3 本まで並ぶ印は、番号が重ならないよう低くしない
+        g.box[k] = (b[0] + 15, b[1] + dy, b[2] - 15, b[3] - dy)
     for z, v in frames.items():
         bs = [g.box[i] for i in v]
         g.zones[z] = (min(b[0] for b in bs) - 20, min(b[1] for b in bs) - 24, max(b[2] for b in bs) + 20, max(b[3] for b in bs) + 18)
         g.inside[z] = v
-    return g, frames, anys, links
+    return g, frames, marks, links
 
 
 def frame_marks(d, zone, inside):
     """枠の見出しの右に並べる番号。同じ change の行は 1 つの札にまとめる"""
     out, x = [], zone[0] + 126
     for change in ("", "mod", "new"):
-        same = [str(m["no"]) for m in d["moves"] if mutual(m) and set(m["from"]) == set(inside) and m.get("change", "") == change]
+        same = [str(m["no"]) for m in d["moves"] if boxed(d, m) and set(m["from"]) == set(inside) and m.get("change", "") == change]
         if same:
             w = max(20, units("・".join(same)) * 11 + 12)
             out.append(((x, zone[1] + 4, x + w, zone[1] + 20), "・".join(same), change))
@@ -990,17 +1024,20 @@ def outer_word(g, i, word):
     return None
 
 
-def draw_moves(d, where, wide, fold, gap):
+def draw_moves(d, where, wide, fold, gap, gather=False):
     """1 つの置き方で線と札を置く。戻り値は（線路, 枠の番号, 「作る」「消える」の文字, 印）"""
-    g, frames, anys, links = move_grid(d, wide, fold, gap)
+    g, frames, marks, links = move_grid(d, wide, fold, gap, gather)
     if g.w > MAX_WIDTH:
         raise DrawError(where, "幅が枠に収まらない")
-    marks = {z: frame_marks(d, r, frames[z]) for z, r in g.zones.items()}
+    tags = {z: frame_marks(d, r, frames[z]) for z, r in g.zones.items()}
     for z, r in g.zones.items():
-        if any(i not in frames[z] and hit(b, r) for i, b in g.box.items()) or any(o != z and hit(r, q) for o, q in g.zones.items()) or marks[z][-1][0][2] > r[2] - 4:
+        if any(i not in frames[z] and hit(b, r) for i, b in g.box.items()) or any(o != z and hit(r, q) for o, q in g.zones.items()) or tags[z][-1][0][2] > r[2] - 4:
             raise DrawError(where, "枠を置く場所が無い")
-        g.bars.append((r[0] + 6, r[1] + 3, marks[z][-1][0][2], r[1] + 21))
+        g.bars.append((r[0] + 6, r[1] + 3, tags[z][-1][0][2], r[1] + 21))
     g.heads = list(g.bars)
+    # 状態の図の線は口を分け合わない。口の数を超えていれば、引いてみるまでもなく描けない
+    if any(sum(i in x[:2] for x in links) > len(g.ports(i)) for i in list(g.box) + list(g.zones)):
+        raise DrawError(where, "1 つの箱に集まる線が多すぎる")
     edges = []
     for n, ((a, b, kind, change), ms) in enumerate(links.items()):
         # 札には、自動の行が 1 つのときだけ、きっかけも出す（置けなければ番号だけ。きっかけは下の表にある）
@@ -1014,10 +1051,15 @@ def draw_moves(d, where, wide, fold, gap):
             if words[i] is None:
                 raise DrawError(where, "「%s」の文字を置く場所が無い" % word)
             g.labels.append((words[i], "", None, -1))
-    shown = {int(n) for t in [g.cross[p.label]["no"] for _, p, _ in g.pills] + [t for v in marks.values() for _, t, _ in v] for n in t.split("・")}
-    if shown != {m["no"] for m in d["moves"]}:  # 行を黙って落とさない
+    # 行を黙って落とさない。番号だけでなく、どこからどこへの組も、描いた線と枠からそろうかを見る
+    inside = lambda i: frames.get(i) or marks.get(i) or [i]
+    want = {(m["no"], a, b) for m in d["moves"] for a in ([CREATE] if m["from"] == "create" else m["from"]) for b in ([GONE] if m["to"] == "gone" else m["to"]) if a != b}
+    drawn = {(int(n), a, b) for p in g.paths for n in g.cross[p.label]["no"].split("・") for a in inside(p.src) for b in inside(p.dst)}
+    drawn |= {(n, b, a) for n, a, b in drawn if any(m["no"] == n and mutual(m) for m in d["moves"])}
+    drawn |= {(int(n), a, b) for z, v in tags.items() for _, t, _ in v for n in t.split("・") for a in frames[z] for b in frames[z]}
+    if {x for x in drawn if x[1] != x[2]} != want:
         raise DrawError(where, "図に出ない行がある")
-    return g, marks, words, anys
+    return g, tags, words, marks
 
 
 def edge_pill(q, name, change, kind):
@@ -1029,22 +1071,25 @@ def states(d, where):
     """互いに手で変えられる値を枠でまとめ、自動の移動だけを太い矢印で目立たせる"""
     nodes = d["nodes"]
     texts = [(fit("%s.nodes[%d].label" % (where, i), n["label"], 131, 13, 1), fit("%s.nodes[%d].value" % (where, i), n["value"], 148, 10.5, 1)) for i, n in enumerate(nodes)]
-    for how in LAYOUTS:
+    # 「作る」行を印にまとめるのは、どの置き方でも描けないときだけ（まとめると、行き先を図の線で追えない）
+    fans = any(m["from"] == "create" and len(m["to"]) > 2 for m in d["moves"])
+    for how in LAYOUTS + tuple(x + (True,) for x in LAYOUTS if fans):
         try:
-            g, marks, words, anys = draw_moves(d, where, *how)
+            g, tags, words, marks = draw_moves(d, where, *how)
             break
         except DrawError as x:
             last = x.message.split("。")[0]
-            for mark, name in [(CREATE, "作る"), (GONE, "消える")] + [("\nframe%d" % i, "枠") for i in range(4)] + [("\nany%d" % no, "印") for no in range(99, 0, -1)]:
+            for mark, name in [(CREATE, "作る"), (GONE, "消える")] + [("\nframe%d" % i, "枠") for i in range(4)] + [("\nany%d" % no, "印") for no in range(99, 0, -1)] + [(INTO + str(no), "印") for no in range(99, 0, -1)]:
                 last = last.replace(mark, name)
     else:
         raise DrawError(where, last + "。重ならずに描けないので、値を絞り、題名に「一部」と書く")
     s = []
     for z, r in g.zones.items():
         s.append('<g class="fr"><title>手で互いに変えられる</title><rect x="%g" y="%g" width="%g" height="%g" rx="10"/>' % (r[0], r[1], r[2] - r[0], r[3] - r[1]))
-        s.append(text(r[0] + 10, r[1] + 16, ["手で互いに変えられる"], "fg", 11) + "".join(edge_pill(q, t, change, "hand") for q, t, change in marks[z]) + "</g>")
+        s.append(text(r[0] + 10, r[1] + 16, ["手で互いに変えられる"], "fg", 11) + "".join(edge_pill(q, t, change, "hand") for q, t, change in tags[z]) + "</g>")
+    both = lambda p: g.cross[p.label]["kind"] == "both"
     for p in sorted(g.paths, key=lambda p: g.cross[p.label]["kind"] == "auto"):
-        s.append('<path class="%s" d="%s" marker-end="url(#%s)"/>' % (p.cls, g.curve(p.pts), {"auto": "sa", "hand": "sh", "skip": "ar"}[g.cross[p.label]["kind"]]))
+        s.append('<path class="%s" d="%s" %smarker-end="url(#%s)"/>' % (p.cls, g.curve(p.pts), 'marker-start="url(#sb)" ' if both(p) else "", {"auto": "sa", "skip": "ar"}.get(g.cross[p.label]["kind"], "sh")))
     out = {i for m in d["moves"] if m["from"] != "create" for i in m["from"]}
     for n, (label, value) in zip(nodes, texts):
         x1, y1, x2, y2 = g.box[n["id"]]
@@ -1059,9 +1104,10 @@ def states(d, where):
         name = "作る" if i == CREATE else "消える"
         s.append('<g class="mk %s"><title>%s</title><circle cx="%g" cy="%g" r="15"/>' % ("ini" if i == CREATE else "fin", name, cx, cy)
                  + ('<circle class="core2" cx="%g" cy="%g" r="9"/>' % (cx, cy) if i == GONE else "") + text((q[0] + q[2]) / 2, q[1] + 12, [name], "mu", 11, 0, "middle") + "</g>")
-    for i, m in anys.items():
+    for i, v in marks.items():
         x1, y1, x2, y2 = g.box[i]
-        name = "どの値からも" if len(m["from"]) == len(nodes) else "%d 個の値から" % len(m["from"])
+        into = i.startswith(INTO)
+        name = ("どの値へも" if into else "どの値からも") if len(v) == len(nodes) else ("%d 個の値へ" if into else "%d 個の値から") % len(v)
         s.append('<g class="mk any"><title>%s</title><rect x="%g" y="%g" width="%g" height="%g" rx="4"/>' % (name, x1, y1, x2 - x1, y2 - y1) + text((x1 + x2) / 2, (y1 + y2) / 2 + 4, [name], "fg", 11.5, 0, "middle") + "</g>")
     for q, p, full in g.pills:
         c = g.cross[p.label]
@@ -1072,9 +1118,9 @@ def states(d, where):
 
 
 def move_legend(d, out):
-    kinds, changes = {move_kind(m) for m in d["moves"] if not mutual(m)}, {m.get("change") for m in d["moves"]}
-    items = [("l-au", "時刻や出来事で、自動に移る", "auto" in kinds), ("l-ha", "人の操作で移る", "hand" in kinds), ("l-rp", "間の状態を省いた（直接の移り変わりではない）", "skip" in kinds),
-             ("k-fr", "枠 = 手で互いに変えられる値", any(mutual(m) for m in d["moves"])), ("k-new s-pill", "番号の縁が青 = この PR で足した", "new" in changes), ("k-mod s-pill", "番号の縁が橙 = この PR で変えた", "mod" in changes)]
+    kinds, changes = {move_kind(m) for m in d["moves"] if not boxed(d, m)}, {m.get("change") for m in d["moves"]}
+    items = [("l-au", "時刻や出来事で、自動に移る", "auto" in kinds), ("l-ha", "人の操作で移る", "hand" in kinds), ("l-ha", "両向きの矢印 = 手で互いに変えられる", "both" in kinds), ("l-rp", "間の状態を省いた（直接の移り変わりではない）", "skip" in kinds),
+             ("k-fr", "枠 = 手で互いに変えられる値", any(boxed(d, m) for m in d["moves"])), ("k-new s-pill", "番号の縁が青 = この PR で足した", "new" in changes), ("k-mod s-pill", "番号の縁が橙 = この PR で変えた", "mod" in changes)]
     return '<p class="lg">%s%s<span>番号は下の表</span></p>' % ("".join('<span><i class="%s"></i>%s</span>' % (c, t) for c, t, used in items if used),
                                                           "<span>二重線の枠 = 終わりの状態</span>" if any(n["id"] not in out for n in d["nodes"]) else "")
 
@@ -1195,6 +1241,7 @@ def markers():
         return ('<marker id="%s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="%d" markerHeight="%d" markerUnits="userSpaceOnUse" orient="auto">'
                 '<path class="%s" d="M0.5,0.5L9.5,5L0.5,9.5z"/></marker>' % (i, size, size, cls))
     inner = [one("ar", 10, "ah"), one("an", 11, "an"), one("af", 10, "af"), one("ao", 13, "ao"), one("al", 9, "aa"), one("sa", 13, "sa"), one("sh", 10, "sh")]
+    inner.append('<marker id="sb" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path class="sh" d="M9.5,0.5L0.5,5L9.5,9.5z"/></marker>')
     inner += [one("x" + k, 14, "mx-" + k) for k in ("new", "mod", "old")]
     return '<svg class="df" width="0" height="0" aria-hidden="true"><defs>%s</defs></svg>' % "".join(inner)
 

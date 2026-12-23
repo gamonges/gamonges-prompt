@@ -121,7 +121,7 @@ bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル
 bash shared/scripts/tests/test-heavy-lock.sh     # マシン全体の重い処理のロック（偽の処理 sleep・repo 側のロックと同じ取り方の偽の持ち主）。heavy-lock.sh を編集したら
 bash shared/scripts/tests/test-heavy-watch.sh    # 重い処理の見張り（模擬の処理・偽の通知。/usr/bin/python3。約 80 秒）。heavy-watch.py を編集したら。launchd の下での確認は heavy-watch-launchd.sh（一時の名前で登録し、終わったら外す。手で流す）
 bash shared/scripts/tests/test-pr-explain-overview.sh  # pr-explain の図解の流し込み（埋め込みのエスケープ・データの検証。python3 と /usr/bin/python3）。render_overview.py か図解の雛形を編集したら
-bash shared/scripts/tests/test-pr-visual.sh      # create-pr の図解（pr_visual.py。偽の gh。検査・描画の重なり・投稿と本文の案内。python3 と /usr/bin/python3）と skill の配線。create-pr/scripts/ か、create-pr・stack-pr-submit の手順・雛形・pr-visual.md を編集したら
+bash shared/scripts/tests/test-pr-visual.sh      # create-pr の図解（pr_visual.py。偽の gh。検査・描画の重なり・投稿と本文の案内。python3 と /usr/bin/python3）と skill の配線。create-pr/scripts/、create-pr・stack-pr-submit の手順・雛形・pr-visual.md・pr-visual-frontend.md、design/reference/state-transitions.md と、それを指す design・review-plan・state-machine の文を編集したら
 bash shared/scripts/tests/test-release-video.sh  # release-video の補助スクリプト（偽の ffmpeg・ffprobe・say・VOICEVOX。python3 と /usr/bin/python3）。scripts か雛形を編集したら
 bash shared/scripts/tests/test-review-adr-scripts.sh  # review-adr のスクリプト（観点の選択・Notion の本文の取り出し・入力のガード。python3 と /usr/bin/python3）。shared/skills/review-adr/scripts/ を編集したら
 bash shared/scripts/tests/test-sync-claude-to-worktree.sh  # worktree 同期の hook の挙動（偽の repo と linked worktree・偽の HOME）。sync-claude-to-worktree.sh を編集したら
