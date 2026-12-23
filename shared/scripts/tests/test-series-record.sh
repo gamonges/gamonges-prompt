@@ -977,7 +977,7 @@ run_wiring_tests() {
 
 # SR-MD: 工程の既定のモデル。古い ID・節名は残っていても何も失敗しないので、ここで止める
 run_model_default_tests() {
-    local blk hits rc n
+    local blk hits rc n w
     # (a) 既定の 5 行
     blk="$(grep -E '^  - (design|plan-lgtm|implement・fix・fix-light|review|recheck): `claude-' "$FMT")"
     n="$(grep -c . <<<"$blk")"
@@ -1001,6 +1001,13 @@ run_model_default_tests() {
     if [[ "$rc" -eq 1 ]]; then pass "SR-MD (c) 旧い節名への参照が無い"; else fail "SR-MD (c) 旧い節名が残っているか grep が失敗した（rc=${rc}）: $(cut -d: -f1,2 <<<"$hits" | tr '\n' ' ')"; fi
     n="$(grep -cxF '## worker のモデルと effort' "$STAGEMD")"
     if [[ "$n" -eq 1 ]]; then pass "SR-MD (c) 新しい節の見出しが 1 つ"; else fail "SR-MD (c) 新しい節の見出しが ${n} 個（期待 1）"; fi
+    # (d) 古い advisor の指定の片付けの範囲。前置きの語まで見る（「advisor だけを消し」は claude の工程の文にもある）
+    has_f "SR-MD (d) codex の工程の起動では節の手順を当てない" "$STAGEMD" 'agent が codex の工程の起動では、1〜3 のどれも当てない'
+    has_f "SR-MD (d) codex の工程は advisor だけを消す" "$STAGEMD" 'agent が codex の工程は advisor だけを消し'
+    blk="$(grep -F 'この節の③（1 と 3）を待つ間は' "$STAGEMD" || true)"
+    for w in '古い版が advisor について立てた③' 'どう答えても advisor なしで進む' '起動し直さずに `<工程>: 作業中` に戻す'; do
+        if [[ "$blk" == *"$w"* ]]; then pass "SR-MD (d) ③の段落に ${w}"; else fail "SR-MD (d) ③の段落に「${w}」が無い"; fi
+    done
 }
 
 # ============================================================ 実行
