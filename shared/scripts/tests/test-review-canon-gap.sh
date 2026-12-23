@@ -85,6 +85,28 @@ run_state_tests() {
     assert_eq "1 行に 2 本で状態が別なら自分の括弧を読む" "一部だけ" "$(state_of s12 <<<'- `docs/a.md`（L1-30）・`docs/b.md`（全文）')"
     assert_eq "複数行なら良い方（読んだ）を採る" "なし" "$(state_of s13 <<<$'- `docs/a.md`（L1-30）\n- `docs/a.md`（全文）')"
     assert_eq "複数行なら未読より一部だけを採る" "一部だけ" "$(state_of s14 <<<$'- `docs/a.md`（読んでいない: 後回し）\n- `docs/a.md`（L1-30）')"
+    # 「全文」と書いてあっても、読んでいない所を言っていれば読んだに数えない。語ごとに、その語だけの入力で突く
+    assert_eq "全文でも、未読の範囲があれば一部だけ" "一部だけ" "$(state_of n1 <<<'- `docs/a.md`（全文。L30 以降は未読）')"
+    assert_eq "全文でも、読めずがあれば一部だけ" "一部だけ" "$(state_of n2 <<<'- `docs/a.md`（全文。L30 以降は読めず）')"
+    assert_eq "全文でも、未確認があれば一部だけ" "一部だけ" "$(state_of n3 <<<'- `docs/a.md`（全文。L30 以降は未確認）')"
+    assert_eq "全文でも、未了があれば一部だけ" "一部だけ" "$(state_of n4 <<<'- `docs/a.md`（全文。L30 以降は未了）')"
+    assert_eq "全文でも、時間切れがあれば一部だけ" "一部だけ" "$(state_of n5 <<<'- `docs/a.md`（全文。時間切れ）')"
+    assert_eq "全文と読了なら読んだ" "なし" "$(state_of n6 <<<'- `docs/a.md`（全文。読了）')"
+    assert_eq "全文と読んだなら読んだ" "なし" "$(state_of n7 <<<'- `docs/a.md`（全文。2 回読んだ）')"
+    assert_eq "全文の後ろに続きがある句は一部だけ" "一部だけ" "$(state_of n8 <<<'- `docs/a.md`（全文: 冒頭のみ）')"
+    assert_eq "全文の後ろに空白があっても続きがあれば一部だけ" "一部だけ" "$(state_of n9 <<<'- `docs/a.md`（全文 のうち冒頭）')"
+    # 括弧の範囲
+    assert_eq "入れ子の括弧の後ろの未読を読む" "一部だけ" "$(state_of b1 <<<'- `docs/a.md`（全文。補足（確認済み）。L30 以降は未読）')"
+    assert_eq "閉じていない括弧は行末まで読む" "なし" "$(state_of b2 <<<'- `docs/a.md`（全文')"
+    # ほかの正本の行の括弧の中に名前が出ただけのもの
+    assert_eq "別の行の理由に名前が出ても未読のまま" "未読" "$(state_of r1 <<<$'- `docs/a.md`（読んでいない: 後回し）\n- `docs/b.md`（`docs/a.md` の索引から選んだ。全文、当たる節は 2 つ）')"
+    assert_eq "別の行の理由に名前が出ただけなら未記載" "未記載" "$(state_of r2 <<<'- `docs/b.md`（`docs/a.md` の索引から選んだ。全文、当たる節は 2 つ）')"
+    assert_eq "閉じた括弧の後ろの 2 本目は数える" "なし" "$(state_of r3 <<<'- `docs/b.md`（全文）・`docs/a.md`（全文）')"
+    # 1 行に 2 本。間に自分の状態が書いてあれば、後ろの括弧を借りない
+    assert_eq "2 本目の全文を借りない" "一部だけ" "$(state_of t1 <<<'- `docs/a.md` L1-30 のみ、`docs/b.md`（全文）')"
+    assert_eq "2 本目にバッククォートが無くても借りない" "一部だけ" "$(state_of t2 <<<'- `docs/a.md` L1-30 のみ、docs/b.md（全文）')"
+    assert_eq "「と」の並べ書きは 2 本とも読んだ" "なし" "$(state_of t3 <<<'- `docs/a.md` と `docs/b.md`（全文）')"
+    assert_eq "括弧の中の別のパスでは切らない" "なし" "$(state_of t4 <<<'- `docs/a.md`（全文。差分は `x/y/` のログの写しだけで、当たる項目は無かった）')"
     # パスの境
     assert_eq "別のディレクトリの同名は当てない" "未記載" "$(state_of p1 <<<'- `other-docs/a.md`（全文）')"
     assert_eq "相対で書かれた下の階層の同名は当てない" "未記載" "$(state_of p5 <<<'- `packages/x/docs/a.md`（全文）')"
@@ -105,6 +127,31 @@ run_state_tests() {
     printf '## レビュー結果\n\n指摘なし\n' >"$DIR/lens-review.md"
     gap --dir "$DIR"
     assert_eq "節が無ければ未記載" '- lens: `docs/a.md` — 未記載' "$(sed -n 2p <<<"$OUT")"
+
+    # 指摘の中で同じ見出しを引用した返り。引用がどこにあっても、本物の未読を「なし」にしない
+    local real quote
+    real=$'### 読んだ正本\n\n- `docs/a.md`（読んでいない: 後回し）\n'
+    quote=$'```markdown\n### 読んだ正本\n\n- `docs/a.md`（全文）\n```\n'
+    new_dir q1; canon lens docs/a.md
+    printf '%s\n%s\n### ✅ Good Points\n' "$quote" "$real" >"$DIR/lens-review.md"
+    gap --dir "$DIR"
+    assert_eq "引用が前にあっても未読" '- lens: `docs/a.md` — 未読' "$(sed -n 2p <<<"$OUT")"
+    new_dir q2; canon lens docs/a.md
+    printf '%s\n### ✅ Good Points\n\n%s' "$real" "$quote" >"$DIR/lens-review.md"
+    gap --dir "$DIR"
+    assert_eq "引用が後ろにあっても未読" '- lens: `docs/a.md` — 未読' "$(sed -n 2p <<<"$OUT")"
+    new_dir q3; canon lens docs/a.md
+    printf '%s\n%s' "$real" "$quote" >"$DIR/lens-review.md"
+    gap --dir "$DIR"
+    assert_eq "引用が直後に続いても未読" '- lens: `docs/a.md` — 未読' "$(sed -n 2p <<<"$OUT")"
+
+    # 一覧の側の ./ は外して比べ、表示は渡されたまま
+    new_dir d1; canon lens ./docs/a.md; review lens <<<'- `./docs/a.md`（全文）'
+    gap --dir "$DIR"
+    assert_eq "一覧が ./ 付きでも当てる" "正本の読み残し: なし" "$OUT"
+    review lens <<<'- `docs/a.md`（L1-30）'
+    gap --dir "$DIR"
+    assert_eq "内訳は渡されたパスのまま" '- lens: `./docs/a.md` — 一部だけ' "$(sed -n 2p <<<"$OUT")"
 }
 
 # ------------------------------------------------------------ 出力と終了コード
@@ -129,10 +176,13 @@ run_output_tests() {
     gap --dir "$DIR"
     assert_eq "複数の観点" '正本の読み残し: pm-reviewer 1 本, backend-reviewer 2 本（うち一部だけ 1 本）' "$(sed -n 1p <<<"$OUT")"
 
-    # 結果の無い観点は未実施として別に出るので、読み残しに数えない
+    # 結果の無い観点（未実施か、一覧の観点名の書き違い）は本数に数えず、照合していないことを出す
     rm "$DIR/pm-reviewer-review.md"
     gap --dir "$DIR"
-    assert_eq "結果の無い観点は数えない" '正本の読み残し: backend-reviewer 2 本（うち一部だけ 1 本）' "$(sed -n 1p <<<"$OUT")"
+    assert_eq "結果の無い観点は数えない" '正本の読み残し: backend-reviewer 2 本（うち一部だけ 1 本）（結果が無く照合していない: pm-reviewer）' "$(sed -n 1p <<<"$OUT")"
+    review backend-reviewer <<<$'- `docs/a.md`（全文）\n- `docs/b.md`（全文）\n- `docs/c.md`（全文）'
+    gap --dir "$DIR"
+    assert_eq "残りが全部読まれていても、照合していない観点を出す" '正本の読み残し: なし（結果が無く照合していない: pm-reviewer）' "$OUT"
 
     # 同じ行が 2 度書かれても 1 本に数える
     new_dir o2; canon lens docs/a.md; canon lens docs/a.md
@@ -154,6 +204,10 @@ run_output_tests() {
     new_dir e3; canon lens docs/a.md; canon lens ''; review lens <<<'- `docs/a.md`（全文）'
     gap --dir "$DIR"
     assert_eq "パスが空の行は rc=4" '4|' "$RC|$OUT"
+    # 観点名の書き違いで 1 つも照合できない
+    new_dir e5; canon lens docs/a.md; review lens-reviewer <<<'- `docs/a.md`（L1-3）'
+    gap --dir "$DIR"
+    assert_eq "どの観点の結果も無ければ rc=4" '4|' "$RC|$OUT"
     # 読めない結果（ファイルの代わりにディレクトリ）
     new_dir e4; canon lens docs/a.md; mkdir "$DIR/lens-review.md"
     gap --dir "$DIR"

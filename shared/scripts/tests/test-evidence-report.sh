@@ -1398,6 +1398,27 @@ critical_repro_wiring() {
         fix/reference/fix-plan-template.md ../agents/04-quality-security/pr-lens-reviewer.md; do
         words_in "$rel" "(要確認)" "確かめ方"
     done
+    # 語は雛形にも出るので、段 0・段 1 と fix の表は節・行に絞って見る
+    local basis step0
+    basis="$(section_of "$SK/review/SKILL.md" "### 根拠の確認と重さの確定")"
+    step0="$(grep -E '^0\. ' <<<"$basis")"
+    assert_has "段 0 が、手元で開けないと書いた項目を対象にする" "$step0" "手元で開けない"
+    assert_has "段 0 が、path:L の無い名前だけの出どころも対象にする" "$step0" '`path:L` が無く'
+    assert_has "段 1 が (要確認) の項目を Info に移さない" "$basis" '`(要確認)` を付けた項目を除く'
+    local unsure
+    unsure="$(section_of "$SK/fix/reference/category-examples.md" "### (要確認) の指摘")"
+    assert_has "fix が、まだ開けず明示も無い (要確認) の指摘に直すステップを作らない" \
+        "$(grep -E '^\| [0-9] \| まだ開けず' <<<"$unsure")" "直すステップを作らない"
+    # 明示の指示があっても先に確かめる。確かめずに直してよいのは、開けなかったときだけ
+    assert_has "fix が、最初の行で確かめ方を試す" "$(grep -E '^\| 1 \|' <<<"$unsure")" '`**確かめ方**:` を試し'
+    assert_has "fix が、試して違った指摘は明示があっても直さない" \
+        "$(grep -E '^\| [0-9] \| 試して、違った（直すと明示されたものを含む）' <<<"$unsure")" "直すステップを作らない"
+    local forced
+    forced="$(grep -E '^\| [0-9] \|.*直すと明示.*\| 直すステップを作る。' <<<"$unsure")"
+    assert_has "fix が、まだ開けないが直すと明示された指摘を直す" "$forced" "まだ開けない"
+    if grep -qv 'まだ開けない' <<<"$forced"; then
+        fail "fix が、直すと明示された指摘を確かめずに直すのは開けないときだけ: $forced"
+    else pass "fix が、直すと明示された指摘を確かめずに直すのは開けないときだけ"; fi
     # 再現の手順（critical-repro.md）。語は他の節にも出るので、その行に絞る
     local cr="$SK/review/reference/critical-repro.md"
     assert_has "critical-repro の判定表の再現せずが借りた生成物の対応を条件にする" \
