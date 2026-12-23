@@ -289,6 +289,14 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/gamouhiroto/.local/share/mise/installs/python/3.13.1/bin/python3 -IB /Users/gamouhiroto/.local/share/dresscode/aws-guard/guard.py"
+          }
+        ]
       }
     ],
     "SessionEnd": [
