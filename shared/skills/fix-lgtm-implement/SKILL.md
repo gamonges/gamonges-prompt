@@ -35,7 +35,7 @@ description: fix で修正計画を作成し、review-plan と revise を LGTM �
 
 `fix` の完了は完了報告の先頭行で決める（ファイルの有無や hash では決めない。fix は 0 件のとき fix-plan.md を書かないので、前の周の fix-plan.md が残っていても先頭行で止まる）:
 
-- `直すステップ 0 件` → `plan-lgtm`・`implement` に進まず、fix の完了報告（再現しなかった Critical を含む）を最終報告に写して終える
+- `直すステップ 0 件` → `plan-lgtm`・`implement` に進まず、fix の完了報告（再現しなかった Critical・要確認の指摘を含む）を最終報告に写して終える
 - `修正計画を生成しました: <パス>` で、そのパスのファイルが在る → そのパスを以後の `plan-lgtm`・hash・`implement`・証拠の節に渡す（以下の `./tmp/fix-plan.md` はこのパスに読み替える）
 - どちらでもない → fix が完了しなかった扱いで、`plan-lgtm` を呼ばずにその旨を報告して終える
 
@@ -53,7 +53,7 @@ description: fix で修正計画を作成し、review-plan と revise を LGTM �
 
 `fix`/`plan-lgtm`/`implement` それぞれの実施結果をまとめて報告する:
 
-- `fix`: 生成した修正項目の総数と優先度別件数、再現しなかった Critical の一覧（fix の完了報告から写す。無ければ「なし」）
+- `fix`: 生成した修正項目の総数と優先度別件数、再現しなかった Critical と要確認の指摘の一覧（fix の完了報告から写す。無ければ「なし」）
 - `plan-lgtm`: 反復回数と最終判定（`LGTM` / 上限到達で中断 / 要再設計で中断 / ユーザー中断）。`./tmp/plan-review.md` に見出しが「許容の確認」の指摘があれば、省略せずに列挙する（implement の前では止めない。plan-lgtm の報告で出した問いは implement の出力の前に流れて埋もれるので、最後の報告で再掲する）
 - `implement`: 実施した場合はステップ数・レビューサイクル回数・品質確認結果・要確認のステップの結果（「Red を確かめて直した」「Red が出ないまま明示の指示で直した」「Red を確かめられず直した」「Red が出ず直さなかった」の件数と出典 ID。implement の完了報告から写す）、実施したが完了しなかった場合（ユーザー中断・テスト失敗が解消できない等）は `git status` / `git diff --stat` 等で実際に変更されたファイルを確認した上で未完了である旨と次のアクション（`implement` の再開 or 変更の revert）、未実施の場合はその旨と理由
 

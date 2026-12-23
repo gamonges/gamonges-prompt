@@ -1391,6 +1391,13 @@ critical_repro_wiring() {
     # fix の前の hash の控えは外した（無いとき rc=2・同じ内容の再生成を残骸と取り違える）。フェーズ 3 の hash は要るので、フェーズ 1 の節だけで見る
     assert_not_has "fix-lgtm-implement のフェーズ 1 が fix の前に hash を控えない" \
         "$(section_of "$SK/fix-lgtm-implement/SKILL.md" "### フェーズ 1")" "evidence-report.py hash"
+    # 出どころを手元で開けない指摘の札と欄。裸の「要確認」は fix-plan の再現欄の値でもあるので、括弧付きで見る
+    for rel in review/SKILL.md review/reference/review-core.md review/reference/unified-report-template.md \
+        review/reference/codex-reviewer.md review/reference/edge-case-reverification.md \
+        review/reference/critical-repro.md fix/SKILL.md fix/reference/category-examples.md \
+        fix/reference/fix-plan-template.md ../agents/04-quality-security/pr-lens-reviewer.md; do
+        words_in "$rel" "(要確認)" "確かめ方"
+    done
     # 再現の手順（critical-repro.md）。語は他の節にも出るので、その行に絞る
     local cr="$SK/review/reference/critical-repro.md"
     assert_has "critical-repro の判定表の再現せずが借りた生成物の対応を条件にする" \
