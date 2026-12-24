@@ -111,7 +111,7 @@ user-invocable: false
 
 ## review での当て方
 
-- 対象 repo の tsconfig・lint が既に強制しているもの（CI で検出されるもの）は指摘しない（`/review` の CI exclusion rule と同じ）
+- 対象 repo の tsconfig・lint が既に強制しているもの（CI で検出されるもの）は指摘しない（`/review` の CI exclusion rule と同じ。CI が lint を流さない repo の扱いも、同じく `review-core.md` の 8 に従う）
 - tsconfig・lint の推奨から外れることを指摘するのは、差分が `tsconfig*.json`・eslint の設定ファイル（`eslint.config.*`・`.eslintrc*`）を変えたときだけ。毎 PR で同じ指摘を繰り返さないため
 - 読みやすさの歯止めに当たる型は、型の正しさと同じ重さで指摘する
 - 規則・罠に当たる箇所は、どの規則・罠かの番号と、効く形への書き換え案を添える
