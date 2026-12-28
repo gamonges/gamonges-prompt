@@ -119,6 +119,7 @@ bash shared/scripts/tests/test-kaizen-registry.sh  # 有効性の確認の登録
 bash shared/scripts/tests/test-compact-hooks.sh  # 圧縮の前後の hook（hook-precompact-keep.sh・hook-compact-state.sh。偽の git repo・ls-files だけ失敗・差し替える偽の git）。hook か正典（brief/reference/state-file.md）を編集したら
 bash shared/scripts/tests/test-stg-preflight.sh  # STG 検証の前の preflight CLI（stg-preflight.py。偽の Redash gateway・偽の gh。python3 と /usr/bin/python3）。stg-preflight.py か、series-run の worker-spec.md の preflight の手順を編集したら（テストが worker-spec の preflight の項目の語の存在を確かめる）
 bash shared/scripts/tests/test-pr-local-checks.sh  # PR 作成後のローカル検査の hook（偽の gh・実物と同じ構成の偽のロック。/bin/bash 3.2）。hook-pr-local-checks.sh を編集したら
+bash shared/scripts/tests/test-local-prisma-deploy.sh  # prisma migrate deploy の接続先の hook（偽の backend・偽の lsof。判定だけで DB に触れない）。hook-require-local-prisma-deploy.sh を編集したら
 bash shared/scripts/tests/test-heavy-lock.sh     # マシン全体の重い処理のロック（偽の処理 sleep・repo 側のロックと同じ取り方の偽の持ち主）。heavy-lock.sh を編集したら
 bash shared/scripts/tests/test-heavy-watch.sh    # 重い処理の見張り（模擬の処理・偽の通知。/usr/bin/python3。約 80 秒）。heavy-watch.py を編集したら。launchd の下での確認は heavy-watch-launchd.sh（一時の名前で登録し、終わったら外す。手で流す）
 bash shared/scripts/tests/test-pr-explain-overview.sh  # pr-explain の図解の流し込み（埋め込みのエスケープ・データの検証。python3 と /usr/bin/python3）。render_overview.py か図解の雛形を編集したら
@@ -388,6 +389,30 @@ Kaka の worker の手順（`worker-spec.py` の context・spec・gate・verify-
 - **既知の抜け道**: インラインの `--spec "$(cat 指示書)"`・Bash 以外からの起動・他の言語（python の subprocess 等）からの起動・コマンドの語を変数や置換で組む形（`orchestration` と `worker-start` が 1 語にそろわない）・`--retry-of`（元の指示書を引き継ぎ、検査しない）・印の行の写し（PR の前の指示書は印の形だけを見る。消えた worktree の指示書もあるため中身を実物と突き合わせない）・段 P の依頼文の先頭 1 文の写し（依頼文は印を持たず、形で見分ける）・初回 review の後の無関係なコミット（2 巡目以降の review の節は照合しない。PR の後の変更は段 P の対象外で、gate の `--remote` と PR のレビューが見る）
 - **既知の誤検出**: ヒアドキュメントの本文に例として書いた `orca orchestration worker-start --spec-file <相対パス>` も止まる（本文がシェルに渡るかを区別しない）。文書はファイルの編集ツールで書く。インラインの依頼の本文（`--spec '…'`）に、手書きの `--spec-file` を持つ `orca orchestration worker-start` のコマンドを丸ごと書いたときも、読み直して止まる
 - **入れたら**: Codex の hooks.json の PreToolUse の自前グループに 1 本増える。Codex の `/hooks` で新しい 1 本を信頼する。Orca のプロファイルの settings.json（`~/Library/Application Support/orca/claude-profiles/*/home/settings.json`）は `hooks` のキーを `~/.claude/settings.json` から同期するので、Kaka のセッションを開き直して入ったことを確かめる
+
+### prisma migrate deploy の接続先（ローカルの枠だけ）
+
+AI が流す `prisma migrate deploy` を、その worktree のローカルの枠の PostgreSQL に限る（オーナーの決定、2026-12-28）。backend の `prisma.config.ts` は、環境変数 `DB_HOST` が無ければ `v2/.env` の値で接続するので、`.env` が別のホストや踏み台のトンネルを指していると外の DB に届く。`hook-require-local-prisma-deploy.sh`（PreToolUse・matcher `Bash`）が、接続先を確かめられない実行を deny し、通る書き方を理由に出す。
+
+通る書き方（枠のポートは `make slot-show`。例は枠 4）:
+
+```bash
+DB_HOST=localhost DB_PORT=5815 pnpm exec prisma migrate deploy
+DB_HOST=localhost DB_PORT=5815 make db-migrate
+```
+
+- **通す条件（全部）**: 同じコマンドの先頭（か、オプションの無い `env`・`make` の引数）に `DB_HOST`（`localhost` か `127.0.0.1`）と `DB_PORT`（枠のポート）の代入が文字どおりある／枠が 1 つに決まる／そのポートで待ち受けているのが Docker だけ（待ち受けなしは通す。接続できずに失敗するだけ）／間に接続先を変えうる包み（`docker`・`ssh`・`sudo`・`dotenv`・オプション付きの `env`・知らないコマンド）や `--config` が無い
+- **枠の見分け方**: 実行する場所から上へ `project/dresscode-local-compose/` を探し、`.env` の `DC_LOCAL_POSTGRES_PORT`（`make slot-assign` が書く）を読む。`.env` が無ければ `local-slot.mjs` の既定（枠 0）。先頭の `cd` は場所を置き換え、後の `cd` は候補に足すので、違う枠が 2 つ見つかれば止める。ほかの worktree の枠のポートは通さない
+- **待ち受けを見る理由**: 踏み台のトンネルは任意のローカルポートで開けるので、ポート番号の一致だけでは外の DB でないと言えない（`lsof`。実測 0.05 秒）
+- **`.env` の中身で通さない理由**: シェルの環境変数や config の差し替えで、実際の接続先とずれる。書き方を 1 つに揃える方が確かめやすい
+- **対象**: `prisma` の直接の起動（`npx`・`pnpm exec` など）・`package.json` のスクリプト（本文に実引数をつないで読む）・`make` のターゲット（前提と変数も辿る。今は `db-migrate`・`init-db-skip-generate`・`docker-run-dresscode-migration`・`docker-run-dresscode-migration-only`。後の 2 つはコンテナに前置きが渡らないので常に止まる）。`bash -c`・`eval`・コマンド置換・シェルに渡すヒアドキュメントの中も読む
+- **見ないもの**: `prisma generate`・`migrate status`・`migrate dev`・`migrate reset`・`db push`。消す操作の確認は prisma 側の仕組み（`PRISMA_USER_CONSENT_FOR_DANGEROUS_AI_ACTION`）のままで、この hook は変えない。`npx` を止めるかも、backend の `.claude/settings.json` の deny が決める
+- **fail-closed**: 引用を解析できないときは語に割り直して探す。`python3` が落ちたら、`prisma`・`migrate`・`make`・パッケージマネージャーの語があるコマンドを止める。`lsof` が動かないときも止める
+- **抜け道の環境変数は置かない**: 枠の外へ流す必要があれば、オーナーが自分の端末で流す
+- **既知の限界（止まらない）**: スクリプトファイルの中身・変数で組んだコマンド名・引用で語を割った形・python などからの起動・名指ししていないコマンドへ引用で渡した形（`tmux`・`concurrently`・`flock`・`git rebase -x` などは読む。全コマンドに広げると、`orca` の連絡文や `evidence-report.py --cmd` の記録まで止まる）・`awk` の `system()`・場所の分からない `cd "$X" && pnpm run <名前>`（`prisma:migrate` で始まる名前と `make` の 4 つのターゲットは止める）・makefile の `include` で読むファイルの中の `DB_HOST`・`mise` の `[env]` による `DB_HOST` の上書き・Bash 以外からの起動。先頭の `(cd B); …` は、括弧の外も B にいるとみなす
+- **既知の誤検出**: 前に `export DB_HOST=…` を置いた形・値が変数の形（`DB_PORT=$P`）・外側の `bash -c` に付けた前置きは、枠を指していても止まる。`python3 x.py prisma migrate deploy` のような引数も止まる
+- **Codex**: 判定は同じ。Bash ツールの `workdir` が hook に届くかは確かめていない（届かなければセッションの cwd の枠で判定し、違う枠なら止まる側に倒れる）
+- **入れたら**: 動いている worker にも効くので、`./setup.sh install` の前に Kaka に知らせる。Codex の hooks.json の PreToolUse の自前グループに 1 本増えるので、`/hooks` で信頼する。Orca のプロファイルの settings.json に入ったことは、Kaka のセッションを開き直して確かめる
 
 ### AWS 操作の制限の hook（Claude Code）
 

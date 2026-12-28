@@ -241,6 +241,10 @@
             "type": "command",
             "command": "/Users/gamouhiroto/.claude/scripts/hook-pr-local-checks.sh --gate",
             "timeout": 60
+          },
+          {
+            "type": "command",
+            "command": "/Users/gamouhiroto/.claude/scripts/hook-require-local-prisma-deploy.sh"
           }
         ]
       },
