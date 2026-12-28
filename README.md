@@ -402,16 +402,16 @@ DB_HOST=localhost DB_PORT=5815 make db-migrate
 ```
 
 - **通す条件（全部）**: 同じコマンドの先頭（か、オプションの無い `env`・`make` の引数）に `DB_HOST`（`localhost` か `127.0.0.1`）と `DB_PORT`（枠のポート）の代入が文字どおりある／枠が 1 つに決まる／そのポートで待ち受けているのが Docker だけ（待ち受けなしは通す。接続できずに失敗するだけ）／間に接続先を変えうる包み（`docker`・`ssh`・`sudo`・`dotenv`・オプション付きの `env`・知らないコマンド）や `--config` が無い
-- **枠の見分け方**: 実行する場所から上へ `project/dresscode-local-compose/` を探し、`.env` の `DC_LOCAL_POSTGRES_PORT`（`make slot-assign` が書く）を読む。`.env` が無ければ `local-slot.mjs` の既定（枠 0）。先頭の `cd` は場所を置き換え、後の `cd` は候補に足すので、違う枠が 2 つ見つかれば止める。ほかの worktree の枠のポートは通さない
+- **枠の見分け方**: 実行する場所から上へ `project/dresscode-local-compose/` を探し、`.env` の `DC_LOCAL_POSTGRES_PORT`（`make slot-assign` が書く）を読む。`.env` が無ければ `local-slot.mjs` の既定（枠 0）。見るのは、そのコマンドより前の `cd` だけ。先頭の `cd` は場所を置き換え、続く `cd` は候補に足すので、違う枠が 2 つ見つかれば止める。ループや関数があるコマンドでは、後ろの `cd` も候補に足す。ほかの worktree の枠のポートは通さない
 - **待ち受けを見る理由**: 踏み台のトンネルは任意のローカルポートで開けるので、ポート番号の一致だけでは外の DB でないと言えない（`lsof`。実測 0.05 秒）
 - **`.env` の中身で通さない理由**: シェルの環境変数や config の差し替えで、実際の接続先とずれる。書き方を 1 つに揃える方が確かめやすい
-- **対象**: `prisma` の直接の起動（`npx`・`pnpm exec` など）・`package.json` のスクリプト（本文に実引数をつないで読む）・`make` のターゲット（前提と変数も辿る。今は `db-migrate`・`init-db-skip-generate`・`docker-run-dresscode-migration`・`docker-run-dresscode-migration-only`。後の 2 つはコンテナに前置きが渡らないので常に止まる）。`bash -c`・`eval`・コマンド置換・シェルに渡すヒアドキュメントの中も読む
+- **対象**: `prisma` の直接の起動（`npx`・`pnpm exec` など）・`package.json` のスクリプト（本文に実引数をつないで読む）・`make` のターゲット（前提と変数も辿り、ターゲット無しなら既定のターゲットを読む。今は `db-migrate`・`init-db-skip-generate`・`docker-run-dresscode-migration`・`docker-run-dresscode-migration-only`。後の 2 つはコンテナに前置きが渡らないので常に止まる）。`bash -c`・`eval`・コマンド置換・シェルに渡すヒアドキュメントの中も読む
 - **見ないもの**: `prisma generate`・`migrate status`・`migrate dev`・`migrate reset`・`db push`。消す操作の確認は prisma 側の仕組み（`PRISMA_USER_CONSENT_FOR_DANGEROUS_AI_ACTION`）のままで、この hook は変えない。`npx` を止めるかも、backend の `.claude/settings.json` の deny が決める
 - **fail-closed**: 引用を解析できないときは語に割り直して探す。`python3` が落ちたら、`prisma`・`migrate`・`make`・パッケージマネージャーの語があるコマンドを止める。`lsof` が動かないときも止める
 - **抜け道の環境変数は置かない**: 枠の外へ流す必要があれば、オーナーが自分の端末で流す
-- **既知の限界（止まらない）**: スクリプトファイルの中身・変数で組んだコマンド名・引用で語を割った形・python などからの起動・名指ししていないコマンドへ引用で渡した形（`tmux`・`concurrently`・`flock`・`git rebase -x` などは読む。全コマンドに広げると、`orca` の連絡文や `evidence-report.py --cmd` の記録まで止まる）・`awk` の `system()`・場所の分からない `cd "$X" && pnpm run <名前>`（`prisma:migrate` で始まる名前と `make` の 4 つのターゲットは止める）・makefile の `include` で読むファイルの中の `DB_HOST`・`mise` の `[env]` による `DB_HOST` の上書き・Bash 以外からの起動。先頭の `(cd B); …` は、括弧の外も B にいるとみなす
+- **既知の限界（止まらない）**: スクリプトファイルの中身・変数で組んだコマンド名・引用で語を割った形・python などからの起動・名指ししていないコマンドへ引用で渡した形（`tmux`・`concurrently`・`flock`・`git rebase -x` などは読む。全コマンドに広げると、`orca` の連絡文や `evidence-report.py --cmd` の記録まで止まる）・`awk` の `system()`・場所の分からない `cd "$X" && pnpm run <名前>`（`prisma:migrate` で始まる名前と `make` の 4 つのターゲットは止める）・ブレース展開や `$'…'` で作った語・workspace の選択先（`--filter`・`workspace <名前>`）の `package.json` の中身（今いる場所のものを読む）・`make -n` でも動く `+` 付きのレシピ・枠のポートを別の Compose の PostgreSQL が使っている場合（届く先はこの端末の Docker に留まる）・makefile の `include` で読むファイルの中の `DB_HOST`・`mise` の `[env]` による `DB_HOST` の上書き・Bash 以外からの起動。先頭の `(cd B); …` は、括弧の外も B にいるとみなす
 - **既知の誤検出**: 前に `export DB_HOST=…` を置いた形・値が変数の形（`DB_PORT=$P`）・外側の `bash -c` に付けた前置きは、枠を指していても止まる。`python3 x.py prisma migrate deploy` のような引数も止まる
-- **Codex**: 判定は同じ。Bash ツールの `workdir` が hook に届くかは確かめていない（届かなければセッションの cwd の枠で判定し、違う枠なら止まる側に倒れる）
+- **Codex**: 判定は同じ。Bash ツールの `workdir` が hook に届くかは確かめていない。届かなければ、セッションの cwd で枠と `package.json`・makefile の両方を決める。その場合、別の worktree を `workdir` にして流すと、違う枠を通したり、スクリプトの中の deploy を見落としたりしうる
 - **入れたら**: 動いている worker にも効くので、`./setup.sh install` の前に Kaka に知らせる。Codex の hooks.json の PreToolUse の自前グループに 1 本増えるので、`/hooks` で信頼する。Orca のプロファイルの settings.json に入ったことは、Kaka のセッションを開き直して確かめる
 
 ### AWS 操作の制限の hook（Claude Code）

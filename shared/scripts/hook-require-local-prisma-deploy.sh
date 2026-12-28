@@ -64,6 +64,9 @@ READERS = {"echo", "printf", "rg", "grep", "egrep", "fgrep", "git", "gh", "orca"
 RESERVED_HEAD = {"{", "then", "do", "else", "elif", "if", "while", "until", "!"}
 RESERVED_ONLY = {"}", "fi", "done", "esac"}
 NOT_COMMAND = {"for", "select", "case"}
+REPLAY = {"for", "while", "until", "select", "function", "{"}
+SEARCH = {"grep", "egrep", "fgrep", "rg", "ag"}
+ENVS = {"env", "/usr/bin/env", "/bin/env"}
 # makefile を読めないときに止めるターゲット
 KNOWN_TARGETS = {"db-migrate", "init-db-skip-generate", "docker-run-dresscode-migration", "docker-run-dresscode-migration-only"}
 ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
@@ -96,7 +99,7 @@ def walk(s, i=0, stop=False, dq=False):
     """ヒアドキュメントの本文とコメントを除き、コマンド置換の中身を取り出す。
     戻り値: (読み終えた位置, 残りの文字列, 置換の中身の並び, ヒアドキュメントの (本文, 引用した終端か) の並び)"""
     out, subs, bodies, pending = [], [], [], []
-    n, quote, depth = len(s), ('"' if dq else None), 0
+    n, quote, depth, arith = len(s), ('"' if dq else None), 0, -1
     while i < n:
         c = s[i]
         if quote == "'":
@@ -118,7 +121,9 @@ def walk(s, i=0, stop=False, dq=False):
             i = end + 1
             continue
         if s.startswith("$((", i):
-            i = close_paren(s, i + 1) + 1
+            end = close_paren(s, i + 1)
+            subs.extend(walk(s[i + 3:end], dq=True)[2])
+            i = end + 1
             out.append("_")
             continue
         if s.startswith("$(", i):
@@ -145,6 +150,13 @@ def walk(s, i=0, stop=False, dq=False):
         if c == "#" and (i == 0 or s[i - 1] in " \t\n;|&("):
             e = s.find("\n", i)
             i = n if e < 0 else e
+            continue
+        if s.startswith("((", i) and close_paren(s, i + 1) == close_paren(s, i) - 1:
+            # (( … )) の中の << はシフト。((cd x); y) のような入れ子のサブシェルは内側が先に閉じるので当たらない
+            arith = close_paren(s, i)
+        if i < arith and s.startswith("<<", i):
+            out.append(" ")
+            i += 2
             continue
         if s.startswith("<<<", i):
             out.append("<<<")
@@ -363,9 +375,11 @@ def scan_text(text, ctx):
     _, main, subs, bodies = walk(text)
     segs, herestrings = segments(main)
     here = ctx._replace(places=locate(segs, ctx.places))
+    # 後ろの cd が効くのは、ループの次の回と、後で呼ぶ関数の中だけ
+    replay = bool(re.search(r"\(\s*\)", main)) or any(w[0] in REPLAY for w in segs)
     found = False
-    for w in segs:
-        found |= scan(w, here)
+    for i, w in enumerate(segs):
+        found |= scan(w, here if replay else ctx._replace(places=locate(segs[:i], ctx.places)))
         if reads_stdin(w):
             # echo・printf の引数は、パイプで渡された文とみなす（どのセグメントにつながるかは追わない）
             piped = [" ".join(x[1:]) for x in map(strip_reserved, segs) if x and x[0] in ("echo", "printf")]
@@ -422,7 +436,7 @@ def scan(w, ctx):
             while i < len(w) and w[i].startswith("-"):
                 i += 2 if w[i] in ("-s", "-k", "--signal", "--kill-after") else 1
             i += 1
-        elif t == "env":
+        elif t in ENVS:
             i += 1
             while i < len(w) and w[i].startswith("-"):
                 # -i・-u は前置きを消せる。-S は残りを 1 語で渡せる
@@ -465,13 +479,16 @@ def scan(w, ctx):
         return scan_manager(head, rest[1:], ctx)
     if head in MAKES:
         return scan_make(rest[1:], ctx)
-    inside = ctx._replace(wrapped=True)
+    inside, searching = ctx._replace(wrapped=True), False
     for k in range(1, len(rest)):
         x = rest[k]
+        if os.path.basename(x) in SEARCH | SHELLS:
+            # xargs grep '…' の文字列は検索の語。後ろに bash があれば、その文字列はスクリプト
+            searching = os.path.basename(x) in SEARCH
         if is_prisma(x) or os.path.basename(x) in RUNNERS | MANAGERS | MAKES:
             if scan(rest[k:], inside):
                 return True
-        elif head in LAUNCHERS and re.search(r"\s", x) and scan_text(x, inside):
+        elif head in LAUNCHERS and not searching and re.search(r"\s", x) and scan_text(x, inside):
             return True
     return False
 
@@ -484,6 +501,8 @@ def is_prisma(word):
 def judge(args, ctx):
     """prisma の引数。migrate deploy なら接続先を確かめる"""
     if "migrate" not in args or "deploy" not in args[args.index("migrate"):]:
+        return False
+    if args[args.index("migrate") + 1] in ("dev", "reset", "status", "diff", "resolve"):
         return False
     if "--help" in args or "-h" in args:
         return False
@@ -523,21 +542,38 @@ def scan_runner(args, ctx):
 
 
 def scan_manager(head, args, ctx):
-    k, dirs = 0, []
+    k, dirs, starts, maybe_value = 0, [], [], False
     values = {"-C", "--dir", "--prefix", "--cwd", "--filter", "-F", "--workspace"} | ({"-w"} if head == "npm" else set())
-    while k < len(args) and args[k].startswith("-"):
-        name, eq, value = args[k].partition("=")
-        if name in values and not eq:
-            value = args[k + 1] if k + 1 < len(args) else ""
-            k += 1
-        if name in ("-C", "--dir", "--prefix", "--cwd"):
-            dirs.append(value)
+    while k < len(args):
+        a = args[k]
+        if a.startswith("-"):
+            name, eq, value = a.partition("=")
+            maybe_value = a != "--" and not eq and name not in values
+            if name in values and not eq:
+                k += 1
+                value = args[k] if k < len(args) else ""
+            if name in ("-C", "--dir", "--prefix", "--cwd"):
+                dirs.append(value)
+        else:
+            # 知らないオプションの次の語は、値ともコマンドとも読めるので、両方で判定する
+            starts.append(k)
+            if maybe_value:
+                maybe_value = False
+            elif a == "workspace":
+                maybe_value = True
+            elif a not in ("recursive", "multi", "m", "workspaces"):
+                break
         k += 1
     for d in dirs:
         ctx = ctx._replace(places=frozenset(resolve(p, d) for p in ctx.places))
-    rest = args[k:]
-    if not rest:
-        return False
+    found = False
+    for k in starts:
+        found |= scan_script(args[k:], ctx)
+    return found
+
+
+def scan_script(rest, ctx):
+    """パッケージマネージャーのサブコマンドかスクリプト名から始まる語の並び"""
     if rest[0] in ("exec", "dlx", "x"):
         return scan_runner(rest[1:], ctx)
     if rest[0] in ("run", "run-script"):
@@ -551,12 +587,15 @@ def scan_manager(head, args, ctx):
     for p in sorted(x for x in ctx.places if x):
         pkg = next((d for d in ancestors(p) if os.path.isfile(os.path.join(d, "package.json"))), None)
         try:
-            body = json.loads(read(os.path.join(pkg, "package.json")) or "{}").get("scripts", {}).get(name) if pkg else None
+            scripts = json.loads(read(os.path.join(pkg, "package.json")) or "{}").get("scripts", {}) if pkg else {}
+            bodies = [scripts.get(x) for x in (name, "pre" + name, "post" + name)]
         except (ValueError, AttributeError):
-            body = None
-        if isinstance(body, str):
-            known = True
-            found |= scan_text(body + " " + shlex.join(extra), ctx._replace(places=frozenset([pkg])))
+            continue
+        if not isinstance(bodies[0], str):
+            continue
+        known = True
+        for text in [bodies[0] + " " + shlex.join(extra)] + [x for x in bodies[1:] if isinstance(x, str)]:
+            found |= scan_text(text, ctx._replace(places=frozenset([pkg])))
     if known:
         return found
     if name.startswith("prisma:migrate") and "reset" not in name:
@@ -575,21 +614,34 @@ def scan_make(args, ctx):
             env[m.group(1)] = variables[m.group(1)] = m.group(2)
         elif a in ("--dry-run", "--just-print", "--recon", "--question", "--help", "--version"):
             return False
-        elif a in ("-C", "--directory", "-f", "--file", "--makefile", "-I", "-o", "-W") or a.startswith(("--directory=", "--file=", "-C", "-f")):
-            name, eq, value = a.partition("=") if a.startswith("--") else (a[:2], a[2:], a[2:])
-            if not eq:
+        elif a.startswith("--"):
+            name, eq, value = a.partition("=")
+            if name in ("--directory", "--file", "--makefile", "--include-dir", "--old-file", "--what-if", "--eval") and not eq:
                 k += 1
                 value = args[k] if k < len(args) else ""
-            if name in ("-C", "--directory"):
+            if name == "--directory":
                 places = frozenset(resolve(p, value) for p in places)
-            elif name in ("-f", "--file", "--makefile"):
+            elif name in ("--file", "--makefile"):
                 makefile = value
-        elif re.fullmatch(r"-[jl]", a):
-            if k + 1 < len(args) and re.fullmatch(r"[\d.]+", args[k + 1]):
-                k += 1
         elif a.startswith("-"):
-            if not a.startswith("--") and re.search(r"[nqhv]", a):
-                return False
+            # 短いオプションの束。引数を取る文字の後ろは値なので、文字として読まない
+            for j, c in enumerate(a[1:], 2):
+                if c in "nqhv":
+                    return False
+                if c in "CfIoWE":
+                    value = a[j:]
+                    if not value:
+                        k += 1
+                        value = args[k] if k < len(args) else ""
+                    if c == "C":
+                        places = frozenset(resolve(p, value) for p in places)
+                    elif c == "f":
+                        makefile = value
+                    break
+                if c in "Ojl":
+                    if c != "O" and not a[j:] and re.fullmatch(r"[\d.]+", args[k + 1] if k + 1 < len(args) else ""):
+                        k += 1
+                    break
         else:
             targets.append(a)
         k += 1
@@ -630,6 +682,10 @@ def scan_makefile(text, targets, given, ctx):
     if any(key not in given and re.search(r"^[^\t#]*\b" + key + r"\s*[:?+!]*=", text, re.M) for key in KEYS):
         ctx = ctx._replace(wrapped=True)
     variables.update(given)
+    if not targets:
+        # ターゲット無しの make は .DEFAULT_GOAL か、最初のターゲットを動かす
+        goal = re.search(r"^\.DEFAULT_GOAL\s*[:?]*=\s*(\S+)", text, re.M)
+        targets = [goal.group(1)] if goal else [t for t in rules if not t.startswith(".") and "%" not in t][:1]
     found, seen, queue = False, set(), list(targets)
     while queue:
         t = queue.pop()
@@ -662,16 +718,20 @@ def expand(text, variables):
 def reason(d):
     port = d.port or "<枠のポート>"
     front = "DB_HOST=localhost DB_PORT=" + port
-    form = (f"次の操作: {front} を、prisma・pnpm・make などの起動の直前に文字どおり付けて流し直してください。\n"
-            f"例: {front} pnpm exec prisma migrate deploy")
+    example = f"例: {front} pnpm exec prisma migrate deploy（流そうとしたコマンドの直前に、同じ前置きを付ける）"
+    form = f"次の操作: {front} を、prisma・pnpm・make などの起動の直前に文字どおり付けて流し直してください。\n{example}"
     why = {
         "target": f"{form}\n理由: 接続先が、この worktree のローカルの枠（localhost:{port}）と確かめられません。前置きが無いと .env の接続先に流れます。"
                   "前の export・変数の値・外側の bash -c の前置きは確かめられません。",
-        "wrapped": f"{form}\n理由: docker・ssh・sudo・dotenv・オプション付きの env などの包みの中では、前置きの接続先が使われると確かめられません。包まずに流してください。",
-        "args": f"{form}\n理由: prisma migrate deploy に付けられるのは --schema だけです（--config などは接続先を変えられます）。",
+        "wrapped": f"次の操作: 包みを外し、{front} を起動の直前に付けて流してください。make のターゲットの中の docker のように外せない包みなら、"
+                   f"通る形は無いのでユーザーに頼んでください。\n{example}\n"
+                   "理由: docker・ssh・sudo・dotenv・オプション付きの env などの包みの中では、前置きの接続先が使われると確かめられません。",
+        "args": f"次の操作: --schema 以外の引数を外してください（--config などは接続先を変えられます）。\n{example}\n"
+                "理由: 余分な引数があると、前置きの接続先が使われると確かめられません。",
         "place": f"{form}\n理由: 実行する worktree の枠が 1 つに決まりません。コマンドの先頭に cd <その worktree の v2 の絶対パス> && を置いてください。",
-        "noslot": f"{form}\n理由: この場所にローカルの枠の設定（project/dresscode-local-compose/local-slot.mjs）が見つかりません。"
-                  "backend の worktree の v2 で流してください（枠は make slot-assign で作り、make slot-show で確かめられます）。",
+        "noslot": "次の操作: backend の worktree の v2 で流してください（枠は make slot-assign で作り、make slot-show で確かめられます）。"
+                  "別の repo の DB なら、通る形は無いのでユーザーに頼んでください。\n"
+                  "理由: この場所にローカルの枠の設定（project/dresscode-local-compose/local-slot.mjs）が見つかりません。",
         "badport": "次の操作: make slot-show で枠を確かめてください。\n理由: 枠の設定の DC_LOCAL_POSTGRES_PORT がポート番号ではありません。",
         "listener": f"次の操作: localhost:{port} で待ち受けているものを lsof -nP -iTCP:{port} -sTCP:LISTEN で確かめ、ユーザーに報告してください。\n"
                     "理由: 枠のポートの待ち受けが Docker ではありません。踏み台のトンネルなら、外の DB に適用されます。",

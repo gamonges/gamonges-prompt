@@ -52,6 +52,10 @@ make_backend() {  # $1=名前, $2=枠のポート（空なら枠の .env を置�
   "remote-db": "DB_HOST=db.example.com prisma migrate deploy",
   "env:local": "dotenv -e .env -- ",
   "env:staging:bastion": "node scripts/export-ecs-environment.mjs --run-bastion staging -- ",
+  "prehook-a": "prisma migrate deploy",
+  "hook-a": "echo a",
+  "hook-b": "echo b",
+  "posthook-b": "prisma migrate deploy",
   "test": "vitest run"
 }}
 EOF
@@ -200,6 +204,12 @@ t "C-4 .env にポートの行が無い" deny "DB_HOST=localhost DB_PORT=5415 $D
 make_backend twoport 5815
 printf 'DC_LOCAL_POSTGRES_PORT=5515\n' >>"$W/twoport/v2/project/dresscode-local-compose/.env"
 t "C-4 ポートの行が 2 つなら後勝ち" deny "$OK $D" "$W/twoport/v2"
+t "C-5 後ろの cd は効かない（make）" pass "$OK make db-migrate && cd /tmp && ls"
+t "C-5 後ろの cd -" pass "$OK $D; cd -"
+t "C-5 後ろの cd で別の枠" pass "$OK $D; cd $W/s1/v2"
+t "C-5 関数は呼ぶ時の場所（波括弧）" deny "f() { $OK $D; }; cd $W/s1/v2; f"
+t "C-5 関数は呼ぶ時の場所（括弧）" deny "f() ( $OK $D ); cd $W/s1/v2; f"
+t "C-5 ループの後ろの cd は次の回に効く" deny "for i in 1 2; do $OK $D; cd $W/s1/v2; done"
 echo "== C-6 待ち受け =="
 for n in aws ssh session-manager-plugin "com.docker.backend session-manager-plugin"; do
     LSOF_NAMES="$n" t "C-6 $n が待っている" deny "$OK $D" "" "" "待ち受け"
@@ -229,7 +239,19 @@ t "C-8 run の後のオプション" deny "npm run -s prisma:migrate"
 t "C-8 run-script" deny "npm run-script prisma:migrate"
 t "C-8 上の階層の package.json" deny "pnpm run setup-db" "$S4/src"
 t "C-8 --prefix で別の枠" deny "$OK npm --prefix $W/s1/v2 exec prisma migrate deploy"
+for c in "pnpm --reporter silent prisma:migrate" "pnpm --reporter silent setup-db" "npm --loglevel silent run setup-db" \
+    "pnpm -r --workspace-concurrency 1 run prisma:migrate" "pnpm recursive run prisma:migrate" "yarn workspace api prisma:migrate" \
+    "npm run hook-a" "pnpm run hook-b"; do
+    t "C-8 $c" deny "$c"
+    t "C-8 前置きがあれば通る $c" pass "$OK $c"
+done
+t "C-8 値を取るオプションの後の deploy でないスクリプト" pass "pnpm --reporter silent test"
 echo "== C-9 make =="
+t "C-9 -I の値の n は dry-run ではない" deny "make -Iinclude db-migrate"
+t "C-9 -O の値の n は dry-run ではない" deny "make -Oline db-migrate"
+t "C-9 束の中の -n" pass "make -sn db-migrate"
+t "C-9 束の中の -C" pass "$OK make -sC $S4 db-migrate" "$W/none"
+t "C-9 束の中の -C で別の枠" deny "$OK make -sC $W/s1/v2 db-migrate"
 t "C-9 コンテナの中は前置きがあっても" deny "$OK make docker-run-dresscode-migration"
 t "C-9 変数を引数で差し替えた deploy でない実行" pass "make docker-run-dresscode-migration MIGRATION_RUN_CMD=ls"
 for x in db-migrate init-db-skip-generate docker-run-dresscode-migration docker-run-dresscode-migration-only; do
@@ -260,6 +282,17 @@ t "C-9 続けて書く -C" deny "$OK make -C$W/s1/v2 db-migrate"
 t "C-9 make -n" pass "make -n db-migrate"
 t "C-9 make --dry-run" pass "make --dry-run docker-up db-migrate"
 t "C-9 オプションの後のターゲット" deny "make -s -j 4 db-migrate"
+t "C-9 -j の数はターゲットでない" deny "make -f deploy.mk -j 4"
+t "C-9 ターゲット無しは最初のターゲット" deny "make" "$W/s4/v2/inline"
+t "C-9 ターゲット無しで最初が help" pass "make"
+mk goal '.DEFAULT_GOAL := go\nhelp:\n\techo help\ngo:\n\tprisma migrate deploy\n'
+t "C-9 ターゲット無しは .DEFAULT_GOAL" deny "make" "$W/s4/v2/goal"
+t "C-9 --directory の値" deny "$OK make --directory $W/s1/v2 db-migrate"
+t "C-9 --directory= で別の枠" deny "$OK make --directory=$W/s1/v2 db-migrate"
+t "C-9 --directory の先の枠" pass "DB_HOST=localhost DB_PORT=5515 make --directory $W/s1/v2 db-migrate" "$W/none"
+t "C-9 --file の値" deny "make --file deploy.mk go"
+t "C-9 --makefile= の値" deny "make --makefile=deploy.mk go"
+t "C-8 値を取らないオプションの後" deny "pnpm --silent prisma:migrate"
 
 echo "== C-10 確かめられない包み =="
 for c in "tmux new -d '$D'" "npx concurrently '$D'" "flock /tmp/l -c '$D'" "git rebase -x '$D' HEAD~1" "git bisect run $D"; do
@@ -267,8 +300,22 @@ for c in "tmux new -d '$D'" "npx concurrently '$D'" "flock /tmp/l -c '$D'" "git 
 done
 t "C-10 変数で呼ぶ orca の連絡文" pass "O=orca; \$O orchestration send --body '次の手順:
 $D'"
+for c in "git ls-files | xargs grep -n 'prisma migrate deploy'" "find . -name '*.md' -exec grep -l 'prisma migrate deploy' {} +" \
+    "docker compose exec app grep -rn 'prisma migrate deploy' ." "git ls-files | xargs rg -n 'make db-migrate'"; do
+    t "C-10 検索するだけ $c" pass "$c"
+done
+for c in "find . -exec grep x {} \\; -exec $D \\;" "find . -name grep -exec $D {} +" "find . -name grep -exec bash -c '$D' {} +" "xargs -I{} bash -c '$D'"; do
+    t "C-10 検索ではない $c" deny "$OK $c"
+done
+t "C-10 /usr/bin/env" pass "$OK /usr/bin/env $D"
+t "C-10 /usr/bin/env 前置きなし" deny "/usr/bin/env $D"
+t "C-10 ./env は信じない" deny "$OK ./env $D"
+t "C-10 理由の 1 行目（包み）" deny "$OK docker exec x $D" "" "" "次の操作: 包み"
+t "C-10 理由の 1 行目（余分な引数）" deny "$OK $D --config x" "" "" "次の操作: --schema 以外"
+t "C-10 理由の 1 行目（枠なし）" deny "$OK $D" "$W/none" "" "次の操作: backend の worktree の v2 で"
 t "C-10 env -S" deny "$OK env -S 'prisma migrate deploy'"
 t "C-10 exec -c は環境を消す" deny "$OK exec -c prisma migrate deploy"
+t "C-10 migrate の後のオプション" deny "prisma migrate --config x deploy"
 t "C-10 mise のオプション（場所や環境が変わる）" deny "$OK mise exec -C /tmp -- $D"
 for c in "docker exec app $D" "docker run x sh -c 'cd v2 && $D'" "ssh host '$D'" "sudo $D" "xargs $D" "find . -exec $D ;" "dotenv -e .env.staging -- $D" \
     "env -u DB_HOST $D" "env -i $D" "$D --config other.config.ts" "npx prisma --config x migrate deploy" "mytool run $D" "mytool -- make db-migrate"; do
@@ -294,6 +341,11 @@ t "C-12 bash -c の中のコメントの次の行" deny "bash -c '# 準備
 $D'"
 t "C-12 echo からシェルへのパイプ" deny "echo '$D' | bash"
 t "C-12 シェルに渡さない echo" pass "echo '$D' | tee x.txt"
+t "C-12 算術の << の後の行" deny "(( x = 1 << 2 ))
+$D"
+t "C-12 算術の中の置換" deny "(( x = \$($D) ))"
+t "C-12 算術展開の中の置換" deny "echo \$(( \$($D) ))"
+t "C-12 入れ子のサブシェル" deny "((cd /x); $D)"
 t "C-12 npx -c" deny "npx -c 'prisma migrate deploy'"
 t "C-12 bash -o の後の -c" deny "bash -o pipefail -c 'prisma migrate deploy'"
 t "C-12 bash -s に引数" deny "bash -s x <<'EOF'
@@ -321,7 +373,7 @@ echo "== C-13 deploy でないもの =="
 for c in "pnpm exec prisma generate" "npx prisma generate 2>&1 | tail -3" "pnpm run prisma:generate" "pnpm exec prisma migrate status" \
     "pnpm exec prisma migrate dev --name x" "npx prisma migrate reset --force" "pnpm prisma db push --force-reset" "make slot-check" "make db-migrate-reset" "make help" "make" \
     "pnpm test" "pnpm install" "rg -n 'prisma migrate deploy' ." "rg prisma migrate deploy" "echo prisma migrate deploy" "grep -n db-migrate: makefile" \
-    "git commit -m 'prisma migrate deploy を止める'" "git log --grep prisma migrate deploy" "command -v prisma migrate deploy" "which make pnpm" \
+    "git commit -m 'prisma migrate deploy を止める'" "git log --grep prisma migrate deploy" "command -v prisma migrate deploy" "prisma migrate dev --name deploy" "which make pnpm" \
     "python3 x.py --cmd 'pnpm exec prisma migrate deploy' --rc 0" "gh pr create --body \"make db-migrate を流す\"" "ls"; do
     t "C-13 $c" pass "$c"
 done
