@@ -91,6 +91,8 @@ export OTEL_EXPORTER_OTLP_HEADERS="DD-API-KEY=$CLAUDE_CODE_TELEMETRY_DD_API_KEY"
 
 `hook-pr-local-checks.sh --gate`（PreToolUse / Bash。Bash グループの末尾）: PR の今の head に検査の通った記録が無い `gh pr ready` を `deny` する。判断（検査は流さず照合だけ・fail-closed・repo は gh と同じ順・抜け道・残る穴）は README の「Ready の前の検査」
 
+`hook-require-local-prisma-deploy.sh`（PreToolUse / Bash。Bash グループの末尾）: `prisma migrate deploy` の接続先を、その worktree のローカルの枠と確かめられなければ `deny` する。判断（通す書き方は 1 つ・fail-closed・抜け道）は README の「prisma migrate deploy の接続先」
+
 `hook-precompact-keep.sh`（PreCompact）・`hook-compact-state.sh`（SessionStart）: 圧縮を止めない（exit 2・decision を出さない）・失敗はログに 1 行で exit 0・Codex には写さない（setup.sh と check 12 の `claudeonly`）。判断は README の「圧縮の前後の hook」
 
 ### hook の判断記録（Codex）
