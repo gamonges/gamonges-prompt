@@ -10,6 +10,8 @@
 # Bash で読む形では値が読める）。ほかにもありうるので、並びを変えるときは、ダミーのファイルを
 # 本物の Claude Code に読ませて確かめる。
 #
+# `~/` で始まる行はホームが起点。`~` を外して `/…` の形で、ホームに見立てた別の repo の exclude に写す。
+#
 # 起動: bash shared/scripts/tests/test-settings-deny.sh [settings.json]
 
 # set -e は使わない。1 件目の失敗で残りが走らなくなると、Red で全件の失敗を確かめられない
@@ -32,7 +34,9 @@ fail() { echo -e "${RED}[FAIL]${NC} $1"; fail_count=$((fail_count + 1)); }
 tmp="$(mktemp -d)" && [[ -n "$tmp" ]] || { echo "一時ディレクトリを作れません"; exit 1; }
 BASE="$(cd "$tmp" && pwd -P)" || exit 1
 trap 'rm -rf "$BASE"' EXIT
-git init -q "$BASE" || { echo "git init に失敗しました"; exit 1; }
+CWD_REPO="$BASE/cwd"
+HOME_REPO="$BASE/home"
+git init -q "$CWD_REPO" && git init -q "$HOME_REPO" || { echo "git init に失敗しました"; exit 1; }
 
 # secrets-manager/ の下の ts/js はソースとみなして開ける。ファイル名に secrets を含んでいても同じ
 OPEN=(
@@ -78,15 +82,53 @@ DENY=(
     id_rsa
     id_ed25519
 )
+# ホーム直下の認証情報の置き場。フォルダごとの行は、公開鍵や ~/.ssh/config も意図して拒否する
+HOME_DENY=(
+    .aws/credentials
+    .aws/sso/cache/a.json
+    .ssh/id_ecdsa
+    .ssh/id_ed25519.pub
+    .ssh/config
+    .ssh/known_hosts
+    .ssh/keys/work/key
+    .gnupg/trustdb.gpg
+    .gnupg/private-keys-v1.d/a.key
+    .kube/config
+    .kube/cache/a/b.json
+    .gcp/key.json
+    .gcp/a/b.json
+    .config/gcloud/credentials.db
+    .config/gcloud/legacy_credentials/a/adc.json
+    .config/gcloud-work/credentials.db
+    .config/gh/hosts.yml
+    .docker/config.json
+    .npmrc
+    .pgpass
+    .netrc
+    .git-credentials
+    .codex/auth.json
+)
+# ~/ の行だけに対して開いていることを見る（cwd が起点の行は OPEN・DENY で見る）
+HOME_OPEN=(
+    .zshrc
+    .config/gh/config.yml
+    .config/git/config
+    .codex/config.toml
+    .docker/daemon.json
+    ws/proj/.npmrc
+    ws/proj/.docker/config.json
+    ws/proj/src/a.ts
+)
 
 # 利用者の ignore の設定を混ぜない。0 = 拒否・1 = 拒否されない・それ以外 = 判定できない
 expect() {
-    local tool="$1" want="$2" path="$3" rc=0
-    git -C "$BASE" -c core.excludesFile=/dev/null check-ignore --no-index -q -- "$path" || rc=$?
+    local tool="$1" want="$2" repo="$3" path="$4" label="" rc=0
+    [[ "$repo" == "$HOME_REPO" ]] && label="~/"
+    git -C "$repo" -c core.excludesFile=/dev/null check-ignore --no-index -q -- "$path" || rc=$?
     if [[ "$rc" -eq "$want" ]]; then
-        pass "$tool $path"
+        pass "$tool ${label}${path}"
     else
-        fail "$tool ${path}（期待 rc=${want}・実際 rc=${rc}。0 = 拒否、1 = 拒否されない）"
+        fail "$tool ${label}${path}（期待 rc=${want}・実際 rc=${rc}。0 = 拒否、1 = 拒否されない）"
     fi
 }
 
@@ -103,12 +145,13 @@ for tool in Read Edit; do
         fail "D-1 $tool の deny が 1 行も無い: $SETTINGS"
         continue
     fi
-    printf '%s\n' "$patterns" >"$BASE/.git/info/exclude"
-    # 起点が cwd でない行は、git の exclude に写すと意味が変わる
-    if grep -qE '^!?(/|~)' <<<"$patterns"; then
-        fail "D-2 $tool に / か ~ で始まる行があり、このテストでは判定できない"
+    grep -v '^~/' <<<"$patterns" >"$CWD_REPO/.git/info/exclude"
+    sed -n 's|^~/|/|p' <<<"$patterns" >"$HOME_REPO/.git/info/exclude"
+    # `/` は設定フォルダが起点になり、`//` の行には `!` の例外が効かない。`!~/`・`!/` は何も外さない
+    if grep -qE '^(/|!/|!~|~[^/]|~$)' <<<"$patterns"; then
+        fail "D-2 $tool に、起点が cwd でも ~/ でもない行か、! の後に / か ~ が続く行がある"
     else
-        pass "D-2 $tool の行はすべて cwd が起点"
+        pass "D-2 $tool の行はすべて cwd か ~/ が起点"
     fi
     # Claude Code 2.1.358 で実測: 中の拒否を /** で書くと、git では効くが Claude Code では値が読めた
     if grep -qxF '**/secrets-manager/**' <<<"$patterns"; then
@@ -116,8 +159,10 @@ for tool in Read Edit; do
     else
         pass "D-3 $tool の中の拒否は /** で終わらない"
     fi
-    for f in "${OPEN[@]}"; do expect "$tool" 1 "$f"; done
-    for f in "${DENY[@]}"; do expect "$tool" 0 "$f"; done
+    for f in "${OPEN[@]}"; do expect "$tool" 1 "$CWD_REPO" "$f"; done
+    for f in "${DENY[@]}"; do expect "$tool" 0 "$CWD_REPO" "$f"; done
+    for f in "${HOME_OPEN[@]}"; do expect "$tool" 1 "$HOME_REPO" "$f"; done
+    for f in "${HOME_DENY[@]}"; do expect "$tool" 0 "$HOME_REPO" "$f"; done
 done
 
 echo
