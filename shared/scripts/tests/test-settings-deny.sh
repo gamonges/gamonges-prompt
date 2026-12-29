@@ -140,6 +140,15 @@ fi
 
 for tool in Read Edit; do
     echo "== $tool =="
+    # Claude Code は `)` の無い行などを黙って無視し、下の取り出しは末尾の 1 文字を確かめずに落とす
+    if ! malformed="$(jq -r --arg t "$tool" '.permissions.deny[]
+        | select(test("^\\s*\($t)(?![A-Za-z0-9_])") and (test("\\A\($t)\\([^()\\r\\n]+\\)\\z") | not)) | @json' "$SETTINGS")"; then
+        fail "D-4 $tool の行の書式を判定できない: $SETTINGS"
+    elif [[ -n "$malformed" ]]; then
+        fail "D-4 $tool に ${tool}(パス) の書式でない行がある: ${malformed}"
+    else
+        pass "D-4 $tool の行はすべて ${tool}(パス) の書式"
+    fi
     patterns="$(jq -r --arg t "$tool(" '.permissions.deny[] | select(startswith($t)) | .[($t | length):-1]' "$SETTINGS")"
     if [[ -z "$patterns" ]]; then
         fail "D-1 $tool の deny が 1 行も無い: $SETTINGS"
