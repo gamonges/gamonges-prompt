@@ -206,7 +206,7 @@ git pull
 - **例外の無い名前は permissions にも残す**（`Read/Edit(**/.env)`・`Read/Edit(**/*.env)`）。hook が install 漏れなどで動かないときにも、最も多い `.env` は止まる
 - **apply_patch は見出しで判定する**: Add File・Update File・Delete File と、Move to の移動先（移動元は Update File の見出し）。見出しが読めない patch は、本文に `.env` を含むときだけ止める（全部止めると、文法が将来変わったときに Codex の編集が全部止まる）
 - **出すのは deny だけ**（ask を出さない）。秘密を読む操作に「承認すれば通る」経路を作らない。理由には「必要ならユーザーに依頼する」と書く。check 7(1) の ask を返す hook の一覧には入らない
-- **Bash 経路（`cat .env`）は塞がない**（AGENTS.md の deny の判断記録の方針のまま）
+- **Bash 経路は本 hook では見ない**（permissions の deny でも塞ぎきれない。AGENTS.md の deny の判断記録）
 - **この変更のきっかけの「`env/stg.ts` の編集が止められた」は、`.claude/worktrees/<名前>/env/…`（worktree の下）での出来事だった。** 当時の deny（`**/*.env*`）はこの名前に一致しないので、Claude Code の `.claude/` の下の保護で止まった可能性が高い（未確定。確かめていない）。本 hook はこの名前を通すが、`.claude/` の保護は別の仕組みで、本 hook では変わらない
 - **入れたら**: Codex では PreToolUse の自前グループが 1 つ増えるので、`./setup.sh install` の後に `/hooks` で PreToolUse の全件を信頼し直す
 
