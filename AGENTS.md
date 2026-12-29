@@ -66,10 +66,11 @@ export OTEL_EXPORTER_OTLP_HEADERS="DD-API-KEY=$CLAUDE_CODE_TELEMETRY_DD_API_KEY"
 `"defaultMode": "bypassPermissions"` かつ `"skipDangerousModePermissionPrompt": true` のため、allow は実質機能せず **`deny` がほぼ唯一の実効ガード**。`permissions.ask` は空（2026-11-30。戻せる git 操作の確認を外した）で、確認は hook だけが出す（README の「git push の確認と .env 系の制限」）。deny からパターンを外すときは理由をここに残す。
 
 - **AWS 資格情報**: `Read/Edit(**/.aws/**)` と `Read/Edit(**/*credentials*)` で保護する。`*aws*` の全面 deny は `aws-cdk-lib` / `aws-sdk` 等の通常のソースファイルに誤爆するため採らない。`~/` 表記は permission パターンで展開されるかを実測していないため、パス基準の `**/.aws/**` を使う
-- **誤爆したとき**: `bypassPermissions` 下では deny にマッチした操作は確認プロンプトなしでブロックされる（ask へのフォールバックがない）。`~/.claude/settings.local.json` で一時的に上書きするか、`claude/settings.json` の該当パターンを外す
+- **誤爆したとき**: `bypassPermissions` 下では deny にマッチした操作は確認プロンプトなしでブロックされる（ask へのフォールバックがない）。別の設定ファイルからは打ち消せないので、`claude/settings.json` の該当パターンを `!` で狭めるか外す
 - **subagent の誤委譲**: 有効な subagent の description は常時コンテキストに載り、自動委譲の候補になる。事前に機械的に止める手段は無いので、誤委譲や意図しない書き換えを観測したら `Agent(<name>)`（plugin は `Agent(<plugin>:<name>)`）を deny に足して止める。現時点では足していない
 - **Bash 経路は塞いでいない**: `Bash(cat:*)` / `Bash(grep:*)` が allow のため `cat ~/.aws/credentials` は通る。deny は Read/Edit ツール経路の defense-in-depth であり、完全な封鎖ではない
-- **deny の実効性は未確認（2026-07-27 実測）**: scratchpad 配下に `.aws/credentials` を作って Read したところ **ブロックされずに読めた**（`Read(**/.aws/**)` が deny にあるにもかかわらず発火しない）。ただし scratchpad は権限チェックが緩和されている可能性があり、repo 内での再検証は permission により実施できなかったため、**「deny が機能していない」と断定はできない**。この前提が確認できるまで、deny パターンの調整（`**/*credentials*` が `credentials.ts` 等に誤爆する / `aws-exports.js` が保護外になる、という指摘）は**保留する** — 発火しないパターンを変えても保護は増えず、誤爆リスクだけが増えるため。実効性の確認が先
+- **deny が当たるのは cwd の下だけ（2026-12-29、Claude Code 2.1.358 で `*secrets*` を実測）**: `**/` の行は cwd が起点。`bypassPermissions` でも効くが、cwd の外には当たらない。2026-07-27 に scratchpad の `.aws/credentials` が読めたのも、cwd の外だったためと推測する（`.aws` の行は試していない）
+- **`secrets-manager/` は ts/js だけ開ける（2026-12-29）**: `**/*secrets*` がディレクトリ名に当たり、ソースまで拒否していた。allow では例外を作れないので `!` で外す。`!` は前の行だけを打ち消すので、`.env`・`*token*` などの行より前に置く。中の拒否は `/**/*` と書く（`/**` だと Claude Code では値が読めた）。ts/js に直書きした値と、`x.ts/` のような名前のディレクトリの中身（Bash で読む形。2.1.358 で実測）は守れない。変えたら `test-settings-deny.sh` を実行する
 
 ### hook 登録の判断記録（Claude Code 固有。settings.json にコメントを書けないため）
 
