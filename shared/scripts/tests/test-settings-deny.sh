@@ -6,8 +6,9 @@
 # 値のファイルが黙って読めるようになる（エラーは出ない）。
 #
 # 判定は git の gitignore の実装で代える（資料: https://code.claude.com/docs/en/permissions.md）。
-# Claude Code との食い違いが 1 つ分かっていて（下の D-3）、ほかにもありうる。並びを変えるときは、
-# ダミーのファイルを本物の Claude Code に読ませて確かめる。
+# Claude Code との食い違いは 2 つ分かっている: 下の D-3 と、dir.ts/ の中身（ここでは拒否と出るが、
+# Bash で読む形では値が読める）。ほかにもありうるので、並びを変えるときは、ダミーのファイルを
+# 本物の Claude Code に読ませて確かめる。
 #
 # 起動: bash shared/scripts/tests/test-settings-deny.sh [settings.json]
 
@@ -27,7 +28,9 @@ fail_count=0
 pass() { echo -e "${GREEN}[PASS]${NC} $1"; pass_count=$((pass_count + 1)); }
 fail() { echo -e "${RED}[FAIL]${NC} $1"; fail_count=$((fail_count + 1)); }
 
-BASE="$(cd "$(mktemp -d)" && pwd -P)"
+# cd "" は bash 3.2 では成功する。mktemp の失敗を見ないと BASE が cwd になり、trap が cwd を消す
+tmp="$(mktemp -d)" && [[ -n "$tmp" ]] || { echo "一時ディレクトリを作れません"; exit 1; }
+BASE="$(cd "$tmp" && pwd -P)" || exit 1
 trap 'rm -rf "$BASE"' EXIT
 git init -q "$BASE" || { echo "git init に失敗しました"; exit 1; }
 
@@ -54,6 +57,12 @@ DENY=(
     secrets-manager/server.key
     secrets-manager/production.ts
     secrets-manager/api-token.ts
+    secrets-manager/api-token.tsx
+    secrets-manager/api-token.mjs
+    secrets-manager/production/a.ts
+    secrets-manager/tokens/a.ts
+    secrets-manager/.aws/a.ts
+    secrets-manager/dir.ts/values.json
     secrets.json
     app-secrets
     secrets/db.yaml
@@ -63,6 +72,7 @@ DENY=(
     my-secrets-manager/a.ts
     secrets/secrets-manager/a.ts
     .env
+    .aws/config
     conf/prod.env
     certs/server.key
     id_rsa
@@ -80,11 +90,17 @@ expect() {
     fi
 }
 
+# 壊れた JSON でも、jq は読めた分を出力する。行を取り出す前に全体の形を確かめる
+if ! jq -es 'length == 1 and (.[0].permissions.deny | type == "array" and all(type == "string"))' "$SETTINGS" >/dev/null; then
+    fail "D-1 permissions.deny を文字列の配列として読めない: $SETTINGS"
+    exit 1
+fi
+
 for tool in Read Edit; do
     echo "== $tool =="
     patterns="$(jq -r --arg t "$tool(" '.permissions.deny[] | select(startswith($t)) | .[($t | length):-1]' "$SETTINGS")"
     if [[ -z "$patterns" ]]; then
-        fail "D-1 $tool の deny を 1 行も読めない: $SETTINGS"
+        fail "D-1 $tool の deny が 1 行も無い: $SETTINGS"
         continue
     fi
     printf '%s\n' "$patterns" >"$BASE/.git/info/exclude"

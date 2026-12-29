@@ -70,7 +70,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="DD-API-KEY=$CLAUDE_CODE_TELEMETRY_DD_API_KEY"
 - **subagent の誤委譲**: 有効な subagent の description は常時コンテキストに載り、自動委譲の候補になる。事前に機械的に止める手段は無いので、誤委譲や意図しない書き換えを観測したら `Agent(<name>)`（plugin は `Agent(<plugin>:<name>)`）を deny に足して止める。現時点では足していない
 - **Bash 経路は塞いでいない**: `Bash(cat:*)` / `Bash(grep:*)` が allow のため `cat ~/.aws/credentials` は通る。deny は Read/Edit ツール経路の defense-in-depth であり、完全な封鎖ではない
 - **deny が当たるのは cwd の下だけ（2026-12-29、Claude Code 2.1.358 で `*secrets*` を実測）**: `**/` の行は cwd が起点。`bypassPermissions` でも効くが、cwd の外には当たらない。2026-07-27 に scratchpad の `.aws/credentials` が読めたのも、cwd の外だったためと推測する（`.aws` の行は試していない）
-- **`secrets-manager/` は ts/js だけ開ける（2026-12-29）**: `**/*secrets*` がディレクトリ名に当たり、ソースまで拒否していた。allow では例外を作れないので `!` で外す。`!` は前の行だけを打ち消すので、`.env`・`*token*` などの行より前に置く。中の拒否を `/**` で書くと Claude Code では効かず、値が読めた（`/**/*` と書く）。ts/js に直書きした値は守れない。変えたら `test-settings-deny.sh` を実行する
+- **`secrets-manager/` は ts/js だけ開ける（2026-12-29）**: `**/*secrets*` がディレクトリ名に当たり、ソースまで拒否していた。allow では例外を作れないので `!` で外す。`!` は前の行だけを打ち消すので、`.env`・`*token*` などの行より前に置く。中の拒否は `/**/*` と書く（`/**` だと Claude Code では値が読めた）。ts/js に直書きした値と、`x.ts/` のような名前のディレクトリの中身（Bash で読む形。2.1.358 で実測）は守れない。変えたら `test-settings-deny.sh` を実行する
 
 ### hook 登録の判断記録（Claude Code 固有。settings.json にコメントを書けないため）
 
